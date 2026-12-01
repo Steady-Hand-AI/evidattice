@@ -224,7 +224,7 @@ class Writer:
         if self._owned_file_stat() is None:
             raise OSError("The newly reserved recording was replaced")
         self.connection = connect(rec._path, timeout=rec._limits["busy_timeout_ms"] / 1000)
-        self.connection.executescript(files("mcp_flightrecorder").joinpath("schema.sql").read_text())
+        self.connection.executescript(files("evidattice").joinpath("schema.sql").read_text())
         self.connection.execute(f"PRAGMA busy_timeout={rec._limits['busy_timeout_ms']}")
         self.connection.execute("BEGIN IMMEDIATE")
         insert_row(self.connection, "runs", rec._initial_run())

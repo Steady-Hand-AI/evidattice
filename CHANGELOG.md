@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.25
+
+- Rename the distribution, Python package and sole installed command to `evidattice`, with repository `Steady-Hand-AI/evidattice` and MCP inspection server name `evidattice-inspection`.
+- Document migration from `mcp-flightrecorder`, `mcp_flightrecorder` and `fr`, including imports, launch commands and logging configuration.
+- Preserve capture and inspection behavior, SQLite schema 6, serialized identifiers, comparison digests and optional SDK contracts. Keep historical release entries under their original names.
+
 ## 0.5.24
 
 - Add a complete source-shipped OpenAI and MCP example using the existing facade, with deterministic peers, preserved text-block formatting and independent evidence/application checks.

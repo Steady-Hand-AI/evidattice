@@ -6,7 +6,7 @@ try:
 except ImportError as error:
     raise ImportError(
         "The ClientSession observer requires the 'mcp-session' extra: "
-        "install mcp-flightrecorder[mcp-session]."
+        "install evidattice[mcp-session]."
     ) from error
 
 from .. import MISSING

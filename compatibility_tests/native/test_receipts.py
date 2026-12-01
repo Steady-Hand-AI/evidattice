@@ -14,8 +14,8 @@ import httpx
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations.anyllm_ollama import ModelEvidence, wrap_model
+from evidattice import Recorder
+from evidattice.integrations.anyllm_ollama import ModelEvidence, wrap_model
 
 from .host_evidence import artifact_body, events, inspect_recording, operations, relations
 

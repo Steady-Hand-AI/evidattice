@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 
 COVERAGE = {"producers": {"model": "test.model", "host": "test.host", "mcp": "test.mcp"}, "model_complete": True}
@@ -288,7 +288,7 @@ def test_mcp_boundary_is_optional_but_host_model_expectations_are_explicit(tmp_p
 
 
 def test_one_owned_snapshot_and_connection_cleanup(tmp_path, monkeypatch):
-    from mcp_flightrecorder import _inspect_common, _inspect_gate
+    from evidattice import _inspect_common, _inspect_gate
 
     path, run, _ = record(tmp_path)
     mutate(path, "PRAGMA journal_mode=WAL")
@@ -318,7 +318,7 @@ def test_one_owned_snapshot_and_connection_cleanup(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("answers", ["all", "mcp"])
 def test_timeout_and_required_output_failure_never_return_partial_pass(tmp_path, monkeypatch, answers):
-    from mcp_flightrecorder import _inspect_gate
+    from evidattice import _inspect_gate
 
     path, run, _ = record(tmp_path)
     original = _inspect_gate._check
@@ -341,7 +341,7 @@ def test_timeout_and_required_output_failure_never_return_partial_pass(tmp_path,
 @pytest.mark.parametrize("case,expected", [("pass", 0), ("fail", 2), ("unknown", 4), ("missing", 1), ("bounded", 1), ("timeout", 1)])
 def test_actual_cli_exit_matches_gate_status(tmp_path, case, expected):
     path, run, _ = record(tmp_path, submitted="Changed" if case == "fail" else None, comparisons=case != "unknown")
-    command = [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder", "gate", str(path),
+    command = [sys.executable, "-I", "-B", "-m", "evidattice", "gate", str(path),
                "--run", run, "--expect", "model,host,mcp"]
     if case != "missing":
         command += ["--min-model-requests", "2", "--min-answer-occurrences", "1"]
@@ -537,7 +537,7 @@ def test_local_origin_explanation_preserves_unknown_raw_comparison(tmp_path):
 
 
 def test_gate_text_keeps_verdict_when_details_exhaust_budget(tmp_path):
-    from mcp_flightrecorder._inspect_text import render
+    from evidattice._inspect_text import render
     path, run, _ = record(tmp_path, count=11, bad_after=0)
     result = gate(path, run)
     text = render(result, 512)
@@ -654,7 +654,7 @@ def test_invalid_answer_scope_is_a_configuration_error(tmp_path, answers):
 
 def test_actual_gate_cli_scope_text_and_useful_usage(tmp_path):
     path, run, _ = local_answers(tmp_path)
-    base = [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder", "gate", str(path)]
+    base = [sys.executable, "-I", "-B", "-m", "evidattice", "gate", str(path)]
     command = base + ["--run", run, "--expect", "model,host,mcp", "--min-answer-occurrences", "1", "--answers", "mcp"]
     raw = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
     text = subprocess.run(command + ["--text"], cwd=tmp_path, capture_output=True, text=True)
@@ -688,7 +688,7 @@ def test_local_occurrence_uncertainty_is_location_specific(tmp_path):
 
 
 def test_scoped_text_keeps_summary_before_long_selection_path(tmp_path):
-    from mcp_flightrecorder._inspect_text import render
+    from evidattice._inspect_text import render
     path, run, _ = local_answers(tmp_path)
     result = inspect.gate(path, run, expect=EXPECT, min_activity={"answer_occurrences": 1}, answers="mcp")
     text = render(result, 512, selected_path="/" + "x" * 2000)

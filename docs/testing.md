@@ -1,6 +1,6 @@
 # Development and testing
 
-**Package 0.5.24.** Tests exercise an installed wheel and generate mutable recordings under temporary directories. Independent scenario expectations live in ordinary pytest tests.
+**Package 0.5.25.** Tests exercise an installed wheel and generate mutable recordings under temporary directories. Independent scenario expectations live in ordinary pytest tests.
 
 ## 1. Qualify the SDK-free core
 
@@ -8,12 +8,12 @@ Contributor recipes accept an available supported **GIL-enabled CPython 3.11+**,
 
 A missing interpreter or unresolved dependency leaves dependent coverage unexecuted; a suite that starts and fails, crashes or times out remains failed or incomplete. The recipes below are test procedures, not claims of completed qualification.
 
-Run from the repository after committing the changes you intend to test. The export below contains exactly `HEAD`; uncommitted and untracked files are excluded. Set `MFR_PYTHON` to select an interpreter, or use the available `python3` default. A separate disposable build copy keeps generated metadata out of the pristine export; do not chmod an existing private directory:
+Run from the repository after committing the changes you intend to test. The export below contains exactly `HEAD`; uncommitted and untracked files are excluded. Set `EVIDATTICE_PYTHON` to select an interpreter, or use the available `python3` default. A separate disposable build copy keeps generated metadata out of the pristine export; do not chmod an existing private directory:
 
 ```sh
 set -eu
-mfr_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-"$mfr_python" -I -B - <<'PYTHON'
+evidattice_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+"$evidattice_python" -I -B - <<'PYTHON'
 import sys, sqlite3
 assert sys.implementation.name == "cpython"
 assert sys.version_info[:2] >= (3, 11)
@@ -23,31 +23,31 @@ assert not sys.flags.optimize
 print(sys.version, sqlite3.sqlite_version, sys.executable)
 PYTHON
 product_dir=$(git rev-parse --show-toplevel)
-work_dir=$(mktemp -d /tmp/mfr-python-XXXXXX)
+work_dir=$(mktemp -d /tmp/evidattice-python-XXXXXX)
 chmod 0711 "$work_dir"  # traversal only on this newly created owned ancestor
 (
     umask 022
     mkdir "$work_dir/source"
     git -C "$product_dir" archive --format=tar HEAD > "$work_dir/source.tar"
     tar -xf "$work_dir/source.tar" -C "$work_dir/source"
-    "$mfr_python" -I -B "$work_dir/source/tools/check_package.py" --source "$work_dir/source"
+    "$evidattice_python" -I -B "$work_dir/source/tools/check_package.py" --source "$work_dir/source"
     cp -R "$work_dir/source" "$work_dir/build-source"
-    "$mfr_python" -m venv "$work_dir/build-env"
+    "$evidattice_python" -m venv "$work_dir/build-env"
     "$work_dir/build-env/bin/python" -I -B -m pip install build 'setuptools>=77.0.3' packaging
     "$work_dir/build-env/bin/python" -I -B -m build --no-isolation --wheel --sdist --outdir "$work_dir/dist" "$work_dir/build-source"
-    "$mfr_python" -I -B "$work_dir/source/tools/check_package.py" --source "$work_dir/source" \
-        --wheel "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl" \
-        --sdist "$work_dir/dist/mcp_flightrecorder-0.5.24.tar.gz" \
+    "$evidattice_python" -I -B "$work_dir/source/tools/check_package.py" --source "$work_dir/source" \
+        --wheel "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl" \
+        --sdist "$work_dir/dist/evidattice-0.5.25.tar.gz" \
         --report "$work_dir/package-check.json"
-    "$mfr_python" -m venv "$work_dir/core-env"
-    "$work_dir/core-env/bin/python" -m pip install "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
+    "$evidattice_python" -m venv "$work_dir/core-env"
+    "$work_dir/core-env/bin/python" -m pip install "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl"
     "$work_dir/core-env/bin/python" -m pip install -r "$work_dir/source/requirements/test.txt"
 )
 "$work_dir/core-env/bin/python" -m pip check
-"$work_dir/core-env/bin/fr" --version
+"$work_dir/core-env/bin/evidattice" --version
 "$work_dir/core-env/bin/python" -I -B - <<'PYTHON'
 from pathlib import Path
-import mcp_flightrecorder as m, sys
+import evidattice as m, sys
 assert Path(m.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 print(m.__version__, m.__file__)
 PYTHON
@@ -71,7 +71,7 @@ env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOL
     tests/test_scope_validation.py tests/test_shutdown.py tests/test_scale_regressions.py tests/test_testing.py
 ```
 
-Check that `mcp_flightrecorder.__file__` points to the installed venv. The SDK-specific adapter/fixture modules are `test_integration_fixture.py`, `test_integration_history.py`, `test_mcp_client.py` and `test_openai_chat.py`. The integration selection also includes `test_easy_sdk.py`, `test_tool_roundtrip.py`, `test_openai_mcp_example.py`, the genuine stdio client/server `test_mcp_inspection.py`, and `test_proxy_sdk.py`.
+Check that `evidattice.__file__` points to the installed venv. The SDK-specific adapter/fixture modules are `test_integration_fixture.py`, `test_integration_history.py`, `test_mcp_client.py` and `test_openai_chat.py`. The integration selection also includes `test_easy_sdk.py`, `test_tool_roundtrip.py`, `test_openai_mcp_example.py`, the genuine stdio client/server `test_mcp_inspection.py`, and `test_proxy_sdk.py`.
 
 The new disposable root's mode `0711` and `umask 022` allow the ordinary-user snapshot-media subprocess to traverse the newly created environment. Its chosen Python executable and all ancestors must also be executable by the ordinary user. A root-run permission case must be permitted to drop UID/GID; otherwise its explicit capability skip records a limitation, **not** a passing case. Never loosen the media-directory permissions that the case is testing, chmod an existing private virtualenv, or convert import/snapshot failures into skips. Use the per-command `TMPDIR` so its media fixture lives below a traversable parent.
 
@@ -82,9 +82,9 @@ recording_dir=$(mktemp -d)
 (
     cd "$recording_dir"
     "$work_dir/core-env/bin/python" -I -B "$work_dir/source/examples/quickstart.py" "$recording_dir/quickstart.sqlite"
-    "$work_dir/core-env/bin/fr" turns "$recording_dir/quickstart.sqlite"
-    "$work_dir/core-env/bin/fr" snapshot "$recording_dir/quickstart.sqlite" "$recording_dir/copy.sqlite"
-    "$work_dir/core-env/bin/fr" runs "$recording_dir/copy.sqlite"
+    "$work_dir/core-env/bin/evidattice" turns "$recording_dir/quickstart.sqlite"
+    "$work_dir/core-env/bin/evidattice" snapshot "$recording_dir/quickstart.sqlite" "$recording_dir/copy.sqlite"
+    "$work_dir/core-env/bin/evidattice" runs "$recording_dir/copy.sqlite"
 )
 ```
 
@@ -95,8 +95,8 @@ Snapshot checks require the copied main database to be independently readable, p
 The **15-module integration selection** runs in a separate fresh environment created with the same selected interpreter. It comprises four adapter/fixture modules, native facade tests, the two OpenAI and MCP roundtrip example suites, the MCP stdio inspector, the genuine SDK proxy comparisons, and six SDK-backed inspection modules. Install the same wheel first, then `requirements/test.txt` together with `requirements/integration.txt` (direct dependencies, resolved by pip).
 
 ```sh
-"$mfr_python" -m venv "$work_dir/integration-env"
-"$work_dir/integration-env/bin/python" -m pip install "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
+"$evidattice_python" -m venv "$work_dir/integration-env"
+"$work_dir/integration-env/bin/python" -m pip install "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl"
 "$work_dir/integration-env/bin/python" -m pip install -r requirements/test.txt -r requirements/integration.txt
 "$work_dir/integration-env/bin/python" -m pip check
 env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOLOAD -u PYTEST_ADDOPTS PYTHONDONTWRITEBYTECODE=1 TMPDIR="$work_dir" \
@@ -123,8 +123,8 @@ Each optional compatibility profile uses a **separate fresh venv** created with 
 For example, run legacy alone with a new environment:
 
 ```sh
-"$mfr_python" -m venv "$work_dir/legacy-env"
-"$work_dir/legacy-env/bin/python" -m pip install "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
+"$evidattice_python" -m venv "$work_dir/legacy-env"
+"$work_dir/legacy-env/bin/python" -m pip install "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl"
 "$work_dir/legacy-env/bin/python" -m pip install -r requirements/legacy.txt
 "$work_dir/legacy-env/bin/python" -m pip check
 PYTHONDONTWRITEBYTECODE=1 TMPDIR="$work_dir" \
@@ -159,8 +159,8 @@ For manual exploration, use the quickstart and read-only CLI with a new temporar
 ```sh
 recording_dir=$(mktemp -d)
 "$work_dir/core-env/bin/python" -I -B examples/quickstart.py "$recording_dir/quickstart.sqlite"
-"$work_dir/core-env/bin/fr" turns "$recording_dir/quickstart.sqlite"
-"$work_dir/core-env/bin/fr" snapshot "$recording_dir/quickstart.sqlite" "$recording_dir/copy.sqlite"
+"$work_dir/core-env/bin/evidattice" turns "$recording_dir/quickstart.sqlite"
+"$work_dir/core-env/bin/evidattice" snapshot "$recording_dir/quickstart.sqlite" "$recording_dir/copy.sqlite"
 ```
 
 [`test_scale_regressions.py`](../tests/test_scale_regressions.py) adds SDK-independent checks for NULL-safe closure, per-capture connection ownership/fresh statements, snapshot-cache bounds and eviction, occurrence-specific comparison/diagnostic parity, first-witness authority and five timeout API/CLI routes. Focused cases verify that counting members preserves selection, order, deadlines and display diagnostics without building unused projections, and that link validation runs before operation lookups can evict cached membership facts. Further cases compare answer totals, mismatch flags and repeated diagnostics across both complete answer passes without discarded public records, and verify that current-request validation is reused only for the exact run and witness without adding cache retention. The member-guard cases compare complete typed occurrence rows and diagnostics against the original SQL for malformed/omitted bodies, scalar path types, selectors, limits and damaged duplicate artifacts. Invalid/nonmanifest-body cases also compare complete public check/find_turns envelopes. A four-request selector regression checks exact ordered request/decision/result identities and pointers, complete typed rows and diagnostics for list, one-shot generator and repeated decision IDs, empty/nonexistent selections, and combined request/decision selectors with LIMIT. A companion native-Context regression lowers SQLite's variable limit to eight and checks one run ID plus two request IDs plus four decision IDs plus LIMIT with list and generator selectors, along with an empty decision selector; only this regression records a capability limitation when the runtime lacks the limit API. The admission batching regression verifies ready FIFO drain after deadline expiry, separate item/byte caps and exact committed event order; existing sibling cases retain reservation, rollback and stop/drain coverage. Barrier-controlled tests verify commit visibility and cleanup without sleep-based races. Machine timings are not unit-test assertions; cache accounting and process RSS are separate measurements.
@@ -169,7 +169,7 @@ recording_dir=$(mktemp -d)
 
 The forty-request sharing case in [`test_bindings.py`](../tests/test_bindings.py) requires loss-free request receipts and waits on the existing recorder condition after each complete producer round until ordinary slots and pending identities drain. Its five-second bound checks fixture liveness, with no sleep, queue-limit change or throughput assertion. Clean, stopped, portable close is required; all original expectations remain: 40 requests, 158 events, 78 answer links, 2,340 members, 1,560 linked answer occurrences, per-request history sizes and the stored-byte sharing bound.
 
-Capture-history tests use public Recorder observations and independent SQLite assertions. Slice and snapshot tests exercise the installed Python API and `fr` command. Compatibility tests retain the six JSON files actually consumed across test/subprocess boundaries, plus peer/server JSONL and SQLite fixtures; all such output stays in temporary directories.
+Capture-history tests use public Recorder observations and independent SQLite assertions. Slice and snapshot tests exercise the installed Python API and `evidattice` command. Compatibility tests retain the six JSON files actually consumed across test/subprocess boundaries, plus peer/server JSONL and SQLite fixtures; all such output stays in temporary directories.
 
 ## 4. Source-package hygiene
 
@@ -180,19 +180,19 @@ The source package contains current code, meaningful tests, the seven declarativ
 The command in §1 checks the pristine export and actual distributions. [`tools/test_package_guard.py`](../tools/test_package_guard.py) exercises valid built artifacts and deliberately invalid cases generated in temporary directories outside source control:
 
 ```sh
-MFR_GUARD_SOURCE="$work_dir/source" \
-MFR_GUARD_WHEEL="$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl" \
-MFR_GUARD_SDIST="$work_dir/dist/mcp_flightrecorder-0.5.24.tar.gz" \
-    "$mfr_python" -I -B tools/test_package_guard.py
+EVIDATTICE_GUARD_SOURCE="$work_dir/source" \
+EVIDATTICE_GUARD_WHEEL="$work_dir/dist/evidattice-0.5.25-py3-none-any.whl" \
+EVIDATTICE_GUARD_SDIST="$work_dir/dist/evidattice-0.5.25.tar.gz" \
+    "$evidattice_python" -I -B tools/test_package_guard.py
 ```
 
-The [GitHub Actions workflow](https://github.com/Steady-Hand-AI/mcp-flightrecorder/blob/main/.github/workflows/ci.yml) is configured to run on `push` and `pull_request` with read-only repository permissions. Linux SDK-free jobs use CPython 3.11 and 3.14; a separate CPython 3.14 job installs the declared main integration requirements. All selected pytest suites use four workers with normal assertions. The jobs export the checked-out commit, build wheel and sdist in an external copy, run package checks, install the wheel normally, and verify its import origin. They record Python, SQLite and resolved dependency versions, run `pip check`, and exercise `fr --version`, quickstart, inspection and snapshot from outside the source tree. The core 3.11 job additionally rebuilds a wheel from a fresh sdist extraction and smoke-tests that installation.
+The [GitHub Actions workflow](https://github.com/Steady-Hand-AI/evidattice/blob/main/.github/workflows/ci.yml) is configured to run on `push` and `pull_request` with read-only repository permissions. Linux SDK-free jobs use CPython 3.11 and 3.14; a separate CPython 3.14 job installs the declared main integration requirements. All selected pytest suites use four workers with normal assertions. The jobs export the checked-out commit, build wheel and sdist in an external copy, run package checks, install the wheel normally, and verify its import origin. They record Python, SQLite and resolved dependency versions, run `pip check`, and exercise `evidattice --version`, quickstart, inspection and snapshot from outside the source tree. The core 3.11 job additionally rebuilds a wheel from a fresh sdist extraction and smoke-tests that installation.
 
 To run one complete CI lane locally from the repository, choose a supported interpreter and a disposable work parent outside the checkout:
 
 ```sh
-MFR_PYTHON=python3.11 MFR_CI_PARENT=/tmp bash tools/ci.sh core
-MFR_PYTHON=python3.14 MFR_CI_PARENT=/tmp bash tools/ci.sh integration
+EVIDATTICE_PYTHON=python3.11 EVIDATTICE_CI_PARENT=/tmp bash tools/ci.sh core
+EVIDATTICE_PYTHON=python3.14 EVIDATTICE_CI_PARENT=/tmp bash tools/ci.sh integration
 ```
 
 The helper exports committed `HEAD` and leaves its temporary work directory for inspection. It does not include uncommitted changes. The automated smoke helper asserts installed package origin, schema availability, successful JSON inspection, source preservation and a readable DELETE-mode snapshot.
@@ -217,10 +217,10 @@ After committing source, test or document changes, export that commit into a new
 After the fresh external build and core setup in §1, create the one current SDK profile:
 
 ```sh
-"$mfr_python" -I -B -m venv "$work_dir/current-env"
+"$evidattice_python" -I -B -m venv "$work_dir/current-env"
 "$work_dir/current-env/bin/python" -I -B -m pip install -r requirements/test.txt -r requirements/integration.txt 'any-llm-sdk[ollama]>=1.29.0' 'ollama>=0.6.3' 'httpx>=0.28.1'
-"$work_dir/core-env/bin/python" -I -B -m pip install --force-reinstall --no-deps "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
-"$work_dir/current-env/bin/python" -I -B -m pip install --force-reinstall --no-deps "$work_dir/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
+"$work_dir/core-env/bin/python" -I -B -m pip install --force-reinstall --no-deps "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl"
+"$work_dir/current-env/bin/python" -I -B -m pip install --force-reinstall --no-deps "$work_dir/dist/evidattice-0.5.25-py3-none-any.whl"
 "$work_dir/core-env/bin/python" -I -B -m pip check
 "$work_dir/current-env/bin/python" -I -B -m pip check
 mkdir -p "$work_dir/results/tmp"

@@ -12,9 +12,9 @@ import mcp_types
 from openai import AsyncOpenAI
 import pytest
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder._types import CaptureResult
-from mcp_flightrecorder.easy import AgentRecorder, IntegrationError
+from evidattice import Recorder
+from evidattice._types import CaptureResult
+from evidattice.easy import AgentRecorder, IntegrationError
 
 
 def tool(label):
@@ -614,7 +614,7 @@ def test_native_selection_with_missing_capture_stays_unknown(tmp_path, run_sdk_a
         options = {"completion": completion, "selected_position": 64, "selected_indices": (0, 64)}
     baseline, _ = run_sdk_async(native_selection_host(None, False, **options))
     if gap == "projection":
-        from mcp_flightrecorder.integrations import _model_capture
+        from evidattice.integrations import _model_capture
         def unavailable(*args, **kwargs):
             raise ValueError("capture projection is unavailable")
         monkeypatch.setattr(_model_capture, "project_model", unavailable)

@@ -12,7 +12,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 import pytest
 from pytest_check import check
 
-import mcp_flightrecorder
+import evidattice
 
 
 PEER = Path(__file__).resolve().parents[2] / "tests/producers/proxy_sdk_peer.py"
@@ -35,13 +35,13 @@ async def exercise(directory, mode):
     if mode == "direct":
         command, args = child[0], child[1:]
     else:
-        command, args = str(Path(sys.executable).with_name("fr")), ["proxy"]
+        command, args = str(Path(sys.executable).with_name("evidattice")), ["proxy"]
         if mode != "forward":
             args += ["--record", str(directory / "recording.sqlite"), "--capture", mode]
         args += ["--", *child]
-    assert "site-packages" in mcp_flightrecorder.__file__, "Compatibility acceptance requires an installed candidate."
+    assert "site-packages" in evidattice.__file__, "Compatibility acceptance requires an installed candidate."
     (directory / "launch.json").write_text(json.dumps({"command": command, "args": args,
-        "cwd": str(directory), "installed_origin": mcp_flightrecorder.__file__}, indent=2) + "\n")
+        "cwd": str(directory), "installed_origin": evidattice.__file__}, indent=2) + "\n")
     params = StdioServerParameters(command=command, args=args, cwd=directory)
     outcomes = []
     with (directory / "stderr.log").open("w") as errors:

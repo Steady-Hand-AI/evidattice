@@ -6,14 +6,14 @@ The host selects `answer` with `{}` from the first native model response, execut
 
 ## Install the matching package and source
 
-The example is shipped at `examples/tool_roundtrip.py` in the [0.5.24 source tag](https://github.com/Steady-Hand-AI/mcp-flightrecorder/tree/0.5.24) and source distribution. It is not a wheel entry point. Install the matching package into a fresh environment, then run the source example from outside its source directory. No source directory needs to be added to the package import path.
+The example is shipped at `examples/tool_roundtrip.py` in the [0.5.25 source tag](https://github.com/Steady-Hand-AI/evidattice/tree/0.5.25) and source distribution. It is not a wheel entry point. Install the matching package into a fresh environment, then run the source example from outside its source directory. No source directory needs to be added to the package import path.
 
-Select a supported GIL-enabled CPython 3.11+ using `MFR_PYTHON` if `python3` is not your intended interpreter. The commands below share one shell session.
+Select a supported GIL-enabled CPython 3.11+ using `EVIDATTICE_PYTHON` if `python3` is not your intended interpreter. The commands below share one shell session.
 
 ```sh
 set -eu
-mfr_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-"$mfr_python" -I -B - <<'PYTHON'
+evidattice_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+"$evidattice_python" -I -B - <<'PYTHON'
 import sqlite3, sys
 assert sys.implementation.name == "cpython"
 assert sys.version_info[:2] >= (3, 11)
@@ -22,8 +22,8 @@ assert getattr(sys, "_is_gil_enabled", lambda: True)()
 assert not sys.flags.optimize
 print(sys.version, sqlite3.sqlite_version, sys.executable)
 PYTHON
-mfr_work=$(mktemp -d /tmp/mfr-roundtrip-XXXXXX)
-"$mfr_python" -m venv "$mfr_work/env"
+evidattice_work=$(mktemp -d /tmp/evidattice-roundtrip-XXXXXX)
+"$evidattice_python" -m venv "$evidattice_work/env"
 ```
 
 Choose one of the following installation routes, then continue to **Run the example**.
@@ -33,40 +33,40 @@ Choose one of the following installation routes, then continue to **Run the exam
 Install the pinned package and its SDK extras from PyPI, then obtain the example from the matching source tag.
 
 ```sh
-"$mfr_work/env/bin/python" -m pip install 'mcp-flightrecorder[openai-chat,mcp]==0.5.24' \
+"$evidattice_work/env/bin/python" -m pip install 'evidattice[openai-chat,mcp]==0.5.25' \
     'httpx2>=2.15.1' 'mcp-types>=2.3.0'
-git clone --depth 1 --branch 0.5.24 https://github.com/Steady-Hand-AI/mcp-flightrecorder.git "$mfr_work/source"
-mfr_source="$mfr_work/source"
+git clone --depth 1 --branch 0.5.25 https://github.com/Steady-Hand-AI/evidattice.git "$evidattice_work/source"
+evidattice_source="$evidattice_work/source"
 ```
 
-Alternatively, extract `mcp_flightrecorder-0.5.24.tar.gz` from the [PyPI release files](https://pypi.org/project/mcp-flightrecorder/0.5.24/#files) and set `mfr_source` to the absolute path of its `mcp_flightrecorder-0.5.24` directory. The example has the same `examples/tool_roundtrip.py` location in that source distribution.
+Alternatively, extract `evidattice-0.5.25.tar.gz` from the [PyPI release files](https://pypi.org/project/evidattice/0.5.25/#files) and set `evidattice_source` to the absolute path of its `evidattice-0.5.25` directory. The example has the same `examples/tool_roundtrip.py` location in that source distribution.
 
 ### Contributor or candidate wheel
 
 For local candidate validation, use the [contributor build recipe](testing.md#1-qualify-the-sdk-free-core) to export committed source and build its matching wheel. Replace the two absolute paths below with those outputs. Use this route instead of the published-package installation above.
 
 ```sh
-mfr_source=/absolute/path/to/matching-source
-mfr_wheel=/absolute/path/to/mcp_flightrecorder-0.5.24-py3-none-any.whl
-test -f "$mfr_wheel"
-"$mfr_work/env/bin/python" -m pip install "${mfr_wheel}[openai-chat,mcp]" \
+evidattice_source=/absolute/path/to/matching-source
+evidattice_wheel=/absolute/path/to/evidattice-0.5.25-py3-none-any.whl
+test -f "$evidattice_wheel"
+"$evidattice_work/env/bin/python" -m pip install "${evidattice_wheel}[openai-chat,mcp]" \
     'httpx2>=2.15.1' 'mcp-types>=2.3.0'
 ```
 
 ## Run the example
 
 ```sh
-test -f "$mfr_source/examples/tool_roundtrip.py"
-"$mfr_work/env/bin/python" -m pip check
-cd "$mfr_work"
-"$mfr_work/env/bin/python" -I -B - <<'PYTHON'
+test -f "$evidattice_source/examples/tool_roundtrip.py"
+"$evidattice_work/env/bin/python" -m pip check
+cd "$evidattice_work"
+"$evidattice_work/env/bin/python" -I -B - <<'PYTHON'
 from pathlib import Path
-import mcp_flightrecorder, sys
-assert Path(mcp_flightrecorder.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-print(mcp_flightrecorder.__version__, mcp_flightrecorder.__file__)
+import evidattice, sys
+assert Path(evidattice.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+print(evidattice.__version__, evidattice.__file__)
 PYTHON
-"$mfr_work/env/bin/python" -I -B "$mfr_source/examples/tool_roundtrip.py" \
-    --output "$mfr_work/run.sqlite" > captured.json
+"$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/tool_roundtrip.py" \
+    --output "$evidattice_work/run.sqlite" > captured.json
 cat captured.json
 ```
 
@@ -77,9 +77,9 @@ The JSON includes `host`, the independently observed `backend` requests/response
 Compare the same host flow with capture disabled.
 
 ```sh
-"$mfr_work/env/bin/python" -I -B "$mfr_source/examples/tool_roundtrip.py" \
+"$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/tool_roundtrip.py" \
     --no-capture > uncaptured.json
-"$mfr_work/env/bin/python" -I -B - <<'PYTHON'
+"$evidattice_work/env/bin/python" -I -B - <<'PYTHON'
 import json
 with open("captured.json") as stream:
     captured = json.load(stream)
@@ -97,7 +97,7 @@ PYTHON
 The following commands use the actual IDs printed by the example. They create readable JSON files in the external working directory. They require accepted capture with two available model-call IDs.
 
 ```sh
-"$mfr_work/env/bin/python" -I -B - <<'PYTHON' > ids.txt
+"$evidattice_work/env/bin/python" -I -B - <<'PYTHON' > ids.txt
 import json
 with open("captured.json") as stream:
     capture = json.load(stream)["capture"]
@@ -105,22 +105,22 @@ assert capture["status"] == "accepted", capture
 assert len(capture["model_call_ids"]) == 2 and all(capture["model_call_ids"])
 print(capture["run_id"], capture["turn_id"], *capture["model_call_ids"])
 PYTHON
-read -r mfr_run mfr_turn mfr_first mfr_second < ids.txt
-"$mfr_work/env/bin/fr" turns "$mfr_work/run.sqlite" --run "$mfr_run" \
+read -r evidattice_run evidattice_turn evidattice_first evidattice_second < ids.txt
+"$evidattice_work/env/bin/evidattice" turns "$evidattice_work/run.sqlite" --run "$evidattice_run" \
     --text-mismatch true > turns.json
-"$mfr_work/env/bin/python" -I -B -m json.tool turns.json
-"$mfr_work/env/bin/fr" explain "$mfr_work/run.sqlite" --run "$mfr_run" \
-    --turn "$mfr_turn" > overview.json
-"$mfr_work/env/bin/python" -I -B -m json.tool overview.json
-"$mfr_work/env/bin/fr" explain "$mfr_work/run.sqlite" --run "$mfr_run" \
-    --turn "$mfr_turn" --model-call "$mfr_first" > first-call.json
-"$mfr_work/env/bin/python" -I -B -m json.tool first-call.json
-"$mfr_work/env/bin/fr" explain "$mfr_work/run.sqlite" --run "$mfr_run" \
-    --turn "$mfr_turn" --model-call "$mfr_second" > second-call.json
-"$mfr_work/env/bin/python" -I -B -m json.tool second-call.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool turns.json
+"$evidattice_work/env/bin/evidattice" explain "$evidattice_work/run.sqlite" --run "$evidattice_run" \
+    --turn "$evidattice_turn" > overview.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool overview.json
+"$evidattice_work/env/bin/evidattice" explain "$evidattice_work/run.sqlite" --run "$evidattice_run" \
+    --turn "$evidattice_turn" --model-call "$evidattice_first" > first-call.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool first-call.json
+"$evidattice_work/env/bin/evidattice" explain "$evidattice_work/run.sqlite" --run "$evidattice_run" \
+    --turn "$evidattice_turn" --model-call "$evidattice_second" > second-call.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool second-call.json
 ```
 
-`turns.json` locates the turn with `flags.text_mismatch=true`. Filters combine with AND. Search tool errors or unattributed operations in separate `fr turns` invocations when you want those populations independently.
+`turns.json` locates the turn with `flags.text_mismatch=true`. Filters combine with AND. Search tool errors or unattributed operations in separate `evidattice turns` invocations when you want those populations independently.
 
 `overview.json` provides turn-wide counts and `data.calls` with both model-call IDs. The healthy example has ten observed events, two model requests/responses, one decision and two operations. One operation is `tools/list` discovery, shown in `unassigned_operations` because it precedes model selection. The other is the selected `tools/call`. Its `data.detail` is null. Select a model call to inspect its detail.
 

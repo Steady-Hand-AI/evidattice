@@ -4,7 +4,7 @@ try:
     from ._mcp_native import _translate_error, _translate_result
 except ImportError as error:
     raise ImportError(
-        "The MCP observer requires the 'mcp' extra: install mcp-flightrecorder[mcp]."
+        "The MCP observer requires the 'mcp' extra: install evidattice[mcp]."
     ) from error
 
 from ._common import capture_scope, claim_evidence, validate_label, validate_retention_policy

@@ -3,7 +3,7 @@
 Change the server launch command from `SERVER_COMMAND ARGUMENT...` to:
 
 ```text
-fr proxy --record /absolute/path/to/new-recording.sqlite -- SERVER_COMMAND ARGUMENT...
+evidattice proxy --record /absolute/path/to/new-recording.sqlite -- SERVER_COMMAND ARGUMENT...
 ```
 
 The proxy connects one client to one child server. It forwards both byte streams without parsing and serializing them again, while a separate bounded observer attempts to record supported `tools/list` and `tools/call` exchanges. It uses the dependency-free core. The optional MCP SDK below belongs to the example peers, not the bridge.
@@ -15,8 +15,8 @@ Pass the child command as an argument vector after `--`, never as a shell comman
 An explicit file must be new. To avoid reusing a filename, pass an existing directory or a directory destination ending in `/`:
 
 ```text
-fr proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUMENT...
-fr proxy --record /absolute/path/to/recordings/ --require-recording -- SERVER_COMMAND ARGUMENT...
+evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUMENT...
+evidattice proxy --record /absolute/path/to/recordings/ --require-recording -- SERVER_COMMAND ARGUMENT...
 ```
 
 Each launch chooses a fresh timestamp/PID/random `.sqlite` name. The existing writer reserves the database atomically; the proxy never pre-creates it. A missing leaf directory is created privately only when its parent already exists. Existing directory permissions are not changed, and missing ancestor directories are not created recursively.
@@ -33,8 +33,8 @@ These commands install the pinned package and modern MCP extra, obtain the match
 
 ```sh
 set -eu
-mfr_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-"$mfr_python" -I -B - <<'PYTHON'
+evidattice_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+"$evidattice_python" -I -B - <<'PYTHON'
 import sqlite3, sys
 assert sys.implementation.name == "cpython"
 assert sys.version_info[:2] >= (3, 11)
@@ -43,14 +43,14 @@ assert getattr(sys, "_is_gil_enabled", lambda: True)()
 assert not sys.flags.optimize
 print(sys.version, sqlite3.sqlite_version, sys.executable)
 PYTHON
-mfr_work=$(mktemp -d /tmp/mfr-proxy-XXXXXX)
-"$mfr_python" -m venv "$mfr_work/env"
-"$mfr_work/env/bin/python" -m pip install 'mcp-flightrecorder[mcp]==0.5.24'
-git clone --depth 1 --branch 0.5.24 https://github.com/Steady-Hand-AI/mcp-flightrecorder.git "$mfr_work/source"
-mfr_source="$mfr_work/source"
-"$mfr_work/env/bin/python" -m pip check
-cd "$mfr_work"
-"$mfr_work/env/bin/python" -I -B - "$mfr_source" "$mfr_work" \
+evidattice_work=$(mktemp -d /tmp/evidattice-proxy-XXXXXX)
+"$evidattice_python" -m venv "$evidattice_work/env"
+"$evidattice_work/env/bin/python" -m pip install 'evidattice[mcp]==0.5.25'
+git clone --depth 1 --branch 0.5.25 https://github.com/Steady-Hand-AI/evidattice.git "$evidattice_work/source"
+evidattice_source="$evidattice_work/source"
+"$evidattice_work/env/bin/python" -m pip check
+cd "$evidattice_work"
+"$evidattice_work/env/bin/python" -I -B - "$evidattice_source" "$evidattice_work" \
     > client.json 2> proxy.stderr <<'PYTHON'
 import asyncio, json, sys
 from pathlib import Path
@@ -59,7 +59,7 @@ from mcp.client.stdio import StdioServerParameters
 
 source, work = map(Path, sys.argv[1:])
 python = sys.executable
-fr = str(Path(python).with_name("fr"))
+evidattice = str(Path(python).with_name("evidattice"))
 child = [python, "-I", "-B", str(source / "examples/proxy_server.py")]
 
 async def invoke(argv):
@@ -75,11 +75,11 @@ async def invoke(argv):
 
 async def main():
     direct = await invoke(child)
-    metadata = await invoke([fr, "proxy", "--record", str(work / "metadata.sqlite"),
+    metadata = await invoke([evidattice, "proxy", "--record", str(work / "metadata.sqlite"),
                              "--", *child])
-    content = await invoke([fr, "proxy", "--record", str(work / "content.sqlite"),
+    content = await invoke([evidattice, "proxy", "--record", str(work / "content.sqlite"),
                             "--capture", "content", "--", *child])
-    forwarding_only = await invoke([fr, "proxy", "--", *child])
+    forwarding_only = await invoke([evidattice, "proxy", "--", *child])
     assert direct == metadata == content == forwarding_only
     print(json.dumps({"direct": direct, "metadata": metadata, "content": content,
                       "forwarding_only": forwarding_only}, ensure_ascii=False))
@@ -87,30 +87,30 @@ async def main():
 asyncio.run(main())
 PYTHON
 cat proxy.stderr
-"$mfr_work/env/bin/fr" runs metadata.sqlite
-"$mfr_work/env/bin/fr" check metadata.sqlite --expect mcp
-"$mfr_work/env/bin/fr" doctor metadata.sqlite
-"$mfr_work/env/bin/fr" runs content.sqlite
-"$mfr_work/env/bin/fr" check content.sqlite --expect mcp
+"$evidattice_work/env/bin/evidattice" runs metadata.sqlite
+"$evidattice_work/env/bin/evidattice" check metadata.sqlite --expect mcp
+"$evidattice_work/env/bin/evidattice" doctor metadata.sqlite
+"$evidattice_work/env/bin/evidattice" runs content.sqlite
+"$evidattice_work/env/bin/evidattice" check content.sqlite --expect mcp
 ```
 
-Alternatively, extract `mcp_flightrecorder-0.5.24.tar.gz` from the [PyPI release files](https://pypi.org/project/mcp-flightrecorder/0.5.24/#files) and set `mfr_source` to its absolute extracted path instead of cloning. For a local candidate, install its exact matching wheel with the `[mcp]` extra and use its clean source export in place of the two public acquisition steps.
+Alternatively, extract `evidattice-0.5.25.tar.gz` from the [PyPI release files](https://pypi.org/project/evidattice/0.5.25/#files) and set `evidattice_source` to its absolute extracted path instead of cloning. For a local candidate, install its exact matching wheel with the `[mcp]` extra and use its clean source export in place of the two public acquisition steps.
 
 The client code is the same for each launch; only its server argument vector changes. Omitting `--record` forwards without creating a database. With recording enabled, the default is **metadata**, which omits bodies. `--capture content` explicitly allows retained tool arguments/results and may expose sensitive data. Names, IDs and other metadata can remain sensitive in either mode. Every explicit recording file must be fresh; an existing file is never overwritten. Directory mode chooses a fresh file for each launch.
 
 Check the run's close state and preserve `proxy.stderr`. A successful `check --expect mcp` verifies the available boundary evidence, not complete wire capture. Observer losses can happen before recorder admission and are reported on stderr; SQLite health does not account for all such losses. This example should produce one discovery operation and one tool operation, with no host turns, model calls, decisions or dispatches. `unattributed_operation` is an expected diagnostic. A passing host evidence gate is not expected for this MCP-only recording.
 
-For a quick operation view, plain `fr turns FILE --text` lists bounded MCP operations when the recording has no turns, with an explicit MCP-only banner. `--run` and `--limit` remain available. Turn filters, cursors and `--last` are not repurposed as operation selectors; JSON continues to return turns. Doctor explains unattributed operations in this scope. A directory can select a recent recording for browsing, but copy the reported absolute file and run ID before subsequent investigation; see the [agent workflow](agent-workflow.md).
+For a quick operation view, plain `evidattice turns FILE --text` lists bounded MCP operations when the recording has no turns, with an explicit MCP-only banner. `--run` and `--limit` remain available. Turn filters, cursors and `--last` are not repurposed as operation selectors; JSON continues to return turns. Doctor explains unattributed operations in this scope. A directory can select a recent recording for browsing, but copy the reported absolute file and run ID before subsequent investigation; see the [agent workflow](agent-workflow.md).
 
 ## Find retained payloads through the public reader
 
 There is no turn/model context to explain or trace. Use the existing bounded query interface to list operation facts and the referenced result artifacts. This is explicit reader access, not a connection to SQLite from application code. It is unavailable under `no_content=True`, even when the selected columns are metadata.
 
 ```sh
-"$mfr_work/env/bin/python" -I -B - "$mfr_work" > selected.json <<'PYTHON'
+"$evidattice_work/env/bin/python" -I -B - "$evidattice_work" > selected.json <<'PYTHON'
 import json, sys
 from pathlib import Path
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 
 work = Path(sys.argv[1])
 sql = """SELECT o.operation_id,o.method,o.name,o.status,o.link_basis,
@@ -144,17 +144,17 @@ for mode in ("metadata", "content"):
     selected[mode] = {"run_id": run_id, "operation": row, "payload": payload}
 print(json.dumps(selected, ensure_ascii=False))
 PYTHON
-"$mfr_work/env/bin/python" -I -B -m json.tool selected.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool selected.json
 ```
 
-`fr sql FILE SQL --params JSON --limit 20` exposes the same query reader, and `fr payload FILE ARTIFACT_ID --run RUN_ID --max-bytes 128` reads the selected retained window. Keep the returned `next_offset` for continuation. Check `ok`, `has_more`, unknowns and cutoffs before treating a bounded page as complete. A retained payload may be truncated or redacted; metadata-mode omission cannot be reversed. See the [query and payload contract](inspection.md#7-payload-and-arbitrary-read-only-sql).
+`evidattice sql FILE SQL --params JSON --limit 20` exposes the same query reader, and `evidattice payload FILE ARTIFACT_ID --run RUN_ID --max-bytes 128` reads the selected retained window. Keep the returned `next_offset` for continuation. Check `ok`, `has_more`, unknowns and cutoffs before treating a bounded page as complete. A retained payload may be truncated or redacted; metadata-mode omission cannot be reversed. See the [query and payload contract](inspection.md#7-payload-and-arbitrary-read-only-sql).
 
 ## Inspect the portable recording through MCP
 
 The inspector is a separate process, started after capture stops. Use the artifact ID discovered above; an MCP tool cannot run the query or choose another recording path. The following discovers default tools and the schema, reads the run and diagnosis, and confirms that there are no turns. A separate content-enabled session explicitly requests the selected payload.
 
 ```sh
-"$mfr_work/env/bin/python" -I -B - "$mfr_work" > inspection.json <<'PYTHON'
+"$evidattice_work/env/bin/python" -I -B - "$evidattice_work" > inspection.json <<'PYTHON'
 import asyncio, json, sys
 from pathlib import Path
 from mcp import Client
@@ -162,13 +162,13 @@ from mcp.client.stdio import StdioServerParameters
 
 work = Path(sys.argv[1])
 selected = json.loads((work / "selected.json").read_text())["content"]
-fr = str(Path(sys.executable).with_name("fr"))
+evidattice = str(Path(sys.executable).with_name("evidattice"))
 
 async def inspect_file(allow_content):
     args = ["mcp", str((work / "content.sqlite").resolve())]
     if allow_content:
         args.append("--allow-content")
-    async with Client(StdioServerParameters(command=fr, args=args, cwd=work),
+    async with Client(StdioServerParameters(command=evidattice, args=args, cwd=work),
                       read_timeout_seconds=10) as client:
         tools = await client.list_tools()
         names = {tool.name for tool in tools.tools}
@@ -204,7 +204,7 @@ async def main():
 
 asyncio.run(main())
 PYTHON
-"$mfr_work/env/bin/python" -I -B -m json.tool inspection.json
+"$evidattice_work/env/bin/python" -I -B -m json.tool inspection.json
 ```
 
 The inspector requires a stable portable file. For a live/WAL source, acquire a separate [snapshot](inspection.md#8-cli-and-local-snapshot); never remove WAL/SHM files to make it appear portable. Enabling `read_payload` does not change other tools' no-content policy. Recording data is untrusted input; no-content output is not anonymization. The [MCP inspection contract](mcp-inspection.md) covers per-call budgets and errors.

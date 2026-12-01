@@ -17,8 +17,8 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations.openai_chat import ModelEvidence, wrap_model
+from evidattice import Recorder
+from evidattice.integrations.openai_chat import ModelEvidence, wrap_model
 
 
 COVERAGE = {"producers": {"model": "test.model", "host": "test.host", "mcp": "test.mcp"}}
@@ -716,10 +716,10 @@ def test_capture_losses_log_without_evidence_or_private_content(
             assert returned.choices[0].message.content == secret
             assert len(seen["kwargs"]) == 1
 
-    with caplog.at_level(logging.WARNING, logger="mcp_flightrecorder.integrations"):
+    with caplog.at_level(logging.WARNING, logger="evidattice.integrations"):
         run_sdk_async(run())
     records = [record for record in caplog.records
-               if record.name.startswith("mcp_flightrecorder.integrations.")]
+               if record.name.startswith("evidattice.integrations.")]
     assert [record.getMessage() for record in records] == [
         "integration_capture_loss reason=request_unavailable",
         "integration_capture_loss reason=projection_failed",
@@ -785,7 +785,7 @@ def test_failing_log_handler_preserves_native_outcome(
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
-    logger = logging.getLogger("mcp_flightrecorder.integrations")
+    logger = logging.getLogger("evidattice.integrations")
     handler = BrokenHandler()
     logger.addHandler(handler)
     try:
@@ -1977,7 +1977,7 @@ def test_stream_byte_limit_exact_boundary(recording_factory, run_sdk_async, over
                          ids=["content-overflow-chunk", "content-later-chunk",
                               "metadata-overflow-chunk", "metadata-later-chunk"])
 def test_stream_late_tool_survives_body_overflow(recording_factory, run_sdk_async, monkeypatch, capture, placement):
-    from mcp_flightrecorder.integrations import _model_stream
+    from evidattice.integrations import _model_stream
 
     rec, path = recording_factory(capture=capture)
     cap = 1_048_576
@@ -2345,10 +2345,10 @@ def test_repeated_stream_projection_losses_log_once_per_invocation(
             assert len(returned) == len(values)
             assert all(actual is expected for actual, expected in zip(returned, decoded))
 
-    with caplog.at_level(logging.WARNING, logger="mcp_flightrecorder.integrations"):
+    with caplog.at_level(logging.WARNING, logger="evidattice.integrations"):
         run_sdk_async(run())
     messages = [record.getMessage() for record in caplog.records
-                if record.name.startswith("mcp_flightrecorder.integrations.")]
+                if record.name.startswith("evidattice.integrations.")]
     assert messages == ["integration_capture_loss reason=projection_failed"]
     rows, _, _ = persisted(rec, path)
     assert rows[-1]["state"] == "partial"
@@ -2629,7 +2629,7 @@ def test_model_request_retention_preserves_topology_or_omits_before_admission(
             assert accepted(evidence.request).losses == (() if change == "position-replacement" else ("body_omitted",))
             accepted(evidence.response)
 
-    with caplog.at_level(logging.WARNING, logger="mcp_flightrecorder.integrations"):
+    with caplog.at_level(logging.WARNING, logger="evidattice.integrations"):
         run_sdk_async(run())
     rows, artifacts, _ = persisted(rec, path)
     assert [row["kind"] for row in rows] == ["model.request", "model.response"] and calls == ["model.request", "model.response"]
@@ -2641,7 +2641,7 @@ def test_model_request_retention_preserves_topology_or_omits_before_admission(
     if invalid:
         assert attempts[0][1] == {"policy_id": "adapter_policy_error", "omitted_reason": "retention_policy_failed"}
     assert evidence.losses == (("retention_policy_failed",) if invalid else ())
-    records = [r for r in caplog.records if r.name.startswith("mcp_flightrecorder.integrations.")]
+    records = [r for r in caplog.records if r.name.startswith("evidattice.integrations.")]
     assert [r.getMessage() for r in records] == (["integration_capture_loss reason=retention_policy_failed"] if invalid else [])
     assert all(marker not in repr(r.__dict__) and r.exc_info is None and r.stack_info is None for r in records)
     if invalid:
@@ -2689,7 +2689,7 @@ def test_model_policy_failures_omit_all_bodies_once_without_native_retry(
             assert result.choices[0].message.content == marker
             assert [accepted(value).losses for value in [evidence.request, evidence.decisions[0].receipt, evidence.response]] == [("body_omitted",)] * 3
 
-    with caplog.at_level(logging.WARNING, logger="mcp_flightrecorder.integrations"):
+    with caplog.at_level(logging.WARNING, logger="evidattice.integrations"):
         run_sdk_async(run())
     rows, artifacts, _ = persisted(rec, path)
     assert [row["kind"] for row in rows] == calls == ["model.request", "model.tool_call", "model.response"]
@@ -2702,7 +2702,7 @@ def test_model_policy_failures_omit_all_bodies_once_without_native_retry(
         assert artifact["observed_bytes"] > 0
     assert all(marker not in (artifact["body_text"] or "") for artifact in artifacts.values())
     assert evidence.losses == ("retention_policy_failed",)
-    records = [r for r in caplog.records if r.name.startswith("mcp_flightrecorder.integrations.")]
+    records = [r for r in caplog.records if r.name.startswith("evidattice.integrations.")]
     assert [r.getMessage() for r in records] == ["integration_capture_loss reason=retention_policy_failed"]
     assert all(marker not in repr(r.__dict__) and r.exc_info is None and r.stack_info is None for r in records)
     token = rows[1]["details"]["args_digest"]

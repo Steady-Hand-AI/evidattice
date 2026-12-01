@@ -14,15 +14,15 @@ import sys
 
 import pytest
 
-import mcp_flightrecorder
-from mcp_flightrecorder import Recorder, inspect
+import evidattice
+from evidattice import Recorder, inspect
 
 from .fixture_checks import body, reconstruct
 
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/tool_roundtrip.py"
-CLI = str(Path(sys.executable).parent / "fr")
+CLI = str(Path(sys.executable).parent / "evidattice")
 QUESTION = "Use the answer tool, then report its result."
 TOOLS = [{"type": "function", "function": {
     "name": "answer", "description": "Return the example's answer.",
@@ -104,7 +104,7 @@ def recording(tmp_path_factory):
 
 def test_installed_example_preserves_native_work_with_capture_disabled(recording):
     path, captured, script = recording
-    installed = Path(mcp_flightrecorder.__file__).resolve()
+    installed = Path(evidattice.__file__).resolve()
     assert sys.prefix != sys.base_prefix
     assert installed.is_relative_to(Path(sys.prefix).resolve())
     assert any(installed.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())

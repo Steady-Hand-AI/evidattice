@@ -16,13 +16,13 @@ from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, In
 import pytest
 from pytest_check import check
 
-import mcp_flightrecorder
-from mcp_flightrecorder import inspect
+import evidattice
+from evidattice import inspect
 
 
 PEER = Path(__file__).parent / "producers/proxy_sdk_peer.py"
 BOOTSTRAP = Path(__file__).parent / "producers/proxy_peer.py"
-FR = str(Path(sys.executable).with_name("fr"))
+CLI = str(Path(sys.executable).with_name("evidattice"))
 STATE = "opaque continuation café 🌱 /?=not-a-proxy-token"
 
 
@@ -94,10 +94,10 @@ async def exercise(directory, mode, *, fault=None, scenario="ordinary"):
         command, args = sys.executable, ["-I", "-B", str(BOOTSTRAP), "bootstrap", "--fault", fault,
             "--evidence", str(directory / "fault.jsonl"), "--", *proxy_args]
     else:
-        command, args = FR, proxy_args
-    assert "site-packages" in mcp_flightrecorder.__file__, "SDK acceptance must execute the installed candidate."
+        command, args = CLI, proxy_args
+    assert "site-packages" in evidattice.__file__, "SDK acceptance must execute the installed candidate."
     (directory / "launch.json").write_text(json.dumps({"command": command, "args": args,
-        "cwd": str(directory), "installed_origin": mcp_flightrecorder.__file__}, indent=2) + "\n")
+        "cwd": str(directory), "installed_origin": evidattice.__file__}, indent=2) + "\n")
     params = StdioServerParameters(command=command, args=args, cwd=directory)
     outcomes = []
     claimed = []

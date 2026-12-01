@@ -15,9 +15,9 @@ from openai import AsyncOpenAI
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations.mcp_client import OperationEvidence, wrap_mcp
-from mcp_flightrecorder.integrations.openai_chat import ModelEvidence, wrap_model
+from evidattice import Recorder
+from evidattice.integrations.mcp_client import OperationEvidence, wrap_mcp
+from evidattice.integrations.openai_chat import ModelEvidence, wrap_model
 
 
 ROOT = Path(__file__).resolve().parents[1]

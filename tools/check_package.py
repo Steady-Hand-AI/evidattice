@@ -41,9 +41,9 @@ CONTENT_PATTERNS = {
     "provider key": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"),
 }
 URLS = {
-    "Repository": "https://github.com/Steady-Hand-AI/mcp-flightrecorder",
-    "Issues": "https://github.com/Steady-Hand-AI/mcp-flightrecorder/issues",
-    "Documentation": "https://github.com/Steady-Hand-AI/mcp-flightrecorder/blob/main/README.md",
+    "Repository": "https://github.com/Steady-Hand-AI/evidattice",
+    "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
+    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md",
 }
 
 
@@ -174,10 +174,10 @@ def check_metadata(data: bytes, project: dict, readme: bytes) -> None:
 
 
 def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: dict) -> None:
-    prefix = f"mcp_flightrecorder-{project['version']}.dist-info/"
+    prefix = f"evidattice-{project['version']}.dist-info/"
     copied = {name.removeprefix("src/"): data for name, data in source.items()
-              if name.startswith("src/mcp_flightrecorder/")}
-    copied["mcp_flightrecorder/schema.sql"] = source["sql/schema.sql"]
+              if name.startswith("src/evidattice/")}
+    copied["evidattice/schema.sql"] = source["sql/schema.sql"]
     for name in ("LICENSE", "NOTICE"):
         copied[prefix + "licenses/" + name] = source[name]
     generated = {prefix + name for name in ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD")}
@@ -186,6 +186,7 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
         require(members[name] == data, f"wheel content differs from source: {name}")
     check_metadata(members[prefix + "METADATA"], project, source["README.md"])
     check_entrypoints(members[prefix + "entry_points.txt"])
+    require(members[prefix + "top_level.txt"] == b"evidattice\n", "incorrect import package")
     rows = list(csv.reader(io.StringIO(members[prefix + "RECORD"].decode())))
     require(all(len(row) == 3 for row in rows), "malformed wheel RECORD")
     require(len(rows) == len(members), "duplicate or missing wheel RECORD row")
@@ -201,18 +202,18 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
 
 def check_entrypoints(data: bytes) -> None:
     require(data.decode().strip() ==
-            "[console_scripts]\nfr = mcp_flightrecorder.cli:main\nmcp-flightrecorder = mcp_flightrecorder.cli:main",
+            "[console_scripts]\nevidattice = evidattice.cli:main",
             "incorrect CLI entrypoints")
 
 
 def check_sdist(members: dict[str, bytes], source: dict[str, bytes], project: dict) -> None:
-    prefix = f"mcp_flightrecorder-{project['version']}/"
+    prefix = f"evidattice-{project['version']}/"
     require(all(name.startswith(prefix) for name in members), "incorrect sdist root")
     members = {name.removeprefix(prefix): data for name, data in members.items()}
     # Repository automation is not needed to rebuild the source distribution.
     copied = {name: data for name, data in source.items()
               if name != ".gitignore" and not name.startswith(".github/")}
-    egg = "src/mcp_flightrecorder.egg-info/"
+    egg = "src/evidattice.egg-info/"
     generated = {"PKG-INFO", "setup.cfg"} | {egg + name for name in (
         "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt", "requires.txt", "top_level.txt")}
     exact(set(members), set(copied) | generated, "sdist")
@@ -221,6 +222,7 @@ def check_sdist(members: dict[str, bytes], source: dict[str, bytes], project: di
     check_metadata(members["PKG-INFO"], project, source["README.md"])
     check_metadata(members[egg + "PKG-INFO"], project, source["README.md"])
     check_entrypoints(members[egg + "entry_points.txt"])
+    require(members[egg + "top_level.txt"] == b"evidattice\n", "incorrect import package")
     exact(set(members[egg + "SOURCES.txt"].decode().splitlines()),
           set(members) - {"PKG-INFO", "setup.cfg"}, "sdist build manifest")
 
@@ -233,7 +235,7 @@ def inventory(members: dict[str, bytes]) -> list[dict]:
 def check(source: Path, wheel: Path | None = None, sdist: Path | None = None) -> dict:
     members = read_source(source)
     project = tomllib.loads(members["pyproject.toml"].decode())["project"]
-    require(project["name"] == "mcp-flightrecorder" and project["version"] == "0.5.24"
+    require(project["name"] == "evidattice" and project["version"] == "0.5.25"
             and project["requires-python"] == ">=3.11" and project["license"] == "Apache-2.0"
             and project["urls"] == URLS and project["readme"] == "README.md", "incorrect project identity")
     report = {"status": "PASS", "source": inventory(members)}

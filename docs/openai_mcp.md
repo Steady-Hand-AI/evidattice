@@ -8,24 +8,24 @@ The example runs genuine `AsyncOpenAI` and MCP clients through `AgentRecorder`. 
 
 Start in an empty working directory. Install the pinned package and four SDK dependencies, then download the matching tagged source archive. The package comes from the installed wheel. The archive supplies the source-shipped examples.
 
-Use a supported GIL-enabled CPython 3.11+ with normal assertions. Set `MFR_PYTHON` if `python3` is not your intended interpreter. Keep the following commands in one shell session.
+Use a supported GIL-enabled CPython 3.11+ with normal assertions. Set `EVIDATTICE_PYTHON` if `python3` is not your intended interpreter. Keep the following commands in one shell session.
 
 ```sh
 set -eu
-mfr_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-mfr_work=$(mktemp -d /tmp/mfr-openai-mcp-XXXXXX)
-"$mfr_python" -m venv "$mfr_work/env"
-"$mfr_work/env/bin/python" -m pip install mcp-flightrecorder==0.5.24 \
+evidattice_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+evidattice_work=$(mktemp -d /tmp/evidattice-openai-mcp-XXXXXX)
+"$evidattice_python" -m venv "$evidattice_work/env"
+"$evidattice_work/env/bin/python" -m pip install evidattice==0.5.25 \
     'openai==3.49.0' 'mcp==2.3.0' 'mcp-types==2.3.0' 'httpx2==2.16.0'
-curl -fsSL https://github.com/Steady-Hand-AI/mcp-flightrecorder/archive/refs/tags/0.5.24.tar.gz -o "$mfr_work/source.tar.gz"
-tar -xzf "$mfr_work/source.tar.gz" -C "$mfr_work"
-mfr_source=$(cd "$mfr_work/mcp-flightrecorder-0.5.24" && pwd -P)
-"$mfr_work/env/bin/python" -m pip check
-cd "$mfr_work"
-"$mfr_work/env/bin/python" -I -B - <<'PYTHON'
+curl -fsSL https://github.com/Steady-Hand-AI/evidattice/archive/refs/tags/0.5.25.tar.gz -o "$evidattice_work/source.tar.gz"
+tar -xzf "$evidattice_work/source.tar.gz" -C "$evidattice_work"
+evidattice_source=$(cd "$evidattice_work/evidattice-0.5.25" && pwd -P)
+"$evidattice_work/env/bin/python" -m pip check
+cd "$evidattice_work"
+"$evidattice_work/env/bin/python" -I -B - <<'PYTHON'
 from importlib.metadata import version
-import mcp_flightrecorder
-print(mcp_flightrecorder.__version__, mcp_flightrecorder.__file__)
+import evidattice
+print(evidattice.__version__, evidattice.__file__)
 for name in ("openai", "mcp", "mcp-types", "httpx2"):
     print(name, version(name))
 PYTHON
@@ -33,16 +33,16 @@ PYTHON
 
 The four SDK pins match the existing [integration requirements](../requirements/integration.txt). Retain the printed installed versions and package origin with your results.
 
-Alternatively, extract `mcp_flightrecorder-0.5.24.tar.gz` from the [PyPI release files](https://pypi.org/project/mcp-flightrecorder/0.5.24/#files) and set `mfr_source` to the absolute path of its `mcp_flightrecorder-0.5.24` directory instead of downloading the tagged archive. Keep the whole `examples/` directory intact and continue with the same commands outside that directory.
+Alternatively, extract `evidattice-0.5.25.tar.gz` from the [PyPI release files](https://pypi.org/project/evidattice/0.5.25/#files) and set `evidattice_source` to the absolute path of its `evidattice-0.5.25` directory instead of downloading the tagged archive. Keep the whole `examples/` directory intact and continue with the same commands outside that directory.
 
 ## Run the complete host
 
 Run the faithful single-text case with a fresh recording path.
 
 ```sh
-"$mfr_work/env/bin/python" -I -B "$mfr_source/examples/openai_mcp.py" \
-    --case single --output "$mfr_work/single.sqlite" > "$mfr_work/single.txt"
-cat "$mfr_work/single.txt"
+"$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/openai_mcp.py" \
+    --case single --output "$evidattice_work/single.sqlite" > "$evidattice_work/single.txt"
+cat "$evidattice_work/single.txt"
 ```
 
 The command prints the recording path and separate `evidence` and `application` outcomes. The application check reads actual SDK request bytes observed by the peer. It verifies the selected tool call and the exact submitted tool message against independently authored expectations.
@@ -80,26 +80,26 @@ The evidence assertion uses the application's stated minimum activity: one turn,
 Run the remaining faithful cases with distinct files.
 
 ```sh
-for mfr_case in multiple tool-error prepared; do
-    "$mfr_work/env/bin/python" -I -B "$mfr_source/examples/openai_mcp.py" \
-        --case "$mfr_case" --output "$mfr_work/$mfr_case.sqlite" > "$mfr_work/$mfr_case.txt"
-    cat "$mfr_work/$mfr_case.txt"
+for evidattice_case in multiple tool-error prepared; do
+    "$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/openai_mcp.py" \
+        --case "$evidattice_case" --output "$evidattice_work/$evidattice_case.sqlite" > "$evidattice_work/$evidattice_case.txt"
+    cat "$evidattice_work/$evidattice_case.txt"
 done
 ```
 
 The next two controls intentionally exit 2. The shell checks that specific exit, while the printed evidence and application outcomes remain separate. Read errors or configuration errors remain distinct from these expected failures.
 
 ```sh
-for mfr_case in joined unsupported; do
-    if "$mfr_work/env/bin/python" -I -B "$mfr_source/examples/openai_mcp.py" \
-        --case "$mfr_case" --output "$mfr_work/$mfr_case.sqlite" > "$mfr_work/$mfr_case.txt"; then
-        echo "Expected $mfr_case to exit 2" >&2
+for evidattice_case in joined unsupported; do
+    if "$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/openai_mcp.py" \
+        --case "$evidattice_case" --output "$evidattice_work/$evidattice_case.sqlite" > "$evidattice_work/$evidattice_case.txt"; then
+        echo "Expected $evidattice_case to exit 2" >&2
         exit 1
     else
-        mfr_exit=$?
-        test "$mfr_exit" -eq 2
+        evidattice_exit=$?
+        test "$evidattice_exit" -eq 2
     fi
-    cat "$mfr_work/$mfr_case.txt"
+    cat "$evidattice_work/$evidattice_case.txt"
 done
 ```
 
@@ -110,9 +110,9 @@ The joined case deliberately changes the answer after binding it. Fix the host's
 The existing readers expose the same recording after the host has closed it.
 
 ```sh
-"$mfr_work/env/bin/fr" doctor "$mfr_work/single.sqlite"
-"$mfr_work/env/bin/fr" turns "$mfr_work/single.sqlite" --last --text
-"$mfr_work/env/bin/fr" gate "$mfr_work/single.sqlite" \
+"$evidattice_work/env/bin/evidattice" doctor "$evidattice_work/single.sqlite"
+"$evidattice_work/env/bin/evidattice" turns "$evidattice_work/single.sqlite" --last --text
+"$evidattice_work/env/bin/evidattice" gate "$evidattice_work/single.sqlite" \
     --expect model,host,mcp --min-turns 1 \
     --min-model-requests 2 --min-model-responses 2 --min-decisions 1 \
     --min-tool-calls 1 --min-answer-occurrences 1 --text

@@ -12,8 +12,8 @@ import time
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder import inspect as reader
+from evidattice import Recorder
+from evidattice import inspect as reader
 
 from .recordings import integration_recording
 
@@ -593,7 +593,7 @@ def test_completed_check_cli_exits_and_failure_precedence(recording, case, exit_
         if "unknown" in case:
             connection.execute("UPDATE runs SET close_state='open',ended_at=NULL")
     before = hashlib.sha256(path.read_bytes()).hexdigest()
-    process = subprocess.run([sys.executable, "-I", "-B", "-m", "mcp_flightrecorder", "check", str(path), "--run", symbols["R"]], cwd=path.parent, capture_output=True, text=True, timeout=20)
+    process = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice", "check", str(path), "--run", symbols["R"]], cwd=path.parent, capture_output=True, text=True, timeout=20)
     assert process.stdout, f"Completed checks must emit one JSON result, including failing checks: {process.stderr}"
     value = json.loads(process.stdout)
     check.is_true(value["ok"], msg="Check result failure/unknown statuses remain successful reads with complete counts.")
@@ -603,7 +603,7 @@ def test_completed_check_cli_exits_and_failure_precedence(recording, case, exit_
 
 @pytest.mark.parametrize("failure,expected", [("deadline", "query_timeout"), ("database", "recording_unreadable")])
 def test_aggregate_failure_never_returns_partially_successful_items(recording, monkeypatch, failure, expected):
-    from mcp_flightrecorder import _inspect_checks, _inspect_common
+    from evidattice import _inspect_checks, _inspect_common
     path, symbols = recording
     original = _inspect_checks._storage_state
     visited = []
@@ -848,15 +848,15 @@ def test_known_binding_contradictions_slice_preserves_claims_and_missing_rows(co
 def test_known_binding_contradictions_installed_cli_parity(contradictory_bindings):
     path, symbols, case, _ = contradictory_bindings
     entry, no_content = {
-        "overlapping-bindings": ("fr", False),
+        "overlapping-bindings": ("evidattice", False),
         "coherent-later-witness": ("module", True),
-        "disappeared-witness-membership": ("fr", False),
+        "disappeared-witness-membership": ("evidattice", False),
         "absent-binding-handle": ("module", True),
     }[case]
     before = hashlib.sha256(path.read_bytes()).hexdigest()
-    cli = Path(sys.executable).with_name("fr")
-    assert entry != "fr" or cli.is_file(), "The entry-point regression must execute this worker's installed fr, never a source-tree substitute."
-    prefix = [str(cli)] if entry == "fr" else [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder"]
+    cli = Path(sys.executable).with_name("evidattice")
+    assert entry != "evidattice" or cli.is_file(), "The entry-point regression must execute this worker's installed evidattice, never a source-tree substitute."
+    prefix = [str(cli)] if entry == "evidattice" else [sys.executable, "-I", "-B", "-m", "evidattice"]
     outside = path.parent / "outside-checkout"
     outside.mkdir()
     common = ["--run", symbols["R"], "--max-output-bytes", "1048576"] + (["--no-content"] if no_content else [])

@@ -18,9 +18,9 @@ from mcp.server import Server
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import MISSING, Recorder
-from mcp_flightrecorder.integrations._common import policy_retention
-from mcp_flightrecorder.integrations.mcp_client import OperationEvidence, wrap_mcp
+from evidattice import MISSING, Recorder
+from evidattice.integrations._common import policy_retention
+from evidattice.integrations.mcp_client import OperationEvidence, wrap_mcp
 
 
 COVERAGE = {"producers": {"model": "test.model", "host": "test.host", "mcp": "test.mcp"}}
@@ -1259,7 +1259,7 @@ def test_mcp_policy_failures_omit_once_without_raw_fallback(
             check.equal(value.content[0].text, marker, msg="Policy failure cannot redact or replace the native result.")
             check.equal((len(calls), len(server_calls["call"])), (1, 1), msg="A policy failure neither retries nor suppresses the native call.")
             check.equal(server_calls["call"][0].arguments, {"text": marker}, msg="The real peer receives the original private arguments.")
-    with caplog.at_level(logging.WARNING, logger="mcp_flightrecorder.integrations._common"):
+    with caplog.at_level(logging.WARNING, logger="evidattice.integrations._common"):
         run_sdk_async(exercise())
     closed = finish(rec)
     fixed = {"policy_id": "adapter_policy_error", "omitted_reason": "retention_policy_failed"}
@@ -1278,7 +1278,7 @@ def test_mcp_policy_failures_omit_once_without_raw_fallback(
         check.is_true(row["details"]["complete"], msg="Omitting policy-failed content does not erase the complete original observation.")
         check.is_not_in(marker, row["details_json"], msg="Private callback text cannot leak into control metadata.")
     check.equal(query(path, "SELECT status FROM operations"), [{"status": "ok"}], msg="The native success remains the recorded terminal status.")
-    messages = [record.getMessage() for record in caplog.records if record.name == "mcp_flightrecorder.integrations._common"]
+    messages = [record.getMessage() for record in caplog.records if record.name == "evidattice.integrations._common"]
     check.equal(messages, ["integration_capture_loss reason=retention_policy_failed"],
                 msg="The observer logs only its fixed bounded reason, once for the invocation.")
     check.is_not_in(marker, caplog.text + repr((evidence.start, evidence.terminal, evidence.losses)),

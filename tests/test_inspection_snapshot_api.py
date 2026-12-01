@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 
 from .test_inspection_snapshot import closed_recording, live_recording, _source_facts
 
@@ -18,7 +18,7 @@ def test_public_snapshot_default_and_installed_cli_share_live_source(live_record
     python_output, cli_output = tmp_path / "python.sqlite", tmp_path / "cli.sqlite"
     actual = inspect.snapshot(source, python_output)
     command = subprocess.run(
-        [str(Path(sys.executable).with_name("fr")), "snapshot", str(source), str(cli_output)],
+        [str(Path(sys.executable).with_name("evidattice")), "snapshot", str(source), str(cli_output)],
         cwd=tmp_path, capture_output=True, text=True, timeout=15,
     )
     assert command.returncode == 0 and not command.stderr
@@ -42,7 +42,7 @@ def test_public_snapshot_refuses_owned_destinations(closed_recording, tmp_path, 
     result = inspect.snapshot(closed_recording, output)
     assert not result["ok"] and result["error"]["reason"] == reason
     assert output.read_bytes() == before
-    assert not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
 
 
 @pytest.mark.parametrize("timeout", [0, 31, True])
@@ -50,11 +50,11 @@ def test_public_snapshot_validates_deadline_before_destination(closed_recording,
     output = tmp_path / "invalid.sqlite"
     result = inspect.snapshot(closed_recording, output, timeout=timeout)
     assert not result["ok"] and result["error"]["code"] == "invalid_request"
-    assert not output.exists() and not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not output.exists() and not list(tmp_path.glob(".evidattice-snapshot-*"))
 
 
 def test_public_snapshot_backup_failure_removes_private_stage(closed_recording, tmp_path, monkeypatch):
-    import mcp_flightrecorder._snapshot as implementation
+    import evidattice._snapshot as implementation
 
     output = tmp_path / "failed.sqlite"
     before = closed_recording.read_bytes()
@@ -66,5 +66,5 @@ def test_public_snapshot_backup_failure_removes_private_stage(closed_recording, 
     monkeypatch.setattr(implementation, "_backup", fail)
     result = inspect.snapshot(closed_recording, output)
     assert not result["ok"] and result["error"]["code"] == "recording_unreadable"
-    assert not output.exists() and not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not output.exists() and not list(tmp_path.glob(".evidattice-snapshot-*"))
     assert closed_recording.read_bytes() == before

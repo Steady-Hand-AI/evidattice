@@ -20,15 +20,15 @@ from mcp.shared.exceptions import MCPError
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder._mcp_inspect import _Recording
+from evidattice import Recorder, inspect
+from evidattice._mcp_inspect import _Recording
 
 from .recordings import integration_recording
 
 
 URI = "mfr://schema/inspection"
 TOOLS = {"summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
-FR = str(Path(sys.executable).with_name("fr"))
+CLI = str(Path(sys.executable).with_name("evidattice"))
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 SECRET = "retained-only secret 🌱 café "
 COVERAGE = {"producers": {"model": "fixture.model", "host": "fixture.host", "mcp": None},
@@ -53,7 +53,7 @@ async def client(path, tmp_path, *, allow_content=False):
     outside = tmp_path / "outside-checkout"
     outside.mkdir(exist_ok=True)
     args = ["mcp", str(path), *(["--allow-content"] if allow_content else [])]
-    async with Client(StdioServerParameters(command=FR, args=args, cwd=outside),
+    async with Client(StdioServerParameters(command=CLI, args=args, cwd=outside),
                       read_timeout_seconds=10) as native:
         yield native
 
@@ -82,12 +82,15 @@ def test_installed_stdio_discovery_and_reader_equivalent_navigation(recording, t
     path, s = recording
     before = inventory(path)
     probe = subprocess.run([sys.executable, "-I", "-B", "-c",
-                            "import mcp_flightrecorder; print(mcp_flightrecorder.__file__)"],
+                            "import evidattice; print(evidattice.__file__)"],
                            cwd=tmp_path, capture_output=True, text=True, timeout=10)
-    assert probe.returncode == 0 and "site-packages" in probe.stdout, "The genuine fr child must use the installed distribution outside the checkout."
+    assert probe.returncode == 0 and "site-packages" in probe.stdout, "The genuine evidattice child must use the installed distribution outside the checkout."
 
     async def scenario():
         async with client(path, tmp_path) as native:
+            assert native.server_info is not None
+            assert native.server_info.name == "evidattice-inspection"
+            assert native.server_info.version == "0.5.25"
             declarations = await native.list_tools()
             check.equal({tool.name for tool in declarations.tools}, TOOLS,
                         msg="The default server exposes exactly five bounded read-only tools.")
@@ -272,7 +275,7 @@ def test_startup_refuses_filesets_before_sqlite_can_touch_them(recording, tmp_pa
     else:
         path.write_bytes(b"PRIVATE-INVALID-DATABASE-BYTES")
     before = inventory(path)
-    child = subprocess.run([FR, "mcp", str(path)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
+    child = subprocess.run([CLI, "mcp", str(path)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
     check.equal(child.returncode, 3, msg="Unsafe/nonportable startup input has the storage-class refusal exit.")
     check.equal(child.stdout, "", msg="Startup refusal never writes prose to MCP stdout.")
     check.is_not_in("Traceback", child.stderr, msg="Startup storage failure is safe and concise.")
@@ -347,7 +350,7 @@ def test_reader_owns_connections_and_refuses_changed_file(recording, monkeypatch
 def test_clean_stdio_eof_exits_without_nonprotocol_output(recording, tmp_path):
     path, _ = recording
     before = inventory(path)
-    child = subprocess.run([FR, "mcp", str(path)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
+    child = subprocess.run([CLI, "mcp", str(path)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
     check.equal(child.returncode, 0, msg="Normal transport EOF reaps the owned server process.")
     check.equal(child.stdout, "", msg="The idle server produces no banner or other nonprotocol stdout.")
     check.equal(child.stderr, "", msg="Clean shutdown has no traceback or cleanup error.")

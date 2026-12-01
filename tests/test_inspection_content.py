@@ -13,7 +13,7 @@ import sqlite3
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 from .recordings import integration_recording
 
@@ -340,7 +340,7 @@ def literal_payload_envelope(artifact, body, text, *, offset=0, cutoffs=(), omit
 
 @pytest.mark.parametrize("kind", ["ascii", "control", "mixed"])
 def test_payload_large_window_exact_maximal_prefix(tmp_path, monkeypatch, kind):
-    from mcp_flightrecorder import _inspect_common, _inspect_navigation
+    from evidattice import _inspect_common, _inspect_navigation
 
     path = input_copy(tmp_path)
     if kind == "ascii":

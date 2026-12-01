@@ -11,7 +11,7 @@ import runpy
 import tempfile
 import unittest
 
-from mcp_flightrecorder.testing import EvidenceReadError, assert_evidence
+from evidattice.testing import EvidenceReadError, assert_evidence
 
 
 # Load the sibling host example. The product comes from the installed package.
@@ -20,7 +20,7 @@ run_host = runpy.run_path(str(Path(__file__).with_name("host.py")))["run_host"]
 
 class HostRegression(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="mfr-regression-")
+        directory = tempfile.TemporaryDirectory(prefix="evidattice-regression-")
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "recording.sqlite"
 

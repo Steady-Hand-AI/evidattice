@@ -74,7 +74,7 @@ def main(argv=None):
         parent = args.output_dir.resolve(strict=True) if args.output_dir is not None else Path(tempfile.gettempdir()).resolve()
         if not parent.is_dir() or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in str(parent)):
             parser.error("Choose an existing output directory without control characters in its path.")
-        folder = Path(tempfile.mkdtemp(prefix="mfr-demo-", dir=parent))
+        folder = Path(tempfile.mkdtemp(prefix="evidattice-demo-", dir=parent))
     except (OSError, RuntimeError):
         parser.error("Could not create a fresh recording directory under the requested parent.")
     cases = (("faithful", "PASS", 0), ("mutated", "FAIL", 2), ("incomplete", "UNKNOWN", 4), ("mixed", "UNKNOWN", 4))
@@ -83,16 +83,16 @@ def main(argv=None):
     print("Synthetic controlled observations. No provider or credentials are used.")
     print("Recordings: " + shlex.quote(str(folder)))
     print("The mutated fixture changes submitted text from 42 to 43. The incomplete fixture disables comparisons.")
-    uvx = ["uvx", "--from", f"mcp-flightrecorder=={__version__}", "mcp-flightrecorder"]
+    uvx = ["uvx", "--from", f"evidattice=={__version__}", "evidattice"]
     for case, status, exit_code in cases:
         command = ["gate", str(folder / (case + ".sqlite")), "--expect", "model,host,mcp",
                    "--min-answer-occurrences", "1", "--text"]
         print(f"\n{case}: expected {status} (exit {exit_code})")
-        print(shlex.join(["fr", *command]))
+        print(shlex.join(["evidattice", *command]))
         print(shlex.join([*uvx, *command]))
         if case == "mixed":
             print("Mixed, MCP comparison scope: expected PASS (exit 0), one local comparison excluded.")
-            print(shlex.join(["fr", *command, "--answers", "mcp"]))
+            print(shlex.join(["evidattice", *command, "--answers", "mcp"]))
             print(shlex.join([*uvx, *command, "--answers", "mcp"]))
     return 0
 

@@ -5,7 +5,7 @@ fixture configuration, standard asyncio runner and labelled recording fixture.
 """
 import pytest
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 from ..native.test_session import (
     test_session_surface_shared_receipts_and_unawaited_ownership,

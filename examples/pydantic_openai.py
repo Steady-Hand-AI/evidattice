@@ -16,8 +16,8 @@ from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder.integrations.openai_chat import wrap_model
+from evidattice import Recorder, inspect
+from evidattice.integrations.openai_chat import wrap_model
 
 PROMPT = "Explain the café result: ✓"
 INSTRUCTION = "Reply using the supplied fixture outcome."

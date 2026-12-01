@@ -13,11 +13,11 @@ import time
 
 import pytest
 
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 
 
 PEER = Path(__file__).resolve().parent / "producers/proxy_peer.py"
-FR = str(Path(sys.executable).with_name("fr"))
+CLI = str(Path(sys.executable).with_name("evidattice"))
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="The proxy qualifies POSIX pipe/process ownership.")
 
 
@@ -60,7 +60,7 @@ def proxy(argv, recording=None, *, capture="content", fault=None, evidence=None,
         if release is not None:
             prefix += ["--release", str(release)]
         return [*prefix, "--", *args]
-    return [FR, *args]
+    return [CLI, *args]
 
 
 def run(argv, data, cwd, *, env=None):
@@ -218,7 +218,7 @@ def test_retention_default_and_explicit_content_do_not_change_wire(tmp_path, cap
     data, response = wire(request(1, arguments={"text": marker})), wire(answer(1, marker))
     child, observed, _ = fixture(tmp_path, response)
     path = tmp_path / "capture.sqlite"
-    argv = ([FR, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
+    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
             else proxy(child, path, capture=capture))
     result = run(argv, data, tmp_path)
     assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data
@@ -357,7 +357,7 @@ def test_startup_readiness_precedes_child_only_when_required(tmp_path, strict, s
                                         ('held', 'release', 'initialized', 'launch.json')]
     bootstrap = tmp_path / 'startup.py'
     bootstrap.write_text('''import json, pathlib, subprocess, sys, time
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 held, release, ready, launched_at = map(pathlib.Path, sys.argv[1:5])
 initialize, popen = Recorder.__init__, subprocess.Popen
 def init(self, *args, **kwargs):
@@ -373,8 +373,8 @@ def launch(*args, **kwargs):
     launched_at.write_text(json.dumps({'initialized': ready.exists()}))
     return popen(*args, **kwargs)
 Recorder.__init__, subprocess.Popen = init, launch
-sys.argv = ['fr', *sys.argv[5:]]
-from mcp_flightrecorder.cli import main
+sys.argv = ['evidattice', *sys.argv[5:]]
+from evidattice.cli import main
 raise SystemExit(main())
 ''')
     command = [sys.executable, '-I', '-B', str(bootstrap), *map(str, (held, release, ready, launched_at)),
@@ -771,7 +771,7 @@ def test_result_discriminator_controls_projection_without_changing_wire_or_next_
     native = run(direct, first_data + next_data, tmp_path)
     child, observed, pid = fixture(tmp_path / "proxy", first_response, *options)
     path = tmp_path / "capture.sqlite"
-    argv = ([FR, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
+    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
             else proxy(child, path))
     with launched(argv, tmp_path) as process:
         process.stdin.write(first_data); process.stdin.flush()

@@ -10,9 +10,9 @@ from pydantic import BaseModel
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations import anyllm_ollama, openai_chat
-from mcp_flightrecorder.integrations.anyllm_ollama import ModelEvidence, wrap_model
+from evidattice import Recorder
+from evidattice.integrations import anyllm_ollama, openai_chat
+from evidattice.integrations.anyllm_ollama import ModelEvidence, wrap_model
 
 from .model_support import (
     ANSWER, COVERAGE, MODEL, PROMPT, TOOLS, BoundaryIterator, WireBytes, boundary_method,

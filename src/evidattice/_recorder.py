@@ -177,10 +177,10 @@ class Recorder:
         self._ready, self._init_error = threading.Event(), None
         self._init_cleanup = None
         self._retry_lock, self._retry_thread = threading.Lock(), None
-        self._scope = ContextVar("mcp_flightrecorder_scope_" + self._run_id, default=None)
+        self._scope = ContextVar("evidattice_scope_" + self._run_id, default=None)
         self._artifacts = Artifacts(self._run_id, self._key, capture, comparisons)
         self._writer = _storage.Writer(self)
-        self._writer_thread = threading.Thread(target=self._writer.run, name="mcp-flightrecorder-writer", daemon=True)
+        self._writer_thread = threading.Thread(target=self._writer.run, name="evidattice-writer", daemon=True)
         self._writer_thread.start()
         self._ready.wait()
         if self._init_error is not None:
@@ -728,7 +728,7 @@ class Recorder:
                 return self._close_result(True)
             if self._retry_thread is None or not self._retry_thread.is_alive():
                 self._retry_thread = threading.Thread(target=_storage.retry_finalization, args=(self, deadline),
-                                                      name="mcp-flightrecorder-finalize", daemon=True)
+                                                      name="evidattice-finalize", daemon=True)
                 self._retry_thread.start()
             thread = self._retry_thread
         finally:

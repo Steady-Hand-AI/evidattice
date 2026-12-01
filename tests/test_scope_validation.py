@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 COVERAGE = {

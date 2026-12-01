@@ -16,7 +16,7 @@ async def inspect_recording(path: Path, run_id: str | None, allow_content: bool)
     if allow_content:
         arguments.append("--allow-content")
     server = StdioServerParameters(
-        command=str(Path(sys.executable).with_name("fr")), args=arguments,
+        command=str(Path(sys.executable).with_name("evidattice")), args=arguments,
     )
     async with Client(server) as client:
         tools = await client.list_tools()

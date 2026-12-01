@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}
@@ -21,7 +21,7 @@ import logging
 import sys
 root = logging.getLogger()
 original = (tuple(root.handlers), root.level)
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 rec = Recorder(sys.argv[1], capture="metadata",
                coverage={"producers": {"model": None, "host": "host", "mcp": None}})
 try:
@@ -41,10 +41,10 @@ assert (tuple(root.handlers), root.level) == original
 
 
 def test_concurrent_capacity_loss_logs_once_and_handler_can_read_health(tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger="mcp_flightrecorder")
+    caplog.set_level(logging.INFO, logger="evidattice")
     rec = Recorder(tmp_path / "PATH_SECRET.sqlite", capture="content", coverage=COVERAGE,
                    limits={"completion_bytes": 1})
-    logger = logging.getLogger("mcp_flightrecorder._recorder")
+    logger = logging.getLogger("evidattice._recorder")
     completed, readers = [], []
 
     class HealthHandler(logging.Handler):
@@ -90,14 +90,14 @@ def test_concurrent_capacity_loss_logs_once_and_handler_can_read_health(tmp_path
     assert len(closes) == 1 and closes[0].levelno == logging.WARNING
     assert "portable=True" in closes[0].getMessage() and "state=incomplete" in closes[0].getMessage()
     for record in caplog.records:
-        if record.name.startswith("mcp_flightrecorder"):
+        if record.name.startswith("evidattice"):
             assert "SECRET" not in str(record.__dict__)
             assert record.exc_info is None and record.stack_info is None
 
 
 @pytest.mark.parametrize("capture,reason", [("content", "capacity"), ("metadata", "capture_metadata")])
 def test_capacity_omission_warns_but_declared_metadata_retention_does_not(tmp_path, caplog, capture, reason):
-    caplog.set_level(logging.INFO, logger="mcp_flightrecorder")
+    caplog.set_level(logging.INFO, logger="evidattice")
     path = tmp_path / "retention.sqlite"
     rec = Recorder(path, capture=capture, coverage=COVERAGE, limits={"ordinary_bytes": 4096})
     try:
@@ -110,7 +110,7 @@ def test_capacity_omission_warns_but_declared_metadata_retention_does_not(tmp_pa
     assert closed.portable
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT body_text,omitted_reason FROM artifacts").fetchall() == [(None, reason)]
-    warnings = [record for record in caplog.records if record.name.startswith("mcp_flightrecorder")
+    warnings = [record for record in caplog.records if record.name.startswith("evidattice")
                 and record.levelno >= logging.WARNING]
     if capture == "content":
         assert "capacity" in receipt.losses and closed.run_close_state == "incomplete"
@@ -124,7 +124,7 @@ def test_capacity_omission_warns_but_declared_metadata_retention_does_not(tmp_pa
 
 @pytest.mark.parametrize("writer_fails", [False, True], ids=["healthy-writer", "failed-writer"])
 def test_broken_application_handler_cannot_change_capture_or_writer_shutdown(tmp_path, monkeypatch, caplog, writer_fails):
-    caplog.set_level(logging.DEBUG, logger="mcp_flightrecorder")
+    caplog.set_level(logging.DEBUG, logger="evidattice")
     attempts = []
 
     class BrokenHandler(logging.Handler):
@@ -132,7 +132,7 @@ def test_broken_application_handler_cannot_change_capture_or_writer_shutdown(tmp
             attempts.append(record)
             raise RuntimeError("HANDLER_SECRET")
 
-    logger = logging.getLogger("mcp_flightrecorder")
+    logger = logging.getLogger("evidattice")
     handler = BrokenHandler()
     logger.addHandler(handler)
     rec = None

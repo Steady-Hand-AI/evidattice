@@ -8,7 +8,7 @@ import uuid
 
 from fast_agent.llm.model_factory import ModelFactory
 
-from mcp_flightrecorder.integrations.openai_chat import wrap_model
+from evidattice.integrations.openai_chat import wrap_model
 
 
 def _validate_prefix(value):

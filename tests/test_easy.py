@@ -12,9 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mcp_flightrecorder.easy import AgentRecorder, IntegrationError
-from mcp_flightrecorder import MISSING
-from mcp_flightrecorder._types import CaptureResult
+from evidattice.easy import AgentRecorder, IntegrationError
+from evidattice import MISSING
+from evidattice._types import CaptureResult
 
 
 def rows(path, table='events'):
@@ -49,7 +49,7 @@ def test_inert_core_import_and_disabled_host(tmp_path):
     destination = tmp_path / 'inert.sqlite'
     rec = AgentRecorder(destination)
     assert not destination.exists()
-    code = "import sys; from mcp_flightrecorder.easy import AgentRecorder; assert not any(x in sys.modules for x in ['openai','mcp','httpx2'])"
+    code = "import sys; from evidattice.easy import AgentRecorder; assert not any(x in sys.modules for x in ['openai','mcp','httpx2'])"
     assert subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path).returncode == 0
     with AgentRecorder() as disabled:
         conv = disabled.conversation('chat')
@@ -200,7 +200,7 @@ def test_directory_generations_are_fresh_and_configuration_stays_inert(tmp_path,
 
 @pytest.mark.parametrize('alternate', [False, True], ids=['native', 'alternate-policy'])
 def test_missing_directory_leaf_recognizes_supported_separators(tmp_path, monkeypatch, alternate):
-    from mcp_flightrecorder import _recording_path as paths
+    from evidattice import _recording_path as paths
 
     separator = os.sep
     if alternate:
@@ -548,7 +548,7 @@ def test_cleanup_in_foreign_context_preserves_host_error(tmp_path, strict):
             assert Context().run(turn.__exit__, type(error), error, None) is False
         finally:
             # The intentionally wrong context cannot restore the owner's tokens.
-            from mcp_flightrecorder.easy import _ACTIVE, _TURN
+            from evidattice.easy import _ACTIVE, _TURN
             _ACTIVE.reset(attempt._token)
             _TURN.reset(turn.token)
         assert any(note['reason'] == 'context_cleanup_failed' for note in rec.diagnostics)

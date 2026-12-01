@@ -12,7 +12,7 @@ import time
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 from .recordings import core_recording
 
@@ -99,7 +99,7 @@ WHERE run_id = ? AND kind = 'model.response' AND sequence > ?
 ORDER BY sequence
 """
     guide = (Path(__file__).resolve().parents[1] / "docs" / "integrations.md").read_text(encoding="utf-8")
-    assert 'fr sql "run.sqlite" "' + documented_sql + '" --params \'["RUN_ID", -1]\' --limit 100' in guide, \
+    assert 'evidattice sql "run.sqlite" "' + documented_sql + '" --params \'["RUN_ID", -1]\' --limit 100' in guide, \
         "Exercise the literal user-facing recipe, including its existing type and nonnegative guards."
 
     path = tmp_path / "response usage ? #.sqlite"
@@ -167,8 +167,8 @@ ORDER BY sequence
     check.equal(_data(inspect.query(path, documented_sql, ["other-run", -1]))["rows"], [],
                 msg="Run selection is an explicit binding, not inferred from whichever response is latest.")
 
-    fr_executable = Path(sys.executable).with_name("fr")
-    assert fr_executable.is_file(), "Install the candidate in the test environment first"
+    cli_executable = Path(sys.executable).with_name("evidattice")
+    assert cli_executable.is_file(), "Install the candidate in the test environment first"
     cwd = tmp_path / "usage-cli-cwd"
     cwd.mkdir()
     after_sequence = -1
@@ -182,11 +182,11 @@ ORDER BY sequence
                     msg="The two-row pages report the existing bounded lookahead.")
         check.equal([cutoff["code"] for cutoff in page["cutoffs"]], ["item_limit"],
                     msg="A successful limited page retains the existing item-limit cutoff.")
-        argv = [str(fr_executable), "sql", str(path), documented_sql,
+        argv = [str(cli_executable), "sql", str(path), documented_sql,
                 "--params", json.dumps(params), "--limit", "2"]
         process = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=20)
         assert process.returncode == 0, process.stderr
-        assert process.stdout, "Installed fr sql must return the successful page's JSON envelope."
+        assert process.stdout, "Installed evidattice sql must return the successful page's JSON envelope."
         cli = json.loads(process.stdout)
         check.equal(process.stderr, "", msg="The successful recipe writes no diagnostic traceback.")
         check.equal(process.stdout, _encoded(cli).decode() + "\n", msg="The recipe retains the existing single JSON CLI envelope.")
@@ -279,7 +279,7 @@ def test_query_denial_python_cli_and_unchanged_source(query_recording, tmp_path,
     _error(result, "sql_rejected", reason)
     cwd = tmp_path / "empty-cli-directory"
     cwd.mkdir()
-    command = [str(Path(sys.executable).with_name("fr")), "sql", str(query_recording), sql]
+    command = [str(Path(sys.executable).with_name("evidattice")), "sql", str(query_recording), sql]
     if params is not None:
         command.extend(["--params", json.dumps(params)])
     process = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=10)
@@ -413,7 +413,7 @@ def test_query_value_limit_real_error_api_cli(query_recording, tmp_path, max_out
                 msg="Native too-big errors expose the fixed safe query-limit message.")
     cwd = tmp_path / "empty-cli-directory"
     cwd.mkdir()
-    command = [str(Path(sys.executable).with_name("fr")), "sql", str(query_recording), sql,
+    command = [str(Path(sys.executable).with_name("evidattice")), "sql", str(query_recording), sql,
                "--max-output-bytes", str(max_output_bytes)]
     process = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=10)
     assert process.stdout.strip(), "The installed CLI must emit the structured native value-limit refusal."
@@ -516,7 +516,7 @@ def test_query_value_limit_keeps_large_recording_and_other_readers_usable(tmp_pa
 def test_query_cooperative_timeout_has_watchdog_and_allows_reuse(query_recording, tmp_path):
     before = _fingerprint(query_recording)
     code = '''import json,sys
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 expensive="WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1000000000) SELECT sum(x) FROM n"
 expired=inspect.query(sys.argv[1],expensive,timeout=0.02)
 ordinary=inspect.query(sys.argv[1],"SELECT count(*) AS n FROM events")

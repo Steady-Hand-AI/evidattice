@@ -16,8 +16,8 @@ from .integrations._common import (EvidenceBase, copy_json, policy_retention,
                                    validate_label, validate_retention_policy)
 
 __all__ = ("AgentRecorder", "IntegrationError")
-_ACTIVE = ContextVar("mfr_easy_attempt", default=None)
-_TURN = ContextVar("mfr_easy_turn", default=None)
+_ACTIVE = ContextVar("evidattice_easy_attempt", default=None)
+_TURN = ContextVar("evidattice_easy_turn", default=None)
 
 
 class IntegrationError(ValueError):

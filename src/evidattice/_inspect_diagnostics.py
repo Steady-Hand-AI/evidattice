@@ -151,7 +151,7 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
         if selected_run is None:
             rows = ctx.connection.execute("SELECT run_id FROM runs LIMIT 2").fetchall()
             if len(rows) != 1:
-                raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use fr runs and select --run explicitly.")
+                raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use evidattice runs and select --run explicitly.")
             selected_run = rows[0]["run_id"]
             ctx.scope["run_id"] = ctx.run_id = selected_run
         run = ctx.connection.execute("SELECT * FROM runs WHERE run_id=?", (selected_run,)).fetchone()

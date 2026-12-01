@@ -3,7 +3,7 @@
 The model and tool functions below are deterministic in-process stubs.
 The recorded MCP boundary observations are synthetic.
 """
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 def forward_answer(text):

@@ -3,7 +3,7 @@
 Call only inside the host-owned `async with client` scope. Cached high-level
 results may bypass the session and are not observed.
 """
-from mcp_flightrecorder.integrations.mcp_session import wrap_session
+from evidattice.integrations.mcp_session import wrap_session
 
 
 def attach_session(recorder, native_session, *, client_id, server_key=None) -> None:

@@ -8,7 +8,7 @@ import threading
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}

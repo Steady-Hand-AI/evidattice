@@ -1,10 +1,10 @@
 # Capture API
 
-**Package 0.5.24 · schema 6.** This is the SDK-free producer contract. See [Architecture](architecture.md) for storage ownership and [Integrations](integrations.md) for native SDK adapters.
+**Package 0.5.25 · schema 6.** This is the SDK-free producer contract. See [Architecture](architecture.md) for storage ownership and [Integrations](integrations.md) for native SDK adapters.
 
 ## 1. Construction and values
 
-Public imports are `Recorder`, `RecorderError` and `MISSING` from `mcp_flightrecorder`. `MISSING` means unexposed; JSON `null` remains an observed value. Payloads/prompt/arguments may explicitly be `MISSING`; otherwise inputs are ordinary Python JSON values: string-key dictionaries, lists, strings, finite numbers, booleans and null. Reject unsupported objects without calling their custom serializers.
+Public imports are `Recorder`, `RecorderError` and `MISSING` from `evidattice`. `MISSING` means unexposed; JSON `null` remains an observed value. Payloads/prompt/arguments may explicitly be `MISSING`; otherwise inputs are ordinary Python JSON values: string-key dictionaries, lists, strings, finite numbers, booleans and null. Reject unsupported objects without calling their custom serializers.
 
 ```text
 Recorder(path, *, capture, coverage, comparisons=True, environment=None, limits=None)
@@ -146,19 +146,19 @@ One capture-time writer owns its write connection through closure; analysis uses
 
 After a busy close with `writer_stopped=true`, release caller-owned reader transactions/connections, make one bounded `rec.finalize(timeout=5.0)` attempt and inspect its actual `CloseResult`. If the writer is still running, continue bounded close/wait instead. Busy finalization alone does not establish capture corruption; the [receipt and health semantics](#2-receipts-scopes-and-identity) and close-result fields above remain authoritative.
 
-For an accessible live or unfinalized recording, prefer `fr snapshot SOURCE OUT` under the [snapshot contract](inspection.md#8-cli-and-local-snapshot); independent copies of a live main, WAL and SHM are not a safe snapshot. After a killed or stopped writer, preserve the original matched fileset before recovery and inspect/snapshot from a working copy when readable. Do not invent a missing WAL or durable health counters; a portable copy preserves the source's open/incomplete state.
+For an accessible live or unfinalized recording, prefer `evidattice snapshot SOURCE OUT` under the [snapshot contract](inspection.md#8-cli-and-local-snapshot); independent copies of a live main, WAL and SHM are not a safe snapshot. After a killed or stopped writer, preserve the original matched fileset before recovery and inspect/snapshot from a working copy when readable. Do not invent a missing WAL or durable health counters; a portable copy preserves the source's open/incomplete state.
 
 ## 6. Operational logging
 
-Use the standard Python logger namespace `mcp_flightrecorder`. Each component uses `logging.getLogger(__name__)`; configure the package logger or an individual child in the host application before capture begins. The package adds a `NullHandler` and otherwise leaves application logging configuration unchanged. The [README](../README.md#operational-logging) contains a minimal application setup.
+Use the standard Python logger namespace `evidattice`. Each component uses `logging.getLogger(__name__)`; configure the package logger or an individual child in the host application before capture begins. The package adds a `NullHandler` and otherwise leaves application logging configuration unchanged. The [README](../README.md#operational-logging) contains a minimal application setup.
 
 | Logger | Events and levels |
 |---|---|
-| `mcp_flightrecorder._recorder` | INFO startup and clean portable closure; WARNING capture rejection/capacity loss and incomplete or pending closure; ERROR unexpected capture failure, lost admitted prerequisite or storage finalization error; DEBUG existing-destination refusal, post-close capture and internal storage verification. |
-| `mcp_flightrecorder._storage` | ERROR writer transaction, drain or closure failure, with a fixed stage and bounded numeric counts. |
-| `mcp_flightrecorder.integrations._common` | WARNING when an invocation first acquires a fixed evidence-loss reason, including when the caller omitted an evidence object. |
-| `mcp_flightrecorder._inspect_common` | DEBUG completed reads and expected input/selection refusals; WARNING schema, storage, WAL or deadline failures. |
-| `mcp_flightrecorder._snapshot` | INFO verified snapshot completion; DEBUG expected destination/input refusals; WARNING operational failure; ERROR failure to clean up newly owned output, including during interruption. |
+| `evidattice._recorder` | INFO startup and clean portable closure; WARNING capture rejection/capacity loss and incomplete or pending closure; ERROR unexpected capture failure, lost admitted prerequisite or storage finalization error; DEBUG existing-destination refusal, post-close capture and internal storage verification. |
+| `evidattice._storage` | ERROR writer transaction, drain or closure failure, with a fixed stage and bounded numeric counts. |
+| `evidattice.integrations._common` | WARNING when an invocation first acquires a fixed evidence-loss reason, including when the caller omitted an evidence object. |
+| `evidattice._inspect_common` | DEBUG completed reads and expected input/selection refusals; WARNING schema, storage, WAL or deadline failures. |
+| `evidattice._snapshot` | INFO verified snapshot completion; DEBUG expected destination/input refusals; WARNING operational failure; ERROR failure to clean up newly owned output, including during interruption. |
 
 Capture rejection reasons and capacity-driven body loss are logged at most once per reason per recorder. The claim is atomic across concurrent producers and does not suppress health counters. Fatal capture/writer/prerequisite transitions have their own error events. Unchanged public close/finalize results are not repeated; a changed result is logged, so a timed-out or busy attempt can be followed by a successful portable result. A portable recording with incomplete capture logs at WARNING. Internal storage verification alone does not log public portability.
 

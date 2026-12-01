@@ -17,7 +17,7 @@ class RegistryFixture:
     def __init__(self, bundle, manifest, name="testpypi"):
         self.bundle, self.manifest = bundle, manifest
         self.api_host, self.file_host = registry.REGISTRIES[name]
-        self.endpoint = f"https://{self.api_host}/pypi/mcp-flightrecorder/{artifacts.VERSION}/json"
+        self.endpoint = f"https://{self.api_host}/pypi/evidattice/{artifacts.VERSION}/json"
         self.rows = [{"filename": item["filename"], "size": item["size"],
                       "digests": {"sha256": item["sha256"]}, "yanked": False,
                       "url": f"https://{self.file_host}/packages/synthetic/{item['filename']}"}
@@ -27,7 +27,7 @@ class RegistryFixture:
         self.calls = []
 
     def response(self, rows):
-        return json.dumps({"info": {"name": "mcp-flightrecorder", "version": artifacts.VERSION}, "urls": rows}).encode()
+        return json.dumps({"info": {"name": "evidattice", "version": artifacts.VERSION}, "urls": rows}).encode()
 
     def __call__(self, url, bound):
         self.calls.append((url, bound))
@@ -43,7 +43,7 @@ class RegistryFixture:
 
 class ReleaseRegistryTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="mfr-release-registry-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="evidattice-release-registry-")
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name)
         self.bundle, self.manifest, self.digest = make_bundle(self.work)
@@ -93,7 +93,7 @@ class ReleaseRegistryTests(unittest.TestCase):
             registry.registry_plan(self.bundle, "testpypi", self.work / "upload", self.digest, transport=timeout)
         for info in ({"name": "other", "version": artifacts.VERSION},
                      {"name": 1, "version": artifacts.VERSION},
-                     {"name": "mcp-flightrecorder", "version": "0.0.0"}):
+                     {"name": "evidattice", "version": "0.0.0"}):
             self.fixture.states = [(200, json.dumps({"info": info, "urls": self.fixture.rows}).encode())]
             with self.assertRaisesRegex(artifacts.ReleaseError, "project/version"):
                 self.plan()

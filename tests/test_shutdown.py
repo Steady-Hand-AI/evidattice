@@ -15,8 +15,8 @@ import time
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder import _storage
+from evidattice import Recorder
+from evidattice import _storage
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}
 

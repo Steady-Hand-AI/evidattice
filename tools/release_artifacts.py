@@ -10,11 +10,11 @@ import zipfile
 
 import check_package
 
-REPOSITORY = "Steady-Hand-AI/mcp-flightrecorder"
-VERSION = TAG = "0.5.24"
+REPOSITORY = "Steady-Hand-AI/evidattice"
+VERSION = TAG = "0.5.25"
 WORKFLOW_PATH = ".github/workflows/publish.yml"
-WHEEL = f"mcp_flightrecorder-{VERSION}-py3-none-any.whl"
-SDIST = f"mcp_flightrecorder-{VERSION}.tar.gz"
+WHEEL = f"evidattice-{VERSION}-py3-none-any.whl"
+SDIST = f"evidattice-{VERSION}.tar.gz"
 PAIR = frozenset({WHEEL, SDIST})
 BUNDLE_FILES = PAIR | {"manifest.json", "SHA256SUMS"}
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
