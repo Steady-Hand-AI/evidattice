@@ -12,9 +12,9 @@ import threading
 
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder._capture import encode
-from mcp_flightrecorder._types import Bundle, CaptureResult
+from evidattice import Recorder
+from evidattice._capture import encode
+from evidattice._types import Bundle, CaptureResult
 
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}

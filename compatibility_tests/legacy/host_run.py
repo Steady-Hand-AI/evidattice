@@ -15,7 +15,7 @@ from mcp_agent.agents.agent import Agent
 from mcp_agent.config import Settings
 from mcp_agent.workflows.llm.augmented_llm import RequestParams
 from mcp_agent.workflows.llm.augmented_llm_openai import OpenAIAugmentedLLM
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 HERE = Path(__file__).resolve().parent

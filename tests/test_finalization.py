@@ -6,14 +6,14 @@ import threading
 
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder, _storage
+from evidattice import Recorder, _storage
 
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}
 
 
 def test_retry_success_is_not_portable_until_retry_owner_exits(tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.DEBUG, logger="mcp_flightrecorder")
+    caplog.set_level(logging.DEBUG, logger="evidattice")
     path = tmp_path / "retry-owner.sqlite"
     rec = Recorder(path, capture="metadata", coverage=COVERAGE, limits={"busy_timeout_ms": 20})
     reader = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)

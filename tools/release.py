@@ -83,8 +83,8 @@ def build_candidate(repo, work, identity):
     run("package-guard", [python, "-I", "-B", guard, "--source", source, "--wheel", dist / WHEEL,
                           "--sdist", dist / SDIST, "--report", work / "package-report.json"], work)
     run("twine", [python, "-I", "-B", "-m", "twine", "check", "--strict", dist / WHEEL, dist / SDIST], work)
-    fixtures = {"MFR_GUARD_SOURCE": str(source), "MFR_GUARD_WHEEL": str(dist / WHEEL),
-                "MFR_GUARD_SDIST": str(dist / SDIST), "TMPDIR": str(work)}
+    fixtures = {"EVIDATTICE_GUARD_SOURCE": str(source), "EVIDATTICE_GUARD_WHEEL": str(dist / WHEEL),
+                "EVIDATTICE_GUARD_SDIST": str(dist / SDIST), "TMPDIR": str(work)}
     run("guard-tests", [python, "-I", "-B", source / "tools/test_package_guard.py"], work, extra_env=fixtures)
     run("release-tests", [python, "-I", "-B", "-m", "unittest", "discover", "-s", source / "tools",
                           "-p", "test_release*.py", "-v"], work, extra_env=fixtures)
@@ -92,7 +92,7 @@ def build_candidate(repo, work, identity):
     extracted.mkdir()
     with tarfile.open(dist / SDIST) as archive:
         archive.extractall(extracted, filter="data")
-    sdist_source = extracted / "mcp_flightrecorder-0.5.24"
+    sdist_source = extracted / "evidattice-0.5.25"
     rebuilt = work / "rebuilt"
     run("sdist-build", [python, "-I", "-B", "-m", "build", "--no-isolation", "--wheel", "--outdir", rebuilt, sdist_source], work)
     run("rebuilt-guard", [python, "-I", "-B", guard, "--source", source, "--wheel", rebuilt / WHEEL,

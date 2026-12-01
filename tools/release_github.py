@@ -54,7 +54,7 @@ class GitHubClient:
         require(parsed.scheme == "https" and not parsed.fragment and
                 (allowed_api or allowed_upload or allowed_download), "Unexpected GitHub endpoint")
         headers = {"Accept": "application/octet-stream" if binary else "application/vnd.github+json",
-                   "User-Agent": "mcp-flightrecorder-release", "X-GitHub-Api-Version": "2022-11-28"}
+                   "User-Agent": "evidattice-release", "X-GitHub-Api-Version": "2022-11-28"}
         if authenticate and self.token:
             headers["Authorization"] = "Bearer " + self.token
         if method != "GET":
@@ -262,7 +262,7 @@ def dispatch_identity(repo: Path, env, client=None):
     require(_git(repo, "rev-parse", "HEAD") == commit and not _git(repo, "status", "--porcelain"),
             "Checkout must be clean at the approved commit")
     project = tomllib.loads((repo / "pyproject.toml").read_text())["project"]
-    require(project.get("name") == "mcp-flightrecorder" and project.get("version") == VERSION,
+    require(project.get("name") == "evidattice" and project.get("version") == VERSION,
             "Source package identity differs")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     require(SHA.fullmatch(tree), "Invalid source tree identity")
@@ -327,7 +327,7 @@ def verify_promotion_artifact(manifest: dict, env, client=None):
     require(run["head_repository"].get("id") == repository_id, "Release run head repository differs")
     artifact = _get(client, API_ROOT + f"/actions/artifacts/{artifact_id}")
     require(artifact.get("id") == artifact_id and artifact.get("expired") is False and
-            artifact.get("name") == f"mcp-flightrecorder-{VERSION}-{run_id}-{producing_attempt}" and
+            artifact.get("name") == f"evidattice-{VERSION}-{run_id}-{producing_attempt}" and
             artifact.get("digest") == "sha256:" + digest, "Candidate artifact identity or digest differs")
     artifact_run = _object(artifact.get("workflow_run"))
     require(artifact_run.get("id") == run_id and artifact_run.get("head_sha") == commit and
@@ -350,7 +350,7 @@ def _release_metadata(release, notes, release_id=None):
     _positive_id(release.get("id"))
     require((release_id is None or release["id"] == release_id) and release.get("tag_name") == TAG,
             "Release identity conflicts")
-    require(release.get("name") == f"MCP Flight Recorder {VERSION}" and release.get("prerelease") is False and
+    require(release.get("name") == f"Evidattice {VERSION}" and release.get("prerelease") is False and
             type(release.get("draft")) is bool and isinstance(release.get("body"), str) and
             release["body"] in {notes, notes.removesuffix("\n")},
             "Existing release metadata conflicts")
@@ -424,7 +424,7 @@ def finalize_release(bundle: Path, manifest: dict, notes: str, recheck, client=N
     if release is None:
         before_mutation()
         response = client.request("POST", API_ROOT + "/releases", {
-            "tag_name": TAG, "target_commitish": manifest["commit"], "name": f"MCP Flight Recorder {VERSION}",
+            "tag_name": TAG, "target_commitish": manifest["commit"], "name": f"Evidattice {VERSION}",
             "body": notes, "draft": True, "prerelease": False,
         })
         response = _release_metadata(response, notes)

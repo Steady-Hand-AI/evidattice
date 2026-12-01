@@ -8,7 +8,7 @@ from setuptools.command.build_py import build_py
 class BuildWithSchema(build_py):
     def run(self):
         super().run()
-        destination = Path(self.build_lib) / "mcp_flightrecorder" / "schema.sql"
+        destination = Path(self.build_lib) / "evidattice" / "schema.sql"
         self.copy_file("sql/schema.sql", str(destination))
 
 

@@ -17,12 +17,12 @@ from types import SimpleNamespace
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder, inspect as reader
-from mcp_flightrecorder import _inspect_common as common
-from mcp_flightrecorder import _inspect_checks as checks
-from mcp_flightrecorder import _inspect_navigation as navigation
-from mcp_flightrecorder import _inspect_relations as relations
-from mcp_flightrecorder import _recorder, _storage, cli
+from evidattice import Recorder, inspect as reader
+from evidattice import _inspect_common as common
+from evidattice import _inspect_checks as checks
+from evidattice import _inspect_navigation as navigation
+from evidattice import _inspect_relations as relations
+from evidattice import _recorder, _storage, cli
 
 
 COVERAGE = {"producers": {"model": "scale.model", "host": "scale.host", "mcp": "scale.mcp"},
@@ -178,7 +178,7 @@ def _history(path, rounds=20):
 
 def test_unfinished_models_preserves_nulls_multiplicity_and_run_scope():
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
-        connection.executescript(files("mcp_flightrecorder").joinpath("schema.sql").read_text())
+        connection.executescript(files("evidattice").joinpath("schema.sql").read_text())
         for run_id in ("r", "other"):
             connection.execute("INSERT INTO runs(run_id,started_at,environment_json,policy_json,coverage_json) VALUES(?, 'now','{}','{}','{}')", (run_id,))
             for turn in ("a", "b"):
@@ -922,7 +922,7 @@ def test_scoped_timeout_invalid_before_open_for_api_and_installed_dispatch(tmp_p
     for value in (True, False, 0, -1, 31, float("nan"), float("inf"), -float("inf")):
         result = _call_route(route, missing, ids, timeout=value)
         assert not result["ok"] and result["error"]["reason"] == "invalid_timeout"
-        monkeypatch.setattr(sys, "argv", ["fr", *_route_args(route, missing, ids), "--timeout=" + str(value)])
+        monkeypatch.setattr(sys, "argv", ["evidattice", *_route_args(route, missing, ids), "--timeout=" + str(value)])
         assert cli.main() == 1
         output = capsys.readouterr()
         assert not output.err
@@ -948,14 +948,14 @@ def test_scoped_timeout_reaches_both_reads_and_real_cli_defaults(tmp_path, monke
             args = _route_args(route, path, ids) + ["--timeout", "30"]
             if explicit:
                 args += ["--run", ids["run"]]
-            patch.setattr(sys, "argv", ["fr", *args])
+            patch.setattr(sys, "argv", ["evidattice", *args])
             code = cli.main()
             output = capsys.readouterr()
             actual = json.loads(output.out)
             assert not output.err and actual["ok"] and code == cli.exit_status(actual)
             assert budgets == ([(ids["run"], 30.0)] if explicit else [(None, 30.0), (ids["run"], 30.0)])
     for explicit, timeout in ((False, None), (True, 30), (False, 1)):
-        command = [str(Path(sys.executable).with_name("fr")), *_route_args(route, path, ids)]
+        command = [str(Path(sys.executable).with_name("evidattice")), *_route_args(route, path, ids)]
         if explicit:
             command += ["--run", ids["run"]]
         if timeout is not None:

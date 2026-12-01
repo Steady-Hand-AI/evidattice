@@ -8,7 +8,7 @@ import pytest_check as check
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 
 from .support import (attach_observer, finish, ledger, make_recorder, native_client,
                       project, witness_native)

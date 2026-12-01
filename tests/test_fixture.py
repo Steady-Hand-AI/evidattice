@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 from pytest_check import check
 
 from .fixture_checks import body, check_token, query, reconstruct, same_typed_value

@@ -25,13 +25,13 @@ def main():
     assert sys.prefix != sys.base_prefix, "Use an isolated virtual environment"
     assert not sys.flags.optimize, "Assertions must be enabled"
     assert sys.flags.isolated, "Use python -I"
-    import mcp_flightrecorder
+    import evidattice
 
-    installed = Path(mcp_flightrecorder.__file__).resolve()
+    installed = Path(evidattice.__file__).resolve()
     assert any(installed.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())
     assert installed.is_relative_to(Path(sys.prefix).resolve())
     assert not installed.is_relative_to(source)
-    assert mcp_flightrecorder.__version__ == "0.5.24"
+    assert evidattice.__version__ == "0.5.25"
     assert (installed.parent / "schema.sql").read_bytes() == (source / "sql/schema.sql").read_bytes()
     sdks = ("openai", "mcp", "mcp-types", "httpx2")
     if args.profile == "core":
@@ -42,7 +42,7 @@ def main():
         sdk_versions = {name: importlib.metadata.version(name) for name in sdks}
 
     output.mkdir()
-    cli = str(Path(sys.executable).parent / "fr")
+    cli = str(Path(sys.executable).parent / "evidattice")
     commands = []
 
     def run(argv, *, json_output=True):
@@ -60,7 +60,7 @@ def main():
         assert result["error"] is None, result
         return result["data"]
 
-    assert run([cli, "--version"], json_output=False) == "mcp-flightrecorder 0.5.24"
+    assert run([cli, "--version"], json_output=False) == "evidattice 0.5.25"
     proxy_help = subprocess.run([cli, "proxy", "--help"], cwd=output,
                                 capture_output=True, timeout=10)
     assert proxy_help.returncode == 0 and proxy_help.stdout == b""
@@ -80,7 +80,7 @@ def main():
     ])
     schema = inspect("schema")
     assert schema["database_schema_version"] == 6
-    assert schema["package_version"] == "0.5.24"
+    assert schema["package_version"] == "0.5.25"
     recording = output / "run.sqlite"
     copy = output / "copy.sqlite"
     created = run([sys.executable, "-I", "-B", str(source / "examples/quickstart.py"), str(recording)], json_output=False)

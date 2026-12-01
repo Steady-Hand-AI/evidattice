@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 
-from mcp_flightrecorder import inspect as reader
+from evidattice import inspect as reader
 
 
 TABLES = ("runs", "turns", "events", "operations", "links", "artifacts",
@@ -91,7 +91,7 @@ def inspect_recording(path, *, capture):
             manifest = retained_json(path, run_id, row["payload_ref"])
             omitted_reads.append(reader.payload(path, run_id, manifest["template_ref"]))
     destination = path.with_name("portable-copy.sqlite")
-    command = [str(Path(sys.prefix) / "bin" / "fr"), "snapshot", str(path), str(destination)]
+    command = [str(Path(sys.prefix) / "bin" / "evidattice"), "snapshot", str(path), str(destination)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, f"The installed snapshot CLI must successfully copy the closed test recording before copy assertions: {result.stderr}"
     envelope = json.loads(result.stdout)

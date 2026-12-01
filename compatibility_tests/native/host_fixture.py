@@ -21,9 +21,9 @@ from rich.console import Console
 from mcp_client_for_ollama.client import MCPClient
 from mcp_client_for_ollama.resources.parser import extract_resource_refs
 from mcp_client_for_ollama.utils import server_logs
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations.anyllm_ollama import ModelEvidence, wrap_model
-from mcp_flightrecorder.integrations.mcp_session import OperationEvidence, wrap_session
+from evidattice import Recorder
+from evidattice.integrations.anyllm_ollama import ModelEvidence, wrap_model
+from evidattice.integrations.mcp_session import OperationEvidence, wrap_session
 
 from .host_endpoint import OllamaEndpoint, copied
 from .host_evidence import inspect_recording, receipt_dict

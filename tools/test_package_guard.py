@@ -25,15 +25,15 @@ spec.loader.exec_module(guard)
 class PackageGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = Path(os.environ["MFR_GUARD_SOURCE"]).resolve()
-        cls.wheel = Path(os.environ["MFR_GUARD_WHEEL"]).resolve()
-        cls.sdist = Path(os.environ["MFR_GUARD_SDIST"]).resolve()
+        cls.source = Path(os.environ["EVIDATTICE_GUARD_SOURCE"]).resolve()
+        cls.wheel = Path(os.environ["EVIDATTICE_GUARD_WHEEL"]).resolve()
+        cls.sdist = Path(os.environ["EVIDATTICE_GUARD_SDIST"]).resolve()
         for path in (cls.source, cls.wheel, cls.sdist):
             if not path.exists():
                 raise RuntimeError("real clean source/wheel/sdist required")
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="mfr-guard-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="evidattice-guard-")
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name)
         self.assertFalse(self.work.is_relative_to(self.source))
@@ -152,17 +152,19 @@ class PackageGuardTests(unittest.TestCase):
         self.assertEqual(guard.check(source)["status"], "PASS")
 
     def test_unexpected_wheel_member(self):
-        wheel = self.wheel_copy(additions=[("mcp_flightrecorder/extra.py", b"pass\n")])
-        with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
-            guard.check(self.source, wheel)
+        for name in ("evidattice/extra.py", "mcp_flightrecorder/__init__.py"):
+            with self.subTest(name=name):
+                wheel = self.wheel_copy(additions=[(name, b"pass\n")])
+                with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
+                    guard.check(self.source, wheel)
 
     def test_missing_wheel_schema(self):
-        wheel = self.wheel_copy(drop="mcp_flightrecorder/schema.sql")
+        wheel = self.wheel_copy(drop="evidattice/schema.sql")
         with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
             guard.check(self.source, wheel)
 
     def test_wheel_content_cannot_diverge_from_source(self):
-        wheel = self.wheel_copy(replacement=("mcp_flightrecorder/schema.sql", b"select 1;\n"))
+        wheel = self.wheel_copy(replacement=("evidattice/schema.sql", b"select 1;\n"))
         with self.assertRaisesRegex(guard.Rejected, "wheel content differs"):
             guard.check(self.source, wheel)
 
@@ -170,10 +172,13 @@ class PackageGuardTests(unittest.TestCase):
         with zipfile.ZipFile(self.wheel) as archive:
             metadata = next(n for n in archive.namelist() if n.endswith("/METADATA"))
             record = next(n for n in archive.namelist() if n.endswith("/RECORD"))
+            entrypoints = next(n for n in archive.namelist() if n.endswith("/entry_points.txt"))
+            top_level = next(n for n in archive.namelist() if n.endswith("/top_level.txt"))
             data = archive.read(metadata)
             for original, changed, reason in (
-                (b"Version: 0.5.24", b"Version: 0.0.0", "metadata Version"),
-                (b"https://github.com/Steady-Hand-AI/mcp-flightrecorder/issues", b"https://example.invalid/issues", "Project-URL"),
+                (b"Version: 0.5.25", b"Version: 0.0.0", "metadata Version"),
+                (b"Name: evidattice", b"Name: mcp-flightrecorder", "metadata Name"),
+                (b"https://github.com/Steady-Hand-AI/evidattice/issues", b"https://example.invalid/issues", "Project-URL"),
                 (b"Author: Volodymyr Barylyak", b"Author: Somebody Else", "metadata Author"),
                 (b"Requires-Python: >=3.11", b"Requires-Dist: unexpected-package>=1\nRequires-Python: >=3.11", "dependency metadata"),
             ):
@@ -182,6 +187,17 @@ class PackageGuardTests(unittest.TestCase):
                     wheel = self.wheel_copy(replacement=(metadata, data.replace(original, changed, 1)))
                     with self.assertRaisesRegex(guard.Rejected, reason):
                         guard.check(self.source, wheel)
+            for alias in (b"fr", b"mcp-flightrecorder"):
+                with self.subTest(alias=alias):
+                    data = archive.read(entrypoints) + alias + b" = evidattice.cli:main\n"
+                    wheel = self.wheel_copy(replacement=(entrypoints, data), update_record=True)
+                    with self.assertRaisesRegex(guard.Rejected, "incorrect CLI entrypoints"):
+                        guard.check(self.source, wheel)
+            wheel = self.wheel_copy(
+                replacement=(top_level, b"evidattice\nmcp_flightrecorder\n"), update_record=True
+            )
+            with self.assertRaisesRegex(guard.Rejected, "incorrect import package"):
+                guard.check(self.source, wheel)
             wheel = self.wheel_copy(replacement=(record, archive.read(record).replace(b"sha256=", b"sha256=X", 1)))
         with self.assertRaisesRegex(guard.Rejected, "RECORD mismatch"):
             guard.check(self.source, wheel)
@@ -263,7 +279,7 @@ class PackageGuardTests(unittest.TestCase):
             replacements = {entry.name: archive.extractfile(entry).read().partition(b"\n\n")[0] + b"\n\n" + readme
                             for entry in archive if entry.isfile() and entry.name.endswith("/PKG-INFO")}
         self.assertEqual(len(replacements), 2)
-        replacements["mcp_flightrecorder-0.5.24/README.md"] = readme
+        replacements["evidattice-0.5.25/README.md"] = readme
         sdist = self.sdist_copy(replacements=replacements)
         self.assertEqual(guard.check(source, wheel, sdist)["status"], "PASS")
 
@@ -275,7 +291,7 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, wheel)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            wheel = self.wheel_copy(additions=[("mcp_flightrecorder/__init__.py", b"pass\n")])
+            wheel = self.wheel_copy(additions=[("evidattice/__init__.py", b"pass\n")])
         with self.assertRaisesRegex(guard.Rejected, "duplicate archive member"):
             guard.check(self.source, wheel)
 
@@ -285,7 +301,7 @@ class PackageGuardTests(unittest.TestCase):
         wheel = self.wheel_copy(additions=[(entry, b"outside")])
         with self.assertRaisesRegex(guard.Rejected, "non-regular wheel"):
             guard.check(self.source, wheel)
-        entry = tarfile.TarInfo("mcp_flightrecorder-0.5.24/link")
+        entry = tarfile.TarInfo("evidattice-0.5.25/link")
         entry.type = tarfile.SYMTYPE
         entry.linkname = "../../outside"
         sdist = self.sdist_copy(addition=(entry, None))
@@ -294,8 +310,8 @@ class PackageGuardTests(unittest.TestCase):
 
     def test_sdist_path_and_private_member_are_rejected(self):
         for name, reason in (("../outside", "unsafe member path"),
-                             ("mcp_flightrecorder-0.5.24/AGENTS.md", "forbidden member"),
-                             ("mcp_flightrecorder-0.5.24/extra.py", "sdist inventory differs")):
+                             ("evidattice-0.5.25/AGENTS.md", "forbidden member"),
+                             ("evidattice-0.5.25/extra.py", "sdist inventory differs")):
             with self.subTest(name=name):
                 entry = tarfile.TarInfo(name)
                 entry.size = 10
@@ -304,10 +320,10 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, sdist=sdist)
 
     def test_sdist_source_bytes_and_manifest_are_checked(self):
-        sdist = self.sdist_copy(replacement=("mcp_flightrecorder-0.5.24/NOTICE", b"changed\n"))
+        sdist = self.sdist_copy(replacement=("evidattice-0.5.25/NOTICE", b"changed\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist content differs"):
             guard.check(self.source, sdist=sdist)
-        sdist = self.sdist_copy(replacement=("mcp_flightrecorder-0.5.24/src/mcp_flightrecorder.egg-info/SOURCES.txt", b"README.md\n"))
+        sdist = self.sdist_copy(replacement=("evidattice-0.5.25/src/evidattice.egg-info/SOURCES.txt", b"README.md\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist build manifest"):
             guard.check(self.source, sdist=sdist)
 

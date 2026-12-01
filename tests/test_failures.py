@@ -8,8 +8,8 @@ import threading
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder._types import LogicalRejection
+from evidattice import Recorder
+from evidattice._types import LogicalRejection
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}
 
@@ -99,7 +99,7 @@ def test_lifecycle_bundle_is_atomic_even_after_its_sql_was_applied(tmp_path, mon
 
 
 def test_isolated_identity_free_logical_rejection_preserves_prefix_and_suffix(tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.WARNING, logger="mcp_flightrecorder")
+    caplog.set_level(logging.WARNING, logger="evidattice")
     with recording(tmp_path, batch_items=4, batch_delay_ms=10000) as rec:
         original = rec._persist_bundle
 

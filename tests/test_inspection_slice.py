@@ -8,8 +8,8 @@ import sqlite3
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder import inspect as reader
+from evidattice import Recorder
+from evidattice import inspect as reader
 
 from .recordings import integration_recording
 
@@ -151,7 +151,7 @@ def make_context_graph(path, *, upgrade):
                             messages=[bindings[0], {"bindings": []}],
                             insertions=[{"source_event_id": p.event_id, "target_pointer": "/messages/1/content", "content": prepared_w}] if upgrade else [])
             symbols["ROOT"] = root.event_id
-            symbols["FR"] = observed(recorder, "model.response", {}, model_call_id=root.model_call_id).event_id
+            symbols["CLI"] = observed(recorder, "model.response", {}, model_call_id=root.model_call_id).event_id
     finally:
         closed(recorder)
     return symbols
@@ -166,7 +166,7 @@ def test_contextual_witness_excludes_siblings_until_full_edge(tmp_path, upgrade)
     expected = baseline | ({"DB", "SB", "EB", "Q", "P"} if upgrade else set())
     check.equal({row["event_id"] for row in data["events"]}, {symbols[name] for name in expected}, msg="The same witness metadata expands its sibling answer only after an actual permitted incoming edge upgrades its context visit.")
     check.equal({row["operation_id"] for row in data["operations"]}, {symbols["OA"], symbols["OB"]} if upgrade else {symbols["OA"]}, msg="Shared server/name and contextual membership cannot create sibling operation ancestry.")
-    check.is_false({symbols["FW"], symbols["FR"]} & {row["event_id"] for row in data["events"]}, msg="Neither a contextual request nor the root pulls its future response merely through model_call_id.")
+    check.is_false({symbols["FW"], symbols["CLI"]} & {row["event_id"] for row in data["events"]}, msg="Neither a contextual request nor the root pulls its future response merely through model_call_id.")
     check.equal(len(data["answers"]), 3 if upgrade else 1, msg="Full upgrade exposes two witness request answers; context-only mode contributes its members but no historical answers.")
     check.is_true(data["complete"], msg="Both acyclic public controls have complete explicit ancestry under full limits.")
 
@@ -322,7 +322,7 @@ def test_slice_event_upgrade_projects_once_and_expands(tmp_path):
     check.equal({row["operation_id"] for row in data["operations"]}, {symbols["OA"], symbols["OB"]},
                 msg="The full upgrade still reaches both explicitly attributable operations.")
     check.equal(len(data["answers"]), 3, msg="The root answer and both fully expanded W answers survive event projection deduplication.")
-    check.is_false({symbols["FW"], symbols["FR"]} & {row["event_id"] for row in data["events"]},
+    check.is_false({symbols["FW"], symbols["CLI"]} & {row["event_id"] for row in data["events"]},
                    msg="The upgrade does not pull future response events into submitted-input ancestry.")
     check.equal(value["cutoffs"], [{"code": "string_limit", "path": "", "ids": {}, "count": 512}],
                 msg="W's long label creates exactly one cutoff across its contextual and full visits.")

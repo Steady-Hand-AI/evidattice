@@ -11,9 +11,9 @@ import sys
 
 import pytest
 
-from mcp_flightrecorder import Recorder, RecorderError
-from mcp_flightrecorder import _recorder, _storage
-from mcp_flightrecorder._types import CaptureRejected
+from evidattice import Recorder, RecorderError
+from evidattice import _recorder, _storage
+from evidattice._types import CaptureRejected
 
 
 COVERAGE = {"producers": {"model": "model", "host": "host", "mcp": "mcp"}}
@@ -126,7 +126,7 @@ def test_retained_reader_does_not_touch_inherited_connection(tmp_path, monkeypat
 def test_fresh_subprocess_constructs_uses_and_closes_its_own_recorder(tmp_path):
     path = tmp_path / "worker.sqlite"
     script = """import json, sys
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 rec = Recorder(sys.argv[1], capture='content', coverage={'producers': {'model': None, 'host': 'worker', 'mcp': None}})
 with rec.turn('worker'):
     receipt = rec.observe('cache.served', scope=rec.capture_scope(), facts={'owner': 'host'})

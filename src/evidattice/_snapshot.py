@@ -140,7 +140,7 @@ def snapshot(path, output, *, timeout=10.0):
         _check_destination_available(paths + requested_paths)
 
         # SQLite owns all its sidecars under this same-filesystem private stage.
-        stage = tempfile.TemporaryDirectory(prefix=".mfr-snapshot-", dir=destination.parent)
+        stage = tempfile.TemporaryDirectory(prefix=".evidattice-snapshot-", dir=destination.parent)
         staged = Path(stage.name) / "copy.sqlite"
         descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(descriptor)

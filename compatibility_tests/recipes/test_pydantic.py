@@ -14,8 +14,8 @@ from pydantic_ai.providers.openai import OpenAIProvider
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder.integrations.openai_chat import ModelEvidence, wrap_model
+from evidattice import Recorder, inspect
+from evidattice.integrations.openai_chat import ModelEvidence, wrap_model
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("pydantic_recipe", ROOT / "examples/pydantic_openai.py")

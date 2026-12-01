@@ -31,11 +31,11 @@ def bootstrap(arguments):
     if not command:
         parser.error("missing installed CLI arguments")
 
-    import mcp_flightrecorder
-    from mcp_flightrecorder import Recorder, _storage
+    import evidattice
+    from evidattice import Recorder, _storage
 
     record(args.evidence, {"kind": "bootstrap", "fault": args.fault,
-                           "installed_origin": mcp_flightrecorder.__file__})
+                           "installed_origin": evidattice.__file__})
     original_init = Recorder.__init__
     original_start = Recorder.start_operation
     original_finish = Recorder.finish_operation
@@ -100,8 +100,8 @@ def bootstrap(arguments):
                                    "hook": "_storage.connect"})
             raise sqlite3.OperationalError("controlled test initialization failure")
         _storage.connect = fail_connect
-    sys.argv = ["fr", *command]
-    from mcp_flightrecorder.cli import main
+    sys.argv = ["evidattice", *command]
+    from evidattice.cli import main
     return main()
 
 

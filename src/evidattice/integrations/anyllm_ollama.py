@@ -13,7 +13,7 @@ try:
     import any_llm as _any_llm
     from ._model_capture import ModelCall, ModelDecision, ModelEvidence
 except ImportError as error:
-    raise ImportError("AnyLLM/Ollama observation requires mcp-flightrecorder[anyllm-ollama]") from error
+    raise ImportError("AnyLLM/Ollama observation requires evidattice[anyllm-ollama]") from error
 
 from ._common import capture_scope, claim_evidence, copy_json, validate_label, validate_retention_policy
 from ._model_stream import StreamCapture, cleanup_stream, read_chunk

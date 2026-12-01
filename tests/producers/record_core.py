@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 COVERAGE = {

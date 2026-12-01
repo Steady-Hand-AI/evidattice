@@ -15,8 +15,8 @@ import time
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder.cli import main
+from evidattice import Recorder, inspect
+from evidattice.cli import main
 
 from .recordings import core_recording
 
@@ -73,7 +73,7 @@ def _source_facts(path):
 
 
 def _command(entry, source, output, cwd, *options):
-    prefix = [str(Path(sys.executable).with_name("fr"))] if entry == "fr" else [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder"]
+    prefix = [str(Path(sys.executable).with_name("evidattice"))] if entry == "evidattice" else [sys.executable, "-I", "-B", "-m", "evidattice"]
     process = subprocess.run(prefix + ["snapshot", str(source), str(output), *options], cwd=cwd,
                              capture_output=True, text=True, timeout=15)
     assert process.stdout, "The actual installed snapshot command must emit a result even for an expected refusal."
@@ -97,7 +97,7 @@ def _refused(process, result, code, exit_code, reason=None):
     check.less_equal(len(process.stdout[:-1].encode()), 1024, msg="Snapshot failure envelopes obey the small independent error cap.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 def test_installed_snapshot_preserves_live_wal_and_verifies_lone_file(live_recording, tmp_path, entry):
     source, recorder = live_recording
     before = _source_facts(source)
@@ -159,7 +159,7 @@ with closing(sqlite3.connect(p.as_uri()+"?mode=ro",uri=True)) as c:
 def test_snapshot_sidecar_arrives_inside_link_refuses_verified_success(
         closed_recording, tmp_path, monkeypatch, capsys, suffix):
     """A sidecar arriving inside link() invalidates the public success claim."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "late-sidecar.sqlite"
     competitor = Path(str(output) + suffix)
@@ -180,7 +180,7 @@ def test_snapshot_sidecar_arrives_inside_link_refuses_verified_success(
 
     with monkeypatch.context() as patched:
         patched.setattr(snapshot_module.os, "link", competing_link)
-        patched.setattr(sys, "argv", ["fr", "snapshot", str(closed_recording), str(output)])
+        patched.setattr(sys, "argv", ["evidattice", "snapshot", str(closed_recording), str(output)])
         code = main()
     captured = capsys.readouterr()
     assert len(calls) == 1, "The host must make exactly one real, exclusively publishing link call."
@@ -200,7 +200,7 @@ def test_snapshot_sidecar_arrives_inside_link_refuses_verified_success(
     assert output.is_file(), "After a successful native link the public main must not be unlinked."
     assert closed_recording.read_bytes() == source_bytes, "Snapshot must not change the source bytes."
     assert inspect.runs(closed_recording)["ok"], "Source readability must survive publication failure."
-    assert not list(tmp_path.glob(".mfr-snapshot-*")), "Private staging must be removed on failure."
+    assert not list(tmp_path.glob(".evidattice-snapshot-*")), "Private staging must be removed on failure."
 
 
 @pytest.mark.parametrize("suffix", SUFFIXES, ids=["existing-main", "existing-wal", "existing-shm", "existing-journal"])
@@ -209,7 +209,7 @@ def test_snapshot_collision_preserves_each_preexisting_destination(closed_record
     existing = Path(str(output) + suffix)
     existing.write_bytes(b"preexisting-owner-sentinel")
     source_before = closed_recording.read_bytes()
-    process, result = _command("fr", closed_recording, output, tmp_path)
+    process, result = _command("evidattice", closed_recording, output, tmp_path)
     _refused(process, result, "invalid_request", 1, "destination_exists")
     check.equal(existing.read_bytes(), b"preexisting-owner-sentinel", msg="A collision must preserve the exact preexisting main/sidecar bytes.")
     check.equal(closed_recording.read_bytes(), source_before, msg="Destination refusal cannot alter the source recording.")
@@ -229,7 +229,7 @@ def test_snapshot_dangling_destination_symlink_is_an_existing_owner(closed_recor
     output, target = tmp_path / "owned-symlink.sqlite", tmp_path / "uncreated-target.sqlite"
     output.symlink_to(target.name)
     before = closed_recording.read_bytes()
-    process, result = _command("fr", closed_recording, output, tmp_path)
+    process, result = _command("evidattice", closed_recording, output, tmp_path)
     _refused(process, result, "invalid_request", 1, "destination_exists")
     check.is_true(output.is_symlink(), msg="A dangling destination link is preexisting owner evidence and must remain intact.")
     check.equal(output.readlink(), Path(target.name), msg="Refusal cannot redirect the preexisting symbolic link.")
@@ -260,7 +260,7 @@ def test_snapshot_default_output_budget_omits_only_trailing_intact_states(closed
         writer.commit()
     expected = _source_facts(closed_recording)["states"]
     output = tmp_path / "many-states.sqlite"
-    process, result = _command("fr", closed_recording, output, tmp_path)
+    process, result = _command("evidattice", closed_recording, output, tmp_path)
     assert result["ok"], "An oversized optional run-state listing must not invalidate the successfully verified copied database."
     states = result["data"]["source_run_states"]
     check.equal(process.returncode, 0, msg="Trimming optional snapshot metadata preserves verified-copy success.")
@@ -282,7 +282,7 @@ def test_snapshot_generic_source_failures_do_not_invent_wal_status(tmp_path, kin
     elif kind == "directory":
         source.mkdir()
     output = tmp_path / "new-output.sqlite"
-    process, result = _command("fr", source, output, tmp_path)
+    process, result = _command("evidattice", source, output, tmp_path)
     _refused(process, result, "recording_unreadable", 3)
     for candidate in _paths(output):
         check.is_false(candidate.exists(), msg="Source-open/read failure must not reserve a new destination or sidecar.")
@@ -318,7 +318,7 @@ def test_unprivileged_lone_wal_refusal_and_recovery(closed_recording):
         writable.mkdir()
         writable.chmod(0o777)
         output = writable / "snapshot.sqlite"
-        fr = str(Path(sys.executable).with_name("fr"))
+        evidattice = str(Path(sys.executable).with_name("evidattice"))
         probe = '''import json,os,sys
 if os.geteuid()==0:
     try:
@@ -326,11 +326,11 @@ if os.geteuid()==0:
     except PermissionError:
         print(json.dumps({'drop_unavailable':True})); raise SystemExit(0)
 assert os.geteuid()!=0, 'The snapshot permission probe must run as an ordinary user.'
-import mcp_flightrecorder.cli
+import evidattice.cli
 os.execv(sys.argv[1],sys.argv[1:])
 '''
         try:
-            process = subprocess.run([sys.executable, "-I", "-B", "-c", probe, fr,
+            process = subprocess.run([sys.executable, "-I", "-B", "-c", probe, evidattice,
                                       "snapshot", str(source), str(output)],
                                      cwd=directory, capture_output=True, text=True, timeout=15)
             assert process.stdout, f"The installed command must be readable and executable by the ordinary user: {process.stderr}"
@@ -353,7 +353,7 @@ os.execv(sys.argv[1],sys.argv[1:])
             staged = writable / "staged.sqlite"
             shutil.copyfile(stopped, staged)
             staged.chmod(0o444)
-            retry = subprocess.run([sys.executable, "-I", "-B", "-c", probe, fr,
+            retry = subprocess.run([sys.executable, "-I", "-B", "-c", probe, evidattice,
                                     "snapshot", str(staged), str(output)],
                                    cwd=directory, capture_output=True, text=True, timeout=15)
             assert retry.returncode == 0, f"The same ordinary user must recover the stopped source on writable media: {retry.stderr}"
@@ -382,7 +382,7 @@ def test_source_symlink_loop_is_invalid_path(tmp_path):
     source = tmp_path / "source-loop.sqlite"
     source.symlink_to(source.name)
     output = tmp_path / "uncreated.sqlite"
-    process, result = _command("fr", source, output, tmp_path)
+    process, result = _command("evidattice", source, output, tmp_path)
     _refused(process, result, "invalid_request", 1, "invalid_path")
     for candidate in _paths(output):
         check.is_false(candidate.exists(), msg="A source symlink loop must be rejected before any destination or sidecar is created.")
@@ -400,8 +400,8 @@ def test_inspection_two_link_symlink_loop_is_invalid_path(tmp_path):
     assert result["error"]["code"] == "invalid_request"
     assert result["error"]["reason"] == "invalid_path"
 
-    fr = str(Path(sys.executable).with_name("fr"))
-    process = subprocess.run([fr, "runs", str(source)], cwd=tmp_path,
+    evidattice = str(Path(sys.executable).with_name("evidattice"))
+    process = subprocess.run([evidattice, "runs", str(source)], cwd=tmp_path,
                              capture_output=True, text=True, timeout=15)
     assert process.returncode == 1, "The installed CLI must classify the same invalid path."
     assert process.stderr == "", "A normal invalid-path envelope cannot leak a traceback."
@@ -420,14 +420,14 @@ def test_snapshot_destination_symlink_loop_is_invalid_path(closed_recording, tmp
     output.symlink_to(output.name)
     before_source = closed_recording.read_bytes()
     before_target = os.readlink(output)
-    process, result = _command("fr", closed_recording, output, tmp_path)
+    process, result = _command("evidattice", closed_recording, output, tmp_path)
     _refused(process, result, "invalid_request", 1, "invalid_path")
     assert output.is_symlink() and os.readlink(output) == before_target, \
         "Validation cannot replace or remove an independently owned symlink."
     assert closed_recording.read_bytes() == before_source
     assert not any(os.path.lexists(str(output) + suffix) for suffix in SUFFIXES[1:]), \
         "An invalid destination must not produce a SQLite sidecar."
-    assert not list(tmp_path.glob(".mfr-snapshot-*")), \
+    assert not list(tmp_path.glob(".evidattice-snapshot-*")), \
         "Invalid destination validation must occur before snapshot staging."
 
 
@@ -435,7 +435,7 @@ def test_snapshot_destination_symlink_loop_is_invalid_path(closed_recording, tmp
                          ids=["zero", "negative", "nan", "infinity", "over-thirty"])
 def test_snapshot_timeout_arguments_validate_before_storage(tmp_path, timeout):
     output = tmp_path / "uncreated.sqlite"
-    process, result = _command("fr", tmp_path / "missing.sqlite", output, tmp_path, "--timeout", timeout)
+    process, result = _command("evidattice", tmp_path / "missing.sqlite", output, tmp_path, "--timeout", timeout)
     _refused(process, result, "invalid_request", 1, "invalid_timeout")
     check.is_false(output.exists(), msg="Invalid timeout configuration cannot create a snapshot destination.")
 
@@ -460,7 +460,7 @@ def test_snapshot_states_come_from_verified_destination_not_changed_source(close
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, "connect", lambda *args, **kwargs:
                           real_connect(*args, factory=AfterBackupConnection, **kwargs))
-            patch.setattr(sys, "argv", ["fr", "snapshot", str(closed_recording), str(output)])
+            patch.setattr(sys, "argv", ["evidattice", "snapshot", str(closed_recording), str(output)])
             code = main()
         result = json.loads(capsys.readouterr().out)
         assert result["ok"], "The controlled source change must not prevent a real completed SQLite backup."
@@ -479,7 +479,7 @@ def test_snapshot_native_busy_backup_deadline_cleans_owned_output_and_retries(cl
     # The control inserts a real destination lock at the native backup boundary; the actual backup/progress loop enforces time.
     probe = '''from contextlib import closing
 import sqlite3,sys
-from mcp_flightrecorder.cli import main
+from evidattice.cli import main
 source,destination=sys.argv[1:3]
 real=sqlite3.connect
 class LockedBackup(sqlite3.Connection):
@@ -496,7 +496,7 @@ class LockedBackup(sqlite3.Connection):
 def connect(*args,**kwargs):
  return real(*args,factory=LockedBackup,**kwargs)
 sqlite3.connect=connect
-sys.argv=["fr","snapshot",source,destination,"--timeout","0.05"]
+sys.argv=["evidattice","snapshot",source,destination,"--timeout","0.05"]
 raise SystemExit(main())
 '''
     process = subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(closed_recording), str(output)],
@@ -508,7 +508,7 @@ raise SystemExit(main())
         check.is_false(candidate.exists(), msg="Deadline failure closes resources then removes only this attempt's owned partial output files.")
     check.equal(unrelated.read_bytes(), b"preserve unrelated owner", msg="Backup cleanup never touches a different destination's sidecars.")
     check.equal(closed_recording.read_bytes(), before, msg="A timed-out busy backup leaves source bytes unchanged.")
-    retry, copied = _command("fr", closed_recording, output, tmp_path)
+    retry, copied = _command("evidattice", closed_recording, output, tmp_path)
     assert copied["ok"], "The cleaned output identity must be reusable by an ordinary installed snapshot command."
     check.equal(retry.returncode, 0, msg="Retry succeeds after the independently held destination lock is released.")
 
@@ -519,7 +519,7 @@ def test_snapshot_failure_closes_owners_before_removing_only_owned_files(closed_
     unrelated = tmp_path / "unrelated.sqlite-journal"
     unrelated.write_bytes(b"preexisting independent bytes")
     source_before = closed_recording.read_bytes()
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
     real_connect = sqlite3.connect
     real_cleanup = snapshot_module.tempfile.TemporaryDirectory.cleanup
     owners, cleanup_observations, orphan_stages = [], [], []
@@ -554,7 +554,7 @@ def test_snapshot_failure_closes_owners_before_removing_only_owned_files(closed_
     def connect(database, **options):
         connection = real_connect(database, factory=FaultConnection, **options)
         connection.closed = False
-        connection.destination = ".mfr-snapshot-" in str(database)
+        connection.destination = ".evidattice-snapshot-" in str(database)
         connection.readonly = "mode=ro" in str(database)
         owners.append(connection)
         return connection
@@ -569,7 +569,7 @@ def test_snapshot_failure_closes_owners_before_removing_only_owned_files(closed_
     with monkeypatch.context() as patch:
         patch.setattr(sqlite3, "connect", connect)
         patch.setattr(snapshot_module.tempfile.TemporaryDirectory, "cleanup", cleanup)
-        patch.setattr(sys, "argv", ["fr", "snapshot", str(closed_recording), str(output)])
+        patch.setattr(sys, "argv", ["evidattice", "snapshot", str(closed_recording), str(output)])
         if failure == "system-exit":
             # SystemExit remains caller control; its finalizer must still close/remove owned resources.
             with pytest.raises(SystemExit) as raised:
@@ -595,7 +595,7 @@ def test_snapshot_failure_closes_owners_before_removing_only_owned_files(closed_
     for candidate in _paths(output):
         check.is_false(candidate.exists(),
                        msg="Failed copy never creates or removes any public destination pathname.")
-    stages = list(tmp_path.glob(".mfr-snapshot-*"))
+    stages = list(tmp_path.glob(".evidattice-snapshot-*"))
     check.is_true(len(stages) <= (1 if failure == "cleanup-storage" else 0),
                   msg="Only a simulated private-stage cleanup failure may leave an owned stage behind.")
     check.equal(len(orphan_stages), 1 if failure == "cleanup-storage" else 0,
@@ -632,7 +632,7 @@ def test_snapshot_wal_error_requires_observed_mode_and_related_failure(closed_re
 
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, "connect", lambda *args, **kwargs: real_connect(*args, factory=WalFault, **kwargs))
-            patch.setattr(sys, "argv", ["fr", "snapshot", str(closed_recording), str(output)])
+            patch.setattr(sys, "argv", ["evidattice", "snapshot", str(closed_recording), str(output)])
             code = main()
         result = json.loads(capsys.readouterr().out)
         check.equal(code, 3, msg="Observed WAL-specific failure and generic storage failure both use the pinned storage exit.")
@@ -642,7 +642,7 @@ def test_snapshot_wal_error_requires_observed_mode_and_related_failure(closed_re
 
 def test_snapshot_exclusive_publication_refuses_racing_owner(closed_recording, tmp_path, monkeypatch, capsys):
     """An independent O_EXCL competitor wins immediately before the hard link."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
     output = tmp_path / "race.sqlite"
     real_link = os.link
     reached = []
@@ -658,7 +658,7 @@ def test_snapshot_exclusive_publication_refuses_racing_owner(closed_recording, t
 
     with monkeypatch.context() as patch:
         patch.setattr(snapshot_module.os, "link", racing_link)
-        patch.setattr(sys, "argv", ["fr", "snapshot", str(closed_recording), str(output)])
+        patch.setattr(sys, "argv", ["evidattice", "snapshot", str(closed_recording), str(output)])
         code = main()
     result = json.loads(capsys.readouterr().out)
     check.equal(reached, [True], msg="The rival must acquire the main name at the final publication boundary.")
@@ -667,14 +667,14 @@ def test_snapshot_exclusive_publication_refuses_racing_owner(closed_recording, t
     check.equal(output.read_bytes(), b"independent racing owner",
                 msg="The rejected link never overwrites or later removes the competitor's bytes.")
     check.equal(closed_recording.read_bytes(), source_bytes)
-    check.is_false(any(tmp_path.glob(".mfr-snapshot-*")))
+    check.is_false(any(tmp_path.glob(".evidattice-snapshot-*")))
 
 
 @pytest.mark.parametrize("failure", ["storage", "keyboard", "system-exit"])
 def test_failed_private_backup_never_removes_competing_main(
         closed_recording, tmp_path, monkeypatch, failure):
     """No public placeholder exists at failure or interrupt cleanup boundaries."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "foreign-main.sqlite"
     source_before = closed_recording.read_bytes()
@@ -724,13 +724,13 @@ def test_failed_private_backup_never_removes_competing_main(
     assert output.read_bytes() == foreign, "failure may not unlink a competitor's public main"
     assert closed_recording.read_bytes() == source_before
     assert inspect.runs(closed_recording)["ok"]
-    assert not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
 
 
 def test_ambiguous_link_result_keeps_verified_published_file(
         closed_recording, tmp_path, monkeypatch):
     """A late OS publication error cannot license cleanup of a public name."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "published-but-uncertain.sqlite"
     real_link = os.link
@@ -753,13 +753,13 @@ def test_ambiguous_link_result_keeps_verified_published_file(
     assert inspect.runs(output)["ok"], "the linked copy cannot be removed after an uncertain result"
     assert _source_facts(output) == _source_facts(closed_recording)
     assert closed_recording.read_bytes() == source_before
-    assert not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
 
 
 def test_post_publication_replacement_survives_private_cleanup_failure(
         closed_recording, tmp_path, monkeypatch):
     """A competing replacement after link must never become a cleanup target."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "late-replaced-main.sqlite"
     moved = tmp_path / "original-published-inode.sqlite"
@@ -798,7 +798,7 @@ def test_after_reservation_foreign_sidecar_survives_failure_and_interrupt(
         closed_recording, tmp_path, monkeypatch, suffix, failure):
     """A competing writer, not SQLite, creates a suffix after exclusive reserve."""
     import threading
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "after-reservation.sqlite"
     foreign = Path(str(output) + suffix)
@@ -851,13 +851,13 @@ def test_after_reservation_foreign_sidecar_survives_failure_and_interrupt(
     assert not output.exists(), "failure never publishes a public main file"
     assert closed_recording.read_bytes() == source_bytes, "the source main is immutable"
     assert inspect.runs(closed_recording)["ok"], "the source remains readable"
-    assert not list(tmp_path.glob(".mfr-snapshot-*")), "private staging must be cleaned"
+    assert not list(tmp_path.glob(".evidattice-snapshot-*")), "private staging must be cleaned"
 
 
 def test_failed_backup_cleans_real_sqlite_sidecars_only_inside_owned_stage(
         closed_recording, tmp_path, monkeypatch):
     """The attempt can safely remove SQLite-created sidecars in its private dir."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "private-stage.sqlite"
     source_bytes = closed_recording.read_bytes()
@@ -879,7 +879,7 @@ def test_failed_backup_cleans_real_sqlite_sidecars_only_inside_owned_stage(
     assert result["error"]["code"] == "recording_unreadable"
     assert len(created) == 2 and all(not Path(path).exists() for path in created)
     assert not output.exists() and all(not item.exists() for item in _paths(output))
-    assert not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
     assert closed_recording.read_bytes() == source_bytes
     assert inspect.runs(closed_recording)["ok"]
 
@@ -888,7 +888,7 @@ def test_failed_backup_cleans_real_sqlite_sidecars_only_inside_owned_stage(
 def test_after_reservation_foreign_sidecar_forces_safe_publish_refusal(
         closed_recording, tmp_path, monkeypatch, suffix):
     """A successful private backup cannot publish beside another owner's suffix."""
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
 
     output = tmp_path / "publish-race.sqlite"
     sidecar = Path(str(output) + suffix)
@@ -910,7 +910,7 @@ def test_after_reservation_foreign_sidecar_forces_safe_publish_refusal(
     assert sidecar.read_bytes() == marker
     assert not output.exists(), "late sidecar collision is detected before any public publication"
     assert closed_recording.read_bytes() == source_before
-    assert not list(tmp_path.glob(".mfr-snapshot-*"))
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
 
 
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
@@ -920,7 +920,7 @@ def test_preexisting_dangling_destination_sidecar_symlink_is_never_claimed(
     sidecar = Path(str(output) + suffix)
     sidecar.symlink_to("nonexistent-independent-target")
     source_before = closed_recording.read_bytes()
-    from mcp_flightrecorder._snapshot import snapshot
+    from evidattice._snapshot import snapshot
     result = snapshot(closed_recording, output, timeout=3)
     assert not result["ok"]
     assert (result["error"]["code"], result["error"]["reason"]) == (

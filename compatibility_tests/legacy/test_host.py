@@ -11,7 +11,7 @@ import weakref
 from mcp_agent.app import MCPApp
 from mcp_agent.config import Settings
 from mcp_agent.mcp.mcp_server_registry import ServerRegistry
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 import pytest
 import pytest_check as check
 

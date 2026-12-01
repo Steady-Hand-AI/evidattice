@@ -1,9 +1,9 @@
-"""Record one explicit host observation; inspect it with `fr turns FILE`."""
+"""Record one explicit host observation; inspect it with `evidattice turns FILE`."""
 
 import argparse
 from pathlib import Path
 
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 
 def main():

@@ -13,8 +13,8 @@ import runpy
 
 import mcp_types
 
-from mcp_flightrecorder.easy import AgentRecorder
-from mcp_flightrecorder.testing import EvidenceReadError, assert_evidence
+from evidattice.easy import AgentRecorder
+from evidattice.testing import EvidenceReadError, assert_evidence
 
 
 # Load source-owned peers under -I; the library and SDKs remain installed imports.

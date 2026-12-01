@@ -10,8 +10,8 @@ import sys
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from mcp.client.caching import CacheConfig, InMemoryResponseCacheStore
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder.integrations.mcp_session import OperationEvidence
+from evidattice import Recorder, inspect
+from evidattice.integrations.mcp_session import OperationEvidence
 
 
 COVERAGE = {"producers": {"model": None, "host": "integration.fastmcp-session",
@@ -88,7 +88,7 @@ def witness_native(session, method, native_log):
 def attach_observer(recorder, session, receipts, native_log):
     """Run the maintained example, then add only test-owned receipt/outcome witnesses."""
     spec = importlib.util.spec_from_file_location(
-        "mfr_fastmcp_example", Path(__file__).resolve().parents[2] / "examples/fastmcp_session.py")
+        "evidattice_fastmcp_example", Path(__file__).resolve().parents[2] / "examples/fastmcp_session.py")
     example = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(example)
     result = example.attach_session(recorder, session, client_id="fastmcp.session",

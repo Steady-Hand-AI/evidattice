@@ -1,8 +1,8 @@
 # Releasing
 
-**Version and tag `0.5.24` · Python 3.11+ · SQLite schema 6.**
+**Version and tag `0.5.25` · Python 3.11+ · SQLite schema 6.**
 
-The manual [publish workflow](https://github.com/Steady-Hand-AI/mcp-flightrecorder/blob/main/.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Source installation remains documented in the [README](../README.md). The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
+The manual [publish workflow](https://github.com/Steady-Hand-AI/evidattice/blob/main/.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Source installation remains documented in the [README](../README.md). The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
 
 ## Modes and identity
 
@@ -12,14 +12,14 @@ The manual [publish workflow](https://github.com/Steady-Hand-AI/mcp-flightrecord
 |---|---|
 | `mode` | `validate-only` (default), or explicit `staged-release` |
 | `expected_commit` | The full lowercase 40-character reviewed commit SHA currently on `main` |
-| `release_version` | `0.5.24` |
-| `planned_tag` | `0.5.24`, without a `v` prefix |
+| `release_version` | `0.5.25` |
+| `planned_tag` | `0.5.25`, without a `v` prefix |
 
 Dispatch either mode from `main` after the required exact-commit main-push CI has succeeded. Both modes bind the checkout, exported source and package metadata to the supplied identity. `validate-only` builds, checks and stores the public candidate artifact; it does not upload to a registry, create or move a tag, create a GitHub Release, or change repository settings.
 
-`staged-release` additionally requires an existing annotated `0.5.24` tag that peels to the exact reviewed commit. Create that tag only under the release maintainer's separate authorization. Main, tag, workflow and candidate identity are checked again after approval waits and before consequential stages. If the source identity changes, stop and review the new state.
+`staged-release` additionally requires an existing annotated `0.5.25` tag that peels to the exact reviewed commit. Create that tag only under the release maintainer's separate authorization. Main, tag, workflow and candidate identity are checked again after approval waits and before consequential stages. If the source identity changes, stop and review the new state.
 
-Both `validate-only` and `staged-release` require a completed successful **main push** run of CI workflow ID `403832745` at `.github/workflows/ci.yml`, for the exact commit in `Steady-Hand-AI/mcp-flightrecorder`. Its required jobs are:
+Both `validate-only` and `staged-release` require a completed successful **main push** run of CI workflow ID `403832745` at `.github/workflows/ci.yml`, for the exact commit in `Steady-Hand-AI/evidattice`. Its required jobs are:
 
 - `core / Python 3.11`
 - `core / Python 3.14`
@@ -35,8 +35,8 @@ The candidate artifact contains exactly these files in one flat directory:
 
 | File | Purpose |
 |---|---|
-| `mcp_flightrecorder-0.5.24-py3-none-any.whl` | Original installable wheel |
-| `mcp_flightrecorder-0.5.24.tar.gz` | Original source distribution |
+| `evidattice-0.5.25-py3-none-any.whl` | Original installable wheel |
+| `evidattice-0.5.25.tar.gz` | Original source distribution |
 | `manifest.json` | Repository, commit/tree, workflow, version/tag, CI run/attempt and package filenames, sizes and SHA256 values |
 | `SHA256SUMS` | Checksums for the two distributions |
 
@@ -58,9 +58,9 @@ Set up a pending or existing Trusted Publisher in each registry with these exact
 
 | Setting | TestPyPI | PyPI |
 |---|---|---|
-| Project name | `mcp-flightrecorder` | `mcp-flightrecorder` |
+| Project name | `evidattice` | `evidattice` |
 | GitHub owner | `Steady-Hand-AI` | `Steady-Hand-AI` |
-| Repository | `mcp-flightrecorder` | `mcp-flightrecorder` |
+| Repository | `evidattice` | `evidattice` |
 | Workflow filename | `publish.yml` | `publish.yml` |
 | Environment | `testpypi` | `pypi` |
 
@@ -72,18 +72,18 @@ Before either dispatch, integrate the approved commit through the normal reposit
 
 ```sh
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
-gh workflow run publish.yml --repo Steady-Hand-AI/mcp-flightrecorder --ref main \
+gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f mode=validate-only -f expected_commit="$release_commit" \
-    -f release_version=0.5.24 -f planned_tag=0.5.24
+    -f release_version=0.5.25 -f planned_tag=0.5.25
 ```
 
-If validate-only was run, inspect its four-file candidate and results in [Actions](https://github.com/Steady-Hand-AI/mcp-flightrecorder/actions). With the reviewed main identity and required CI still valid, registry/environment setup complete, and the annotated tag correct, an authorized maintainer can request staged publication. This run builds its own candidate for approval:
+If validate-only was run, inspect its four-file candidate and results in [Actions](https://github.com/Steady-Hand-AI/evidattice/actions). With the reviewed main identity and required CI still valid, registry/environment setup complete, and the annotated tag correct, an authorized maintainer can request staged publication. This run builds its own candidate for approval:
 
 ```sh
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
-gh workflow run publish.yml --repo Steady-Hand-AI/mcp-flightrecorder --ref main \
+gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f mode=staged-release -f expected_commit="$release_commit" \
-    -f release_version=0.5.24 -f planned_tag=0.5.24
+    -f release_version=0.5.25 -f planned_tag=0.5.25
 ```
 
 Inspect and approve the candidate produced by this staged run at the `testpypi` gate. The ordered stages are:
@@ -107,14 +107,14 @@ The [testing guide](testing.md) covers the installed package, source/archive gua
 Run the release helper tests from the repository in a fresh environment with the declared [release toolchain](../requirements/release.txt):
 
 ```sh
-release_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-release_work=$(mktemp -d /tmp/mfr-release-XXXXXX)
+release_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+release_work=$(mktemp -d /tmp/evidattice-release-XXXXXX)
 "$release_python" -I -B -m venv "$release_work/env"
 "$release_work/env/bin/python" -I -B -m pip install -r requirements/release.txt
 TMPDIR="$release_work" "$release_work/env/bin/python" -I -B \
     -m unittest discover -s tools -p 'test_release*.py' -v
 ```
 
-Tests that inspect a real candidate pair can use `MFR_GUARD_SOURCE`, `MFR_GUARD_WHEEL` and `MFR_GUARD_SDIST` pointing to the pristine export and distributions built in the [testing recipe](testing.md#1-qualify-the-sdk-free-core). Keep these paths outside the checkout. The publish workflow owns release helper execution with its run identity and permissions; local tests do not provide a publication bypass.
+Tests that inspect a real candidate pair can use `EVIDATTICE_GUARD_SOURCE`, `EVIDATTICE_GUARD_WHEEL` and `EVIDATTICE_GUARD_SDIST` pointing to the pristine export and distributions built in the [testing recipe](testing.md#1-qualify-the-sdk-free-core). Keep these paths outside the checkout. The publish workflow owns release helper execution with its run identity and permissions; local tests do not provide a publication bypass.
 
 A local helper test is not evidence of a live registry upload, an OIDC exchange, a hosted release workflow or a published GitHub Release. Report those stages only after observing the authorized run. The release workflow changes no capture, inspection, schema or optional SDK contract.

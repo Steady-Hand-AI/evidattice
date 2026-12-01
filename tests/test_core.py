@@ -10,7 +10,7 @@ import pytest
 from packaging.requirements import Requirement
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder, RecorderError
+from evidattice import Recorder, RecorderError
 
 
 COVERAGE = {'producers': {'model': 'test.model', 'host': 'test.host', 'mcp': 'test.mcp'},
@@ -97,7 +97,7 @@ def test_missing_parent_and_storage_initialization_error_are_distinct(tmp_path, 
     # A missing parent is invalid configuration; the recorder must not create directories implicitly.
     with pytest.raises(ValueError):
         Recorder(tmp_path / 'absent' / 'recording.sqlite', capture='content', coverage=COVERAGE)
-    from mcp_flightrecorder import _storage
+    from evidattice import _storage
     def unavailable(*args, **kwargs):
         raise sqlite3.OperationalError('controlled initialization failure')
     monkeypatch.setattr(_storage, 'connect', unavailable)
@@ -133,11 +133,11 @@ def test_receipts_and_scopes_are_immutable_and_cross_recorder_scope_rejects(tmp_
 
 
 def test_schema_resource_matches_canonical_and_runtime_has_no_dependencies():
-    installed = resources.files('mcp_flightrecorder').joinpath('schema.sql').read_bytes()
+    installed = resources.files('evidattice').joinpath('schema.sql').read_bytes()
     check.equal(installed, (ROOT / 'sql/schema.sql').read_bytes(),
                 msg='The wheel resource must be a byte-identical build copy of the single canonical schema')
-    check.equal(metadata.version('mcp-flightrecorder'), '0.5.24', msg='The installed package matches the source release version')
-    requirements = [Requirement(value) for value in metadata.requires('mcp-flightrecorder') or []]
+    check.equal(metadata.version('evidattice'), '0.5.25', msg='The installed package matches the source release version')
+    requirements = [Requirement(value) for value in metadata.requires('evidattice') or []]
     base = [str(value) for value in requirements if value.marker is None or value.marker.evaluate({'extra': ''})]
     check.equal(base, [],
                 msg='Recorder runtime must remain stdlib-only; SDK dependencies activate only with their optional extra')

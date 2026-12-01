@@ -10,7 +10,7 @@ import sys
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from mcp_flightrecorder import inspect
+from evidattice import inspect
 
 
 ROOT = Path(__file__).resolve().parents[2]

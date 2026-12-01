@@ -3,8 +3,8 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mcp-flightrecorder"
-version = "0.5.24"
+name = "evidattice"
+version = "0.5.25"
 description = "Bounded, explicit MCP host evidence capture in portable SQLite"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,13 +15,12 @@ maintainers = [{ name = "Volodymyr Barylyak" }]
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/Steady-Hand-AI/mcp-flightrecorder"
-Issues = "https://github.com/Steady-Hand-AI/mcp-flightrecorder/issues"
-Documentation = "https://github.com/Steady-Hand-AI/mcp-flightrecorder/blob/main/README.md"
+Repository = "https://github.com/Steady-Hand-AI/evidattice"
+Issues = "https://github.com/Steady-Hand-AI/evidattice/issues"
+Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md"
 
 [project.scripts]
-fr = "mcp_flightrecorder.cli:main"
-mcp-flightrecorder = "mcp_flightrecorder.cli:main"
+evidattice = "evidattice.cli:main"
 
 [project.optional-dependencies]
 openai-chat = ["openai>=3.35.1"]

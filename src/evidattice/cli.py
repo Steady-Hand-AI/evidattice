@@ -16,9 +16,9 @@ from ._inspect_text import render
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        if self.prog == "fr gate":
-            raise InspectionError("invalid_request", "invalid_cli", "Use fr gate FILE --expect model,host,mcp --min-answer-occurrences 1. A positive non-turn minimum is required; see fr gate --help.")
-        raise InspectionError("invalid_request", "invalid_cli", "The command or its arguments are invalid; use fr --help for the supported syntax.")
+        if self.prog == "evidattice gate":
+            raise InspectionError("invalid_request", "invalid_cli", "Use evidattice gate FILE --expect model,host,mcp --min-answer-occurrences 1. A positive non-turn minimum is required; see evidattice gate --help.")
+        raise InspectionError("invalid_request", "invalid_cli", "The command or its arguments are invalid; use evidattice --help for the supported syntax.")
 
 
 def _common(parser):
@@ -33,8 +33,8 @@ def _run_options(parser):
 
 
 def _parser():
-    parser = Parser(prog="fr", description="Inspect retained recording evidence as bounded JSON or opt-in text.")
-    parser.add_argument("--version", action="version", version="mcp-flightrecorder " + __version__)
+    parser = Parser(prog="evidattice", description="Inspect retained recording evidence as bounded JSON or opt-in text.")
+    parser.add_argument("--version", action="version", version="evidattice " + __version__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     runs = commands.add_parser("runs", help="List recorded runs.")
     runs.add_argument("database")
@@ -197,7 +197,7 @@ def _infer_run(args):
     def select(ctx):
         rows = ctx.connection.execute("SELECT run_id FROM runs LIMIT 2").fetchall()
         if len(rows) != 1:
-            raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use fr runs and select --run explicitly.")
+            raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use evidattice runs and select --run explicitly.")
         return {"run_id": rows[0]["run_id"]}
 
     return run_read(_operation(args.command), args.database, {}, select,
@@ -347,7 +347,7 @@ def main():
             if isinstance(error, InspectionError):
                 result = error_envelope(operation, error.code, error.reason, error.message)
             else:
-                result = error_envelope(operation, "invalid_request", "invalid_cli", "The command arguments are invalid; use fr --help.")
+                result = error_envelope(operation, "invalid_request", "invalid_cli", "The command arguments are invalid; use evidattice --help.")
         if operation == "mcp":
             sys.stderr.write(result["error"]["message"] + "\n")
             return exit_status(result)

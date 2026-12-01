@@ -2,26 +2,26 @@
 
 Use this workflow with the [synthetic demo](../README.md#install-and-record) or an application recording. The demo labels its data as synthetic controlled observations; diagnose the seeded fault, rather than inventing an application bug or fix. Evidence fidelity and application correctness are separate questions.
 
-If you launched through uvx, keep the printed `uvx --from ... mcp-flightrecorder` prefix for every follow-up. Otherwise use the installed `fr` or `mcp-flightrecorder`. The commands below use `fr` for brevity.
+If you launched through uvx, keep the printed `uvx --from ... evidattice` prefix for every follow-up. Otherwise use the installed `evidattice` command.
 
 ## Select one file and run
 
 Prefer the absolute file printed by the demo or successful recorder startup. A recording directory is useful for browsing:
 
 ```sh
-fr runs /absolute/path/to/recordings/
+evidattice runs /absolute/path/to/recordings/
 ```
 
 Copy the selected absolute file from stderr and choose the intended `run_id` from the JSON result. Use that explicit file and `--run` for subsequent commands. Directory selection uses direct regular `.sqlite` children, ordered by the newest database/WAL modification time and then filename. It ignores SHM and candidate symlinks; an unreadable selected file is an error, not a reason to fall back to another recording. It is not session identity or a frozen snapshot.
 
-The CLI directory convenience applies to the ordinary readers and snapshot source. Python readers, `fr mcp` and snapshot output still require explicit file paths. For a live recording that needs stable inspection, acquire a separate [snapshot](inspection.md#8-cli-and-local-snapshot), then select that copy. Do not remove sidecars to make a file appear portable.
+The CLI directory convenience applies to the ordinary readers and snapshot source. Python readers, `evidattice mcp` and snapshot output still require explicit file paths. For a live recording that needs stable inspection, acquire a separate [snapshot](inspection.md#8-cli-and-local-snapshot), then select that copy. Do not remove sidecars to make a file appear portable.
 
 ## Keep the intended evidence policy
 
 For the demo, copy the full printed gate command. For an application, preserve its stated boundaries, activity minima and answer scope. This example uses a positive non-turn minimum, as required:
 
 ```sh
-fr gate /absolute/path/to/recording.sqlite --run RUN_ID \
+evidattice gate /absolute/path/to/recording.sqlite --run RUN_ID \
     --expect model,host,mcp --min-answer-occurrences 1 --answers all --text
 ```
 
@@ -41,10 +41,10 @@ Do not change expectations, minimum activity, scope, capture settings or prepara
 ## Follow the evidence and cite IDs
 
 ```sh
-fr doctor /absolute/path/to/recording.sqlite --run RUN_ID --json
-fr turns /absolute/path/to/recording.sqlite --run RUN_ID --text
-fr explain /absolute/path/to/recording.sqlite --run RUN_ID --turn TURN_ID --text
-fr explain /absolute/path/to/recording.sqlite --run RUN_ID --turn TURN_ID \
+evidattice doctor /absolute/path/to/recording.sqlite --run RUN_ID --json
+evidattice turns /absolute/path/to/recording.sqlite --run RUN_ID --text
+evidattice explain /absolute/path/to/recording.sqlite --run RUN_ID --turn TURN_ID --text
+evidattice explain /absolute/path/to/recording.sqlite --run RUN_ID --turn TURN_ID \
     --model-call MODEL_CALL_ID --text
 ```
 
@@ -56,12 +56,12 @@ A useful report names the absolute file, run, policy, verdict/exit, concrete eve
 
 ## Keep a regression check
 
-Version 0.5.23 introduced `mcp_flightrecorder.testing.assert_evidence` and a [regression example](../examples/regression/test_host.py) that keeps evidence and application assertions independent.
+Version 0.5.23 introduced `evidattice.testing.assert_evidence` and a [regression example](../examples/regression/test_host.py) that keeps evidence and application assertions independent.
 
 Run your current host code afresh into an explicit new recording file, close it, then evaluate the evidence.
 
 ```python
-from mcp_flightrecorder.testing import EvidenceReadError, assert_evidence
+from evidattice.testing import EvidenceReadError, assert_evidence
 
 result = assert_evidence("fresh-test-recording.sqlite")
 ```
@@ -92,17 +92,17 @@ The example consists of [host.py](../examples/regression/host.py) and [test_host
 From an empty working directory, install the pinned package and obtain the matching source. The test runs outside the source directory.
 
 ```sh
-mfr_work=$(mktemp -d /tmp/mfr-regression-XXXXXX)
-python3 -m venv "$mfr_work/env"
-"$mfr_work/env/bin/python" -m pip install mcp-flightrecorder==0.5.24
-curl -fsSL https://github.com/Steady-Hand-AI/mcp-flightrecorder/archive/refs/tags/0.5.24.tar.gz -o "$mfr_work/source.tar.gz"
-tar -xzf "$mfr_work/source.tar.gz" -C "$mfr_work"
-mfr_source=$(cd "$mfr_work/mcp-flightrecorder-0.5.24" && pwd -P)
-cd "$mfr_work"
-"$mfr_work/env/bin/python" -I -B "$mfr_source/examples/regression/test_host.py"
+evidattice_work=$(mktemp -d /tmp/evidattice-regression-XXXXXX)
+python3 -m venv "$evidattice_work/env"
+"$evidattice_work/env/bin/python" -m pip install evidattice==0.5.25
+curl -fsSL https://github.com/Steady-Hand-AI/evidattice/archive/refs/tags/0.5.25.tar.gz -o "$evidattice_work/source.tar.gz"
+tar -xzf "$evidattice_work/source.tar.gz" -C "$evidattice_work"
+evidattice_source=$(cd "$evidattice_work/evidattice-0.5.25" && pwd -P)
+cd "$evidattice_work"
+"$evidattice_work/env/bin/python" -I -B "$evidattice_source/examples/regression/test_host.py"
 ```
 
-Alternatively, extract `mcp_flightrecorder-0.5.24.tar.gz` from the [PyPI release files](https://pypi.org/project/mcp-flightrecorder/0.5.24/#files) and set `mfr_source` to the absolute path of its `mcp_flightrecorder-0.5.24` directory instead of downloading the tagged archive. Keep the `examples/regression/` directory intact, then use the same final `cd` and test command.
+Alternatively, extract `evidattice-0.5.25.tar.gz` from the [PyPI release files](https://pypi.org/project/evidattice/0.5.25/#files) and set `evidattice_source` to the absolute path of its `evidattice-0.5.25` directory instead of downloading the tagged archive. Keep the `examples/regression/` directory intact, then use the same final `cd` and test command.
 
 The test script loads its sibling host example, while `-I` keeps the installed package isolated from the checkout. Ordinary `unittest` tests own their temporary recordings and execute the current host function for every capture case. The suite exits 0 when all checks, including detection of intended failures, succeed.
 
@@ -123,9 +123,9 @@ For the same evidence/application distinction with genuine SDK clients, follow t
 A [stdio proxy recording](proxy.md) has operations but no invented host turns or model decisions:
 
 ```sh
-fr check /absolute/path/to/proxy.sqlite --run RUN_ID --expect mcp
-fr turns /absolute/path/to/proxy.sqlite --run RUN_ID --text
-fr doctor /absolute/path/to/proxy.sqlite --run RUN_ID
+evidattice check /absolute/path/to/proxy.sqlite --run RUN_ID --expect mcp
+evidattice turns /absolute/path/to/proxy.sqlite --run RUN_ID --text
+evidattice doctor /absolute/path/to/proxy.sqlite --run RUN_ID
 ```
 
 Plain unfiltered `turns --text` shows bounded operations and an MCP-only scope banner when no turns are recorded. `--run` and `--limit` remain useful. `--last`, cursors and turn filters are not operation selectors and are not silently ignored. JSON remains the turns result. Use the [public query/payload route](proxy.md#find-retained-payloads-through-the-public-reader) for retained operation details.

@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-_TEMPORARY = TemporaryDirectory(prefix="mfr-test-recordings-")
+_TEMPORARY = TemporaryDirectory(prefix="evidattice-test-recordings-")
 atexit.register(_TEMPORARY.cleanup)
 
 

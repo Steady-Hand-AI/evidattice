@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from mcp_flightrecorder import Recorder, inspect
-from mcp_flightrecorder.cli import main
+from evidattice import Recorder, inspect
+from evidattice.cli import main
 
 
 COVERAGE = {"producers": {"model": "logging.model", "host": "logging.host", "mcp": "logging.mcp"},
@@ -30,7 +30,7 @@ def recording(tmp_path):
 
 
 def test_reader_logs_distinguish_operational_failure_without_echoing_content(recording, tmp_path, caplog):
-    caplog.set_level(logging.DEBUG, logger="mcp_flightrecorder._inspect_common")
+    caplog.set_level(logging.DEBUG, logger="evidattice._inspect_common")
     result = inspect.query(recording, "SELECT ? AS value", ["SQL_SECRET"])
     assert result["data"]["rows"] == [["SQL_SECRET"]]
     refusals = [
@@ -44,7 +44,7 @@ def test_reader_logs_distinguish_operational_failure_without_echoing_content(rec
     ]
     failed = inspect.runs(tmp_path / "MISSING_PATH_SECRET.sqlite")
     assert failed["error"]["code"] == "recording_unreadable"
-    records = [record for record in caplog.records if record.name == "mcp_flightrecorder._inspect_common"]
+    records = [record for record in caplog.records if record.name == "evidattice._inspect_common"]
     assert [record.levelno for record in records] == [logging.DEBUG] * 5 + [logging.WARNING]
     assert "recording_unreadable" in records[-1].getMessage()
     for record in records:
@@ -57,7 +57,7 @@ def test_reader_logs_distinguish_operational_failure_without_echoing_content(rec
 @pytest.mark.parametrize("expired", [False, True], ids=["storage-failure", "expired-deadline"])
 def test_storage_logging_preserves_deadline_precedence_and_releases_connections(
         recording, tmp_path, monkeypatch, caplog, capsys, operation, expired):
-    caplog.set_level(logging.WARNING, logger="mcp_flightrecorder")
+    caplog.set_level(logging.WARNING, logger="evidattice")
     real_connect = sqlite3.connect
     owners, closed_at_log, faulted = [], [], []
     clock = [10.0]
@@ -89,8 +89,8 @@ def test_storage_logging_preserves_deadline_precedence_and_releases_connections(
         def emit(self, record):
             closed_at_log.append(bool(owners) and all(owner.closed for owner in owners))
 
-    logger = logging.getLogger("mcp_flightrecorder._inspect_common" if operation == "reader"
-                               else "mcp_flightrecorder._snapshot")
+    logger = logging.getLogger("evidattice._inspect_common" if operation == "reader"
+                               else "evidattice._snapshot")
     observer = CleanupObserver()
     logger.addHandler(observer)
     try:
@@ -101,7 +101,7 @@ def test_storage_logging_preserves_deadline_precedence_and_releases_connections(
                 result = inspect.query(recording, "SELECT 1", timeout=0.5)
             else:
                 output = tmp_path / "OUTPUT_SECRET.sqlite"
-                patch.setattr(sys, "argv", ["fr", "snapshot", str(recording), str(output), "--timeout", "0.5"])
+                patch.setattr(sys, "argv", ["evidattice", "snapshot", str(recording), str(output), "--timeout", "0.5"])
                 status = main()
                 captured = capsys.readouterr()
                 assert captured.err == ""
@@ -121,7 +121,7 @@ def test_storage_logging_preserves_deadline_precedence_and_releases_connections(
 
 
 def test_failing_logging_handler_does_not_change_read_or_snapshot_results(recording, tmp_path, monkeypatch, caplog, capsys):
-    caplog.set_level(logging.DEBUG, logger="mcp_flightrecorder")
+    caplog.set_level(logging.DEBUG, logger="evidattice")
     attempts = []
 
     class BrokenHandler(logging.Handler):
@@ -129,14 +129,14 @@ def test_failing_logging_handler_does_not_change_read_or_snapshot_results(record
             attempts.append(record.name)
             raise RuntimeError("HANDLER_SECRET")
 
-    logger = logging.getLogger("mcp_flightrecorder")
+    logger = logging.getLogger("evidattice")
     handler = BrokenHandler()
     logger.addHandler(handler)
     try:
         assert inspect.query(recording, "SELECT 7")["data"]["rows"] == [[7]]
         assert inspect.runs(tmp_path / "missing.sqlite")["error"]["code"] == "recording_unreadable"
         output = tmp_path / "portable.sqlite"
-        monkeypatch.setattr(sys, "argv", ["fr", "snapshot", str(recording), str(output)])
+        monkeypatch.setattr(sys, "argv", ["evidattice", "snapshot", str(recording), str(output)])
         assert main() == 0
         captured = capsys.readouterr()
         assert captured.err == ""
@@ -145,17 +145,17 @@ def test_failing_logging_handler_does_not_change_read_or_snapshot_results(record
         assert inspect.runs(output)["ok"]
     finally:
         logger.removeHandler(handler)
-    assert "mcp_flightrecorder._inspect_common" in attempts
-    assert "mcp_flightrecorder._snapshot" in attempts
+    assert "evidattice._inspect_common" in attempts
+    assert "evidattice._snapshot" in attempts
 
 
 @pytest.mark.parametrize("interrupted", [False, True], ids=["storage-error", "keyboard-interrupt"])
 def test_snapshot_cleanup_failure_is_logged_once_even_during_interrupt(
         recording, tmp_path, monkeypatch, caplog, capsys, interrupted):
-    caplog.set_level(logging.DEBUG, logger="mcp_flightrecorder._snapshot")
+    caplog.set_level(logging.DEBUG, logger="evidattice._snapshot")
     output = tmp_path / "OUTPUT_SECRET.sqlite"
     import shutil
-    import mcp_flightrecorder._snapshot as snapshot_module
+    import evidattice._snapshot as snapshot_module
     real_connect = sqlite3.connect
     real_cleanup = snapshot_module.tempfile.TemporaryDirectory.cleanup
     owners, closed_at_log = [], []
@@ -186,14 +186,14 @@ def test_snapshot_cleanup_failure_is_logged_once_even_during_interrupt(
         def emit(self, record):
             closed_at_log.append(bool(owners) and all(owner.closed for owner in owners))
 
-    logger = logging.getLogger("mcp_flightrecorder._snapshot")
+    logger = logging.getLogger("evidattice._snapshot")
     observer = CleanupObserver()
     logger.addHandler(observer)
     try:
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, "connect", connect)
             patch.setattr(snapshot_module.tempfile.TemporaryDirectory, "cleanup", fail_private_cleanup)
-            patch.setattr(sys, "argv", ["fr", "snapshot", str(recording), str(output)])
+            patch.setattr(sys, "argv", ["evidattice", "snapshot", str(recording), str(output)])
             status = main()
     finally:
         logger.removeHandler(observer)

@@ -36,7 +36,7 @@ def make_bundle(work):
 
 class ReleaseArtifactsTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="mfr-release-artifacts-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="evidattice-release-artifacts-")
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name)
         self.bundle, self.manifest, self.digest = make_bundle(self.work)
@@ -102,7 +102,7 @@ class ReleaseArtifactsTests(unittest.TestCase):
 
     def test_manifest_shapes_identity_and_types_fail_closed(self):
         changes = [
-            ("repository", "different/project"), ("version", "0.5.016"), ("tag", "v0.5.24"),
+            ("repository", "different/project"), ("version", "0.5.016"), ("tag", "v0.5.25"),
             ("commit", "A" * 40), ("commit", "1" * 7), ("tree", "2" * 39), ("schema", True),
             ("tag_object", "1" * 7), ("toolchain", {"python": "version with paths"}),
             ("artifacts", self.manifest["artifacts"] * 2),
@@ -174,11 +174,11 @@ class ReleaseArtifactsTests(unittest.TestCase):
             artifacts.check_parity(original, rebuilt)
 
     def test_actual_candidate_pair_control_when_supplied(self):
-        if not os.environ.get("MFR_GUARD_WHEEL") or not os.environ.get("MFR_GUARD_SDIST"):
+        if not os.environ.get("EVIDATTICE_GUARD_WHEEL") or not os.environ.get("EVIDATTICE_GUARD_SDIST"):
             self.skipTest("actual candidate pair not supplied")
         dist = self.work / "actual-dist"
         dist.mkdir()
-        for variable in ("MFR_GUARD_WHEEL", "MFR_GUARD_SDIST"):
+        for variable in ("EVIDATTICE_GUARD_WHEEL", "EVIDATTICE_GUARD_SDIST"):
             source = Path(os.environ[variable])
             shutil.copyfile(source, dist / source.name)
         bundle = self.work / "actual-bundle"

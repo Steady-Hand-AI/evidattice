@@ -11,8 +11,8 @@ import threading
 
 import pytest
 from pytest_check import check
-from mcp_flightrecorder import MISSING, Recorder
-from mcp_flightrecorder import _values as comparison_values
+from evidattice import MISSING, Recorder
+from evidattice import _values as comparison_values
 
 COVERAGE = {"producers": {"model": "test.model", "host": "test.host", "mcp": "test.mcp"},
             "model_complete": True}
@@ -1381,7 +1381,7 @@ from contextlib import closing
 import json
 import sqlite3
 import sys
-from mcp_flightrecorder import Recorder
+from evidattice import Recorder
 
 sys.setrecursionlimit(1000)
 path, with_parsed = sys.argv[1], json.loads(sys.argv[2])
@@ -1470,7 +1470,7 @@ def test_message_comparison_encoding_bounds(monkeypatch, characters, character, 
 
 @pytest.mark.parametrize("mode", ["content", "metadata", "replacement", "omission"])
 def test_message_preparation_uses_original_size_and_retained_fields(tmp_path, monkeypatch, mode):
-    from mcp_flightrecorder import _artifacts
+    from evidattice import _artifacts
 
     path = tmp_path / "message-ownership.sqlite"
     originals = [{"content": "small"}, {"content": "small"},
@@ -1641,7 +1641,7 @@ def test_unhinted_error_order_and_public_message_rejection(tmp_path, monkeypatch
     {"bindings": [{"decision_event_id": "missing-decision", "pointer": "/absent"}]},
 ], ids=["annotation", "binding"])
 def test_message_validation_precedes_field_preparation(tmp_path, monkeypatch, annotation):
-    from mcp_flightrecorder import _artifacts
+    from evidattice import _artifacts
 
     recorder = Recorder(tmp_path / "invalid-annotation.sqlite", capture="content", coverage=COVERAGE)
 

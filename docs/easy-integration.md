@@ -1,6 +1,6 @@
 # Add recording to an existing host
 
-`mcp_flightrecorder.easy.AgentRecorder` keeps capture bookkeeping inside the library. Your host still owns model requests, parsing, tool selection, retries, concurrency, client lifetimes and stream consumption. Start with the [synthetic evidence demo](../README.md#install-and-record), or use the [complete SDK-free host example](#complete-sdk-free-host-example) below.
+`evidattice.easy.AgentRecorder` keeps capture bookkeeping inside the library. Your host still owns model requests, parsing, tool selection, retries, concurrency, client lifetimes and stream consumption. Start with the [synthetic evidence demo](../README.md#install-and-record), or use the [complete SDK-free host example](#complete-sdk-free-host-example) below.
 
 Use the [complete OpenAI and MCP recipe](openai_mcp.md) to run the facade with native SDK clients and retain separate evidence and application assertions. The guide installs the matching package, SDKs and source examples.
 
@@ -21,7 +21,7 @@ No ordinary application code constructs receipts, IDs, JSON pointers, evidence o
 ## Start and close in the host
 
 ```python
-from mcp_flightrecorder.easy import AgentRecorder
+from evidattice.easy import AgentRecorder
 
 rec = AgentRecorder(
     "new-recording.sqlite",       # use None for disabled recording
@@ -70,7 +70,7 @@ For exactly one actual invocation, `choice.answer(message)` is shorthand for tha
 
 ## Native OpenAI Chat
 
-Install `mcp-flightrecorder[openai-chat]==0.5.24` in your environment. Keep selection and argument parsing on the native response, including which completion alternative and which tool occurrence your application chooses.
+Install `evidattice[openai-chat]==0.5.25` in your environment. Keep selection and argument parsing on the native response, including which completion alternative and which tool occurrence your application chooses.
 
 ```python
 import json
@@ -181,16 +181,16 @@ Inspect `rec.diagnostics` for bounded local `reason`, `hint` and `count` entries
 | Writer/storage failure | Stop this recorder, retain its result/health, fix storage, then start a new recorder/path and new conversation bindings. Do not resume or overwrite the damaged recording. |
 | Incomplete shutdown | Follow the existing [close/finalize contract](capture.md); never infer portability from file existence. |
 
-Use `fr doctor FILE`, `fr turns FILE --last --text` and `fr explain FILE --last --text` to investigate. Every cutoff and unknown remains material. Doctor is descriptive, not a whole-run PASS gate, and it cannot prove which unobserved call was missing. The [inspection contract](inspection.md) documents JSON compatibility, selection, preparation validation and exit codes.
+Use `evidattice doctor FILE`, `evidattice turns FILE --last --text` and `evidattice explain FILE --last --text` to investigate. Every cutoff and unknown remains material. Doctor is descriptive, not a whole-run PASS gate, and it cannot prove which unobserved call was missing. The [inspection contract](inspection.md) documents JSON compatibility, selection, preparation validation and exit codes.
 
 ## Complete SDK-free host example
 
-This complete example records manual JSON model observations, an explicitly invoked local tool and replay in a second turn. It uses the released facade API and metadata retention. Start from an empty working directory; set `MFR_PYTHON` if needed to select supported CPython. Each run creates a fresh file.
+This complete example records manual JSON model observations, an explicitly invoked local tool and replay in a second turn. It uses the released facade API and metadata retention. Start from an empty working directory; set `EVIDATTICE_PYTHON` if needed to select supported CPython. Each run creates a fresh file.
 
 ```sh
 set -eu
-mfr_python=$(command -v "${MFR_PYTHON:-python3}") || exit 1
-"$mfr_python" -I -B - <<'PYTHON'
+evidattice_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
+"$evidattice_python" -I -B - <<'PYTHON'
 import sys, sqlite3
 assert sys.implementation.name == "cpython"
 assert sys.version_info[:2] >= (3, 11)
@@ -199,15 +199,15 @@ assert getattr(sys, "_is_gil_enabled", lambda: True)()
 assert not sys.flags.optimize
 print(sys.version, sqlite3.sqlite_version, sys.executable)
 PYTHON
-mfr_env=$(mktemp -d /tmp/mfr-env-XXXXXX)
-"$mfr_python" -m venv "$mfr_env"
-"$mfr_env/bin/python" -m pip install 'mcp-flightrecorder==0.5.24'
-"$mfr_env/bin/fr" --version
+evidattice_env=$(mktemp -d /tmp/evidattice-env-XXXXXX)
+"$evidattice_python" -m venv "$evidattice_env"
+"$evidattice_env/bin/python" -m pip install 'evidattice==0.5.25'
+"$evidattice_env/bin/evidattice" --version
 recording_dir=$(mktemp -d)
 cd "$recording_dir"
-"$mfr_env/bin/python" -I -B - "$recording_dir/run.sqlite" <<'PYTHON'
+"$evidattice_env/bin/python" -I -B - "$recording_dir/run.sqlite" <<'PYTHON'
 import sys
-from mcp_flightrecorder.easy import AgentRecorder
+from evidattice.easy import AgentRecorder
 
 messages = [{"role": "user", "content": "Echo alpha"}]
 rec = AgentRecorder(sys.argv[1], capture="metadata", all_model_calls_recorded=True)
@@ -232,9 +232,9 @@ print("Answer:", result)
 print("Close:", closed)
 assert closed.writer_stopped and closed.portable, closed
 PYTHON
-"$mfr_env/bin/fr" doctor "$recording_dir/run.sqlite"
-"$mfr_env/bin/fr" turns "$recording_dir/run.sqlite" --last --text
-"$mfr_env/bin/fr" explain "$recording_dir/run.sqlite" --last --text
+"$evidattice_env/bin/evidattice" doctor "$recording_dir/run.sqlite"
+"$evidattice_env/bin/evidattice" turns "$recording_dir/run.sqlite" --last --text
+"$evidattice_env/bin/evidattice" explain "$recording_dir/run.sqlite" --last --text
 ```
 
 The result is `alpha`, with a stopped, portable recording. Local results have a model association but no MCP-result text comparison; `result_unavailable` is expected. Doctor describes gaps rather than declaring the run correct. The default gate remains unverified for that missing comparison. A local-only trace cannot satisfy explicit MCP comparison scope either: no demonstrably MCP-origin answers is UNKNOWN. Use the [synthetic demo](../README.md#install-and-record) for the separate PASS, FAIL, UNKNOWN and mixed-scope cases.

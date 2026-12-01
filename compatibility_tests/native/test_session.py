@@ -17,11 +17,11 @@ from pydantic import ConfigDict, ValidationError
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations.mcp_client import (
+from evidattice import Recorder
+from evidattice.integrations.mcp_client import (
     OperationEvidence as ClientEvidence, wrap_mcp,
 )
-from mcp_flightrecorder.integrations.mcp_session import OperationEvidence, wrap_session
+from evidattice.integrations.mcp_session import OperationEvidence, wrap_session
 
 
 COVERAGE = {"producers": {"model": "compat.explicit-receipts", "host": "compat.session",

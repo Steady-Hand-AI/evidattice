@@ -3,10 +3,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from mcp_flightrecorder import inspect
-from mcp_flightrecorder._inspect_common import DEFAULT_OUTPUT_BYTES, error_envelope
-from mcp_flightrecorder._inspect_text import render
-from mcp_flightrecorder.testing import EvidenceReadError, assert_evidence
+from evidattice import inspect
+from evidattice._inspect_common import DEFAULT_OUTPUT_BYTES, error_envelope
+from evidattice._inspect_text import render
+from evidattice.testing import EvidenceReadError, assert_evidence
 from .test_inspection_gate import local_answers, record
 
 

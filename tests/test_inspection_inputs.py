@@ -20,7 +20,7 @@ import time
 import pytest
 from pytest_check import check
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 from .recordings import integration_recording
 
@@ -186,7 +186,7 @@ def decoded(token):
 
 
 def command(entry, args, cwd):
-    argv = [str(Path(sys.executable).with_name("fr"))] if entry == "fr" else [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder"]
+    argv = [str(Path(sys.executable).with_name("evidattice"))] if entry == "evidattice" else [sys.executable, "-I", "-B", "-m", "evidattice"]
     process = subprocess.run(argv + [str(arg) for arg in args], cwd=cwd,
                              capture_output=True, text=True, timeout=20)
     assert process.stdout, "Every installed input-control invocation must emit its one JSON result before parsing."
@@ -278,7 +278,7 @@ def test_expect_preserves_unknown_declarations(coverage_recording, tmp_path, dec
                 msg="Inspection preserves both the labelled input and the original public producer recording.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 def test_expect_cli_csv_contract(coverage_recording, tmp_path, entry):
     path, run_id = coverage_recording
     before = digest(path)
@@ -322,7 +322,7 @@ def test_cursor_surrogates_are_bounded_refusals(tmp_path, kind, position, surrog
     if (kind, position, no_content) in (("runs", 0, False), ("turns", 1, True)):
         args = [kind, path] + (["--run", SYMBOLS["R"]] if kind == "turns" else [])
         args += ["--cursor", malformed] + (["--no-content"] if no_content else [])
-        exit_code, cli_result = command("fr", args, tmp_path)
+        exit_code, cli_result = command("evidattice", args, tmp_path)
         refused(cli_result, operation, "cursor_mismatch", "cursor_scope", malformed)
         check.equal((exit_code, cli_result), (1, result),
                     msg="Installed runs/turns report the same small cursor refusal without a Unicode traceback.")
@@ -565,7 +565,7 @@ def test_cursor_size_cli_refusal_matches_public_api(tmp_path, kind, no_content):
     refused(expected, operation, "limit_exceeded", "cursor_size", identifier)
     args = [kind, path] + (["--run", SYMBOLS["R"]] if kind == "turns" else [])
     args += ["--limit", "1", "--max-output-bytes", str(MAX_OUTPUT)] + (["--no-content"] if no_content else [])
-    exit_code, result = command("fr", args, tmp_path)
+    exit_code, result = command("evidattice", args, tmp_path)
     refused(result, operation, "limit_exceeded", "cursor_size", identifier)
     check.equal((exit_code, result), (1, expected), msg="Installed discovery commands refuse oversized generated cursors with exact Python parity and exit 1.")
     check.equal(digest(path), before, msg="Installed cursor-size refusal cannot change any source recording byte.")

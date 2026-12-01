@@ -10,7 +10,7 @@ import inspect
 try:
     from openai import AsyncStream
 except ImportError as error:
-    raise ImportError("OpenAI observation requires mcp-flightrecorder[openai-chat]") from error
+    raise ImportError("OpenAI observation requires evidattice[openai-chat]") from error
 
 from ._common import capture_scope, claim_evidence, validate_label, validate_retention_policy
 from ._model_capture import ModelCall, ModelDecision, ModelEvidence

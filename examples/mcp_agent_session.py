@@ -3,7 +3,7 @@
 Register with `registry.register_init_hook(server_name, hook)`; compose any
 existing host hook first. This callback observes MCP calls, not model traffic.
 """
-from mcp_flightrecorder.integrations.mcp_session_legacy import wrap_session
+from evidattice.integrations.mcp_session_legacy import wrap_session
 
 
 def make_session_init_hook(recorder, *, client_id, server_key=None):

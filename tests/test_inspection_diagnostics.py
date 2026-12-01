@@ -10,7 +10,7 @@ import sys
 
 import pytest
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 
 COVERAGE = {"producers": {"model": "test.model", "host": "test.host", "mcp": "test.mcp"}, "model_complete": True}
@@ -245,7 +245,7 @@ def test_later_missing_source_is_not_hidden_by_a_sample_of_omissions(tmp_path):
 
 
 def test_timeout_is_not_partial_success(tmp_path, monkeypatch):
-    from mcp_flightrecorder import _inspect_common
+    from evidattice import _inspect_common
     path, *_ = recording(tmp_path)
     def expire(self):
         raise _inspect_common.InspectionError("query_timeout", "deadline_expired", "The inspection deadline expired.")
@@ -270,7 +270,7 @@ def test_empty_run_and_unknown_selected_turn(tmp_path):
 
 
 def cli(tmp_path, *arguments):
-    result = subprocess.run([sys.executable, "-I", "-B", "-m", "mcp_flightrecorder", *map(str, arguments)],
+    result = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice", *map(str, arguments)],
                             cwd=tmp_path, capture_output=True, text=True, timeout=20)
     assert result.stderr == ""
     return result

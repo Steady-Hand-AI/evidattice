@@ -8,8 +8,8 @@ import sqlite3
 import mcp_types
 import pytest
 
-from mcp_flightrecorder import inspect
-from mcp_flightrecorder.testing import assert_evidence
+from evidattice import inspect
+from evidattice.testing import assert_evidence
 
 from .fixture_checks import body, reconstruct
 

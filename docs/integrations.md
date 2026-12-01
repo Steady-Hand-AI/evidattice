@@ -1,6 +1,6 @@
 # SDK and host integrations
 
-**Package 0.5.24.** Integrations wrap callables or sessions the host already owns. They observe exposed requests, results and consumed stream chunks; they do not create a client-routing layer, infer provider-ID associations or take over application cleanup.
+**Package 0.5.25.** Integrations wrap callables or sessions the host already owns. They observe exposed requests, results and consumed stream chunks; they do not create a client-routing layer, infer provider-ID associations or take over application cleanup.
 
 The recorder core has no SDK dependency. Import an adapter explicitly after installing the matching extra or test profile. Separate dependency environments are necessary for incompatible MCP versions; [Testing](testing.md) lists the profiles.
 
@@ -8,7 +8,7 @@ For a runnable end-to-end example, see [Follow a model → tool → model roundt
 
 ## 1. Public adapters and dependency boundaries
 
-| Module under `mcp_flightrecorder.integrations` | Entry point | Package extra / minimum exercised SDK baseline |
+| Module under `evidattice.integrations` | Entry point | Package extra / minimum exercised SDK baseline |
 |---|---|---|
 | `openai_chat` | `wrap_model(recorder, native_create, *, instance_id, retention_policy=None, record_usage=False)` | `openai-chat`: `openai>=3.35.1` |
 | `anyllm_ollama` | `wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=None)` | `anyllm-ollama`: `any-llm-sdk[ollama]>=1.29.0`, `ollama>=0.6.3` |
@@ -35,7 +35,7 @@ When the host intentionally flattens or rewrites a tool result, record the actua
 ## 3. OpenAI Chat
 
 ```python
-from mcp_flightrecorder.integrations.openai_chat import ModelEvidence, wrap_model
+from evidattice.integrations.openai_chat import ModelEvidence, wrap_model
 
 create = wrap_model(
     recorder,
@@ -92,12 +92,12 @@ With `record_usage=False`, no normalized usage fact is added. With `record_usage
 
 Usage counts remain potentially sensitive metadata even when bodies are omitted. They describe provider reports, not verified bills, exact uncached components, cache causes or monetary savings. This option is specific to the OpenAI factory; the AnyLLM and MCP factory signatures remain unchanged.
 
-### Inspect recorded usage with `fr sql`
+### Inspect recorded usage with `evidattice sql`
 
-Read a finalized recording or a fixed snapshot. Use `fr runs run.sqlite` to find the desired run ID and substitute it for `RUN_ID`. The second parameter, `-1`, starts at the beginning of that run:
+Read a finalized recording or a fixed snapshot. Use `evidattice runs run.sqlite` to find the desired run ID and substitute it for `RUN_ID`. The second parameter, `-1`, starts at the beginning of that run:
 
 ```sh
-fr sql "run.sqlite" "
+evidattice sql "run.sqlite" "
 SELECT sequence, event_id, model_call_id,
        json_extract(details_json, '$.usage.prompt_tokens') AS prompt_tokens,
        json_extract(details_json, '$.usage.cached_tokens') AS cached_tokens,
@@ -127,7 +127,7 @@ Sequence orders observed response events, not request starts, hidden attempts or
 ## 4. AnyLLM with Ollama
 
 ```python
-from mcp_flightrecorder.integrations.anyllm_ollama import wrap_model
+from evidattice.integrations.anyllm_ollama import wrap_model
 
 acompletion = wrap_model(
     recorder,
@@ -165,7 +165,7 @@ Use the existing [core retention mapping](capture.md#5-retention-and-shutdown): 
 For example, this host explicitly keeps bodies from a public model, redacts each request message and the separate decision for a sensitive model, and omits its normal or consumed-stream response. The shown native request uses ordinary message objects with a `role`:
 
 ```python
-from mcp_flightrecorder.integrations.openai_chat import wrap_model
+from evidattice.integrations.openai_chat import wrap_model
 
 
 def retain_model(kind, payload, context):
@@ -268,7 +268,7 @@ For a request, `payload` is the full `{"arguments": ...}` envelope. Listing argu
 For example, omit discovery bodies and replace both recorded bodies for one sensitive tool, while explicitly keeping other observed bodies:
 
 ```python
-from mcp_flightrecorder.integrations.mcp_client import wrap_mcp
+from evidattice.integrations.mcp_client import wrap_mcp
 
 
 def retain_mcp(kind, payload, context):
@@ -328,4 +328,4 @@ Validate a changed seam with its native dependency profile. Check native return 
 
 ## Operational diagnostics
 
-The shared evidence guard logs each newly observed loss reason once per invocation through `mcp_flightrecorder.integrations._common`, including invocations without an explicit evidence object. This covers capture rejection, unavailable projections, `retention_policy_failed` and bounded stream/decision loss without per-chunk warnings. The logs exclude SDK inputs, outputs, names and raw exceptions. Ordinary application-handler failures do not replace native returns, errors or cancellation. Configure the standard logger in the host; see the [logging contract](capture.md#6-operational-logging).
+The shared evidence guard logs each newly observed loss reason once per invocation through `evidattice.integrations._common`, including invocations without an explicit evidence object. This covers capture rejection, unavailable projections, `retention_policy_failed` and bounded stream/decision loss without per-chunk warnings. The logs exclude SDK inputs, outputs, names and raw exceptions. Ordinary application-handler failures do not replace native returns, errors or cancellation. Configure the standard logger in the host; see the [logging contract](capture.md#6-operational-logging).

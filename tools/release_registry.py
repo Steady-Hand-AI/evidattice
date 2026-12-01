@@ -40,7 +40,7 @@ def anonymous_get(url: str, max_bytes: int) -> tuple[int, bytes]:
             _url(newurl, {parsed.hostname})
             return super().redirect_request(request, response, code, message, headers, newurl)
 
-    request = Request(url, headers={"User-Agent": "mcp-flightrecorder-release-verifier", "Accept": "*/*"})
+    request = Request(url, headers={"User-Agent": "evidattice-release-verifier", "Accept": "*/*"})
     try:
         with build_opener(SameOriginRedirect()).open(request, timeout=30) as response:
             length = response.headers.get("Content-Length")
@@ -72,7 +72,7 @@ def _get(transport, url, bound):
 def _state(manifest, registry, transport):
     require(type(registry) is str and registry in REGISTRIES, "unknown registry")
     api_host, file_host = REGISTRIES[registry]
-    endpoint = f"https://{api_host}/pypi/mcp-flightrecorder/{VERSION}/json"
+    endpoint = f"https://{api_host}/pypi/evidattice/{VERSION}/json"
     status, body = _get(transport, endpoint, MAX_RESPONSE_BYTES)
     if status == 404:
         return {}
@@ -80,7 +80,7 @@ def _state(manifest, registry, transport):
     value = strict_json(body)
     require(type(value) is dict and type(value.get("info")) is dict
             and type(value["info"].get("name")) is str
-            and value["info"]["name"].lower().replace("_", "-") == "mcp-flightrecorder"
+            and value["info"]["name"].lower().replace("_", "-") == "evidattice"
             and value["info"].get("version") == VERSION, "incorrect registry project/version")
     rows = value.get("urls")
     require(type(rows) is list and 0 < len(rows) <= 2, "invalid registry file inventory")

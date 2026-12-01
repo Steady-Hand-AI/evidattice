@@ -1,4 +1,4 @@
-"""Installed fr/module/API parity, strict errors and exact-cardinality selection."""
+"""Installed evidattice/module/API parity, strict errors and exact-cardinality selection."""
 from contextlib import closing
 import importlib.metadata
 import json
@@ -13,13 +13,13 @@ import sys
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 from .recordings import integration_recording
 
 
 def _installed(cwd, *args):
-    return subprocess.run(_argv("fr") + [str(arg) for arg in args], cwd=cwd,
+    return subprocess.run(_argv("evidattice") + [str(arg) for arg in args], cwd=cwd,
                           capture_output=True, text=True, timeout=20, input="")
 
 
@@ -135,16 +135,16 @@ def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpr
 def test_installed_demo_uses_fresh_paths_and_real_gate_exits(tmp_path):
     parent = tmp_path / "recording parent's folder"
     parent.mkdir()
-    alias = Path(sys.executable).with_name("mcp-flightrecorder")
-    version = subprocess.run([str(alias), "--version"], cwd=tmp_path, capture_output=True,
+    cli = Path(sys.executable).with_name("evidattice")
+    version = subprocess.run([str(cli), "--version"], cwd=tmp_path, capture_output=True,
                              text=True, timeout=20, check=True)
-    assert version.stdout == "mcp-flightrecorder 0.5.24\n"
+    assert version.stdout == "evidattice 0.5.25\n"
     generated = []
-    for command in ([sys.executable, "-I", "-B", "-m", "mcp_flightrecorder.demo"], [str(alias), "demo"]):
+    for command in ([sys.executable, "-I", "-B", "-m", "evidattice.demo"], [str(cli), "demo"]):
         demo = subprocess.run([*command, "--output-dir", str(parent)], cwd=tmp_path,
                               capture_output=True, text=True, timeout=20, check=True)
         assert "Synthetic controlled observations" in demo.stdout
-        commands = [shlex.split(line) for line in demo.stdout.splitlines() if line.startswith("fr gate ")]
+        commands = [shlex.split(line) for line in demo.stdout.splitlines() if line.startswith("evidattice gate ")]
         assert len(commands) == 5
         assert len([line for line in demo.stdout.splitlines() if line.startswith("uvx --from ")]) == 5
         folder = Path(commands[0][2]).parent
@@ -169,7 +169,7 @@ def command_recording(tmp_path):
 
 
 def _argv(entry):
-    return [str(Path(sys.executable).with_name("fr"))] if entry == "fr" else [sys.executable, "-I", "-B", "-m", "mcp_flightrecorder"]
+    return [str(Path(sys.executable).with_name("evidattice"))] if entry == "evidattice" else [sys.executable, "-I", "-B", "-m", "evidattice"]
 
 
 def _command(entry, args, cwd):
@@ -201,7 +201,7 @@ def _refusal(process, result, operation, code="invalid_request", exit_code=1, re
     check.less_equal(len(process.stdout[:-1].encode("utf-8")), 1024, msg="Parser and operational errors remain within the independent error byte cap.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 @pytest.mark.parametrize("command", ["schema", "runs", "check", "turns", "explain", "payload", "slice", "sql"])
 def test_installed_entrypoints_match_public_python(command_recording, entry, command):
     path, symbols, cwd = command_recording
@@ -246,7 +246,7 @@ def test_installed_entrypoints_match_public_python(command_recording, entry, com
     check.is_false((cwd / "scripts").exists(), msg="Assigned installed commands must not depend on sibling reference scripts.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 @pytest.mark.parametrize("case", ["sql-denial", "unknown-run", "missing-file", "content-disabled"])
 def test_installed_entrypoint_errors_match_public_python(command_recording, entry, case):
     path, symbols, cwd = command_recording
@@ -270,9 +270,9 @@ def test_installed_entrypoint_errors_match_public_python(command_recording, entr
                 msg="CLI error parity preserves the distinction between ordinary refusal and unreadable storage.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 @pytest.mark.parametrize("options,needle", [(["--help"], "snapshot"), (["sql", "--help"], "--params"),
-                                             (["--version"], "0.5.24")], ids=["help", "command-help", "version"])
+                                             (["--version"], "0.5.25")], ids=["help", "command-help", "version"])
 def test_installed_help_and_version_remain_human_text(tmp_path, entry, options, needle):
     process = subprocess.run(_argv(entry) + options, cwd=tmp_path, capture_output=True, text=True, timeout=10)
     check.equal(process.returncode, 0, msg="Explicit help/version is successful human-facing discovery.")
@@ -320,13 +320,13 @@ CLI_ERROR_IDS = ["missing-command", "unknown-command", "options-before-command",
 def test_cli_request_errors_are_bounded_json_before_storage(tmp_path, args, operation):
     # Missing/unknown commands use operation=schema as bounded discovery; there is no extra public 'cli' operation.
     rewritten = [str(tmp_path / "absent.sqlite") if arg == "DB" else str(tmp_path / "out.sqlite") if arg == "OUT" else arg for arg in args]
-    process, result = _command("fr", rewritten, tmp_path)
+    process, result = _command("evidattice", rewritten, tmp_path)
     _refusal(process, result, operation)
     check.is_false((tmp_path / "absent.sqlite").exists(), msg="Argument errors cannot create the missing source database.")
     check.is_false((tmp_path / "out.sqlite").exists(), msg="Unsupported snapshot options cannot reserve an output file.")
 
 
-@pytest.mark.parametrize("entry", ["fr", "module"])
+@pytest.mark.parametrize("entry", ["evidattice", "module"])
 @pytest.mark.parametrize("population", [0, 1, 2], ids=["zero-runs", "one-run", "two-runs"])
 def test_cli_run_inference_uses_exact_database_cardinality(command_recording, entry, population):
     path, symbols, cwd = command_recording
@@ -347,7 +347,7 @@ def test_cli_run_inference_uses_exact_database_cardinality(command_recording, en
         check.equal(process.returncode, 0, msg="A single-run inferred navigation command succeeds.")
     else:
         _refusal(process, selected, "find_turns", reason="ambiguous_run")
-        check.is_in("fr runs", selected["error"]["message"], msg="Ambiguous or empty inference gives the required discovery guidance.")
+        check.is_in("evidattice runs", selected["error"]["message"], msg="Ambiguous or empty inference gives the required discovery guidance.")
         if population == 2:
             process, explicit = _command(entry, ["turns", path, "--run", symbols["R"], "--limit", "1"], cwd)
             assert explicit["ok"], "An explicit valid run must remain usable in a multi-run recording."
@@ -372,7 +372,7 @@ def test_cli_unknown_id_and_wrong_root_errors(command_recording, case, operation
         "event": ["slice", path, "absent-event", "--run", symbols["R"]],
         "root-kind": ["slice", path, symbols["D1"], "--run", symbols["R"]],
     }
-    process, result = _command("fr", choices[case], cwd)
+    process, result = _command("evidattice", choices[case], cwd)
     _refusal(process, result, operation, code=code, reason=reason)
 
 
@@ -384,7 +384,7 @@ def test_cli_unknown_id_and_wrong_root_errors(command_recording, case, operation
 ], ids=["payload-before-storage", "query-before-storage", "bad-offset-before-policy", "bad-params-before-policy", "bad-timeout-before-policy"])
 def test_cli_no_content_and_argument_precedence(tmp_path, command, options, code):
     operand = "sensitive-artifact-sentinel" if command == "payload" else "DELETE FROM sensitive_sql_sentinel"
-    process, result = _command("fr", [command, tmp_path / "absent.sqlite", operand, "--no-content"] + options, tmp_path)
+    process, result = _command("evidattice", [command, tmp_path / "absent.sqlite", operand, "--no-content"] + options, tmp_path)
     _refusal(process, result, "query" if command == "sql" else command, code=code)
     check.is_not_in("sentinel", process.stdout, msg="Policy and argument failures must not echo arbitrary content-bearing input.")
 
@@ -410,9 +410,9 @@ def test_cli_payload_offset_range_and_precedence(tmp_path, offset, max_bytes, co
     assert expected["ok"] is False and isinstance(expected.get("error"), dict), "The public Python precedence control must refuse before its literal error and CLI parity are assessed"
     check.equal(expected["error"], {"code": code, "reason": reason, "message": message},
                 msg="The Python control independently follows the literal offset, window and content-policy precedence matrix.")
-    process, result = _command("fr", args, tmp_path)
+    process, result = _command("evidattice", args, tmp_path)
     _refusal(process, result, "payload", code=code, reason=reason)
-    check.equal(result, expected, msg="The installed fr command without an explicit run preserves the complete Python payload refusal envelope.")
+    check.equal(result, expected, msg="The installed evidattice command without an explicit run preserves the complete Python payload refusal envelope.")
     for suffix in ("", "-wal", "-shm", "-journal"):
         check.is_false(Path(str(path) + suffix).exists(),
                        msg="Payload argument/policy precedence leaves the absent main file and every SQLite companion absent: " + (suffix or "main"))
@@ -425,9 +425,9 @@ def test_cli_payload_offset_validation_precedes_storage(tmp_path):
     assert expected["ok"] is False and isinstance(expected.get("error"), dict), "The public upper-bound control must refuse before comparing the installed storage-order behavior"
     check.equal(expected["error"], {"code": "invalid_request", "reason": "invalid_offset", "message": "offset must be an integer in its documented range."},
                 msg="The literal integer-range error must precede storage access even when explicit content is allowed.")
-    process, result = _command("fr", args, tmp_path)
+    process, result = _command("evidattice", args, tmp_path)
     _refusal(process, result, "payload", reason="invalid_offset")
-    check.equal(result, expected, msg="The installed fr command without an explicit run validates the oversized offset before touching a missing recording.")
+    check.equal(result, expected, msg="The installed evidattice command without an explicit run validates the oversized offset before touching a missing recording.")
     for suffix in ("", "-wal", "-shm", "-journal"):
         check.is_false(Path(str(path) + suffix).exists(),
                        msg="Range validation cannot create the missing recording or a SQLite companion: " + (suffix or "main"))
@@ -444,9 +444,9 @@ def test_cli_payload_valid_upper_neighbor_reaches_retained_boundary(command_reco
     assert expected["ok"] is False and isinstance(expected.get("error"), dict), "The valid integer upper neighbor must reach a structured retained-content refusal before CLI parity is inspected"
     check.equal(expected["error"], {"code": "invalid_request", "reason": "invalid_offset", "message": "offset exceeds retained UTF-8 content."},
                 msg="The valid integer upper neighbor passes range validation and is rejected only by the stored UTF-8 content boundary.")
-    process, result = _command("fr", ["payload", path, artifact_id, "--run", symbols["R"], "--offset", 2 ** 63 - 1, "--max-bytes", 4], cwd)
+    process, result = _command("evidattice", ["payload", path, artifact_id, "--run", symbols["R"], "--offset", 2 ** 63 - 1, "--max-bytes", 4], cwd)
     _refusal(process, result, "payload", reason="invalid_offset")
-    check.equal(result, expected, msg="The installed fr command with an explicit run preserves the exact retained-boundary Python envelope for the legal integer upper neighbor.")
+    check.equal(result, expected, msg="The installed evidattice command with an explicit run preserves the exact retained-boundary Python envelope for the legal integer upper neighbor.")
     check.equal(path.read_bytes(), before, msg="Both the public and installed retained-boundary refusals leave the source recording byte-for-byte unchanged.")
 
 
@@ -477,7 +477,7 @@ def test_cli_budget_counts_utf8_json_without_terminal_newline(command_recording)
     assert expected["ok"], "The full reference query must succeed before its exact encoded budget is selected."
     budget = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode())
     assert budget >= 1024, "The multibyte control must require at least the minimum legal envelope budget."
-    process, result = _command("fr", ["sql", path, sql, "--params", json.dumps(params), "--max-output-bytes", str(budget)], cwd)
+    process, result = _command("evidattice", ["sql", path, sql, "--params", json.dumps(params), "--max-output-bytes", str(budget)], cwd)
     check.equal(result, expected, msg="An exact JSON byte cap must preserve the complete Python-equivalent response.")
     check.equal(len(process.stdout.encode("utf-8")), budget + 1, msg="The CLI's single newline is explicitly outside the output budget.")
 
@@ -485,8 +485,8 @@ def test_cli_budget_counts_utf8_json_without_terminal_newline(command_recording)
 def test_installed_cli_imports_from_distribution_outside_checkout(command_recording):
     path, symbols, cwd = command_recording
     probe = '''import importlib.metadata,json,pathlib,sys
-import mcp_flightrecorder,mcp_flightrecorder.cli,mcp_flightrecorder.inspect
-print(json.dumps({"prefix":sys.prefix,"package":mcp_flightrecorder.__file__,"cli":mcp_flightrecorder.cli.__file__,"reader":mcp_flightrecorder.inspect.__file__,"version":importlib.metadata.version("mcp-flightrecorder")}))
+import evidattice,evidattice.cli,evidattice.inspect
+print(json.dumps({"prefix":sys.prefix,"package":evidattice.__file__,"cli":evidattice.cli.__file__,"reader":evidattice.inspect.__file__,"version":importlib.metadata.version("evidattice")}))
 '''
     process = subprocess.run([sys.executable, "-I", "-B", "-c", probe], cwd=cwd, capture_output=True, text=True, timeout=10)
     assert process.returncode == 0, "Installed provenance must be established by a fresh isolated interpreter."
@@ -494,6 +494,6 @@ print(json.dumps({"prefix":sys.prefix,"package":mcp_flightrecorder.__file__,"cli
     for name in ("package", "cli", "reader"):
         check.is_true(Path(observed[name]).resolve().is_relative_to(Path(observed["prefix"]).resolve()),
                       msg="The " + name + " module must come from the installed distribution, never the checkout.")
-    check.equal(observed["version"], "0.5.24", msg="The subprocess exercises this release version.")
-    check.equal(importlib.metadata.version("mcp-flightrecorder"), observed["version"],
+    check.equal(observed["version"], "0.5.25", msg="The subprocess exercises this release version.")
+    check.equal(importlib.metadata.version("evidattice"), observed["version"],
                 msg="The direct Python test and isolated CLI probe identify the same installed version.")

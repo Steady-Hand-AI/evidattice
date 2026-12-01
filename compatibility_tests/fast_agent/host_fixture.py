@@ -19,13 +19,13 @@ from fast_agent.config import Settings
 from fast_agent.context import cleanup_context, initialize_context
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.request_params import RequestParams
-from mcp_flightrecorder import Recorder, inspect
+from evidattice import Recorder, inspect
 
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE_MODEL = "gpt-4.1"
 CLONE_MODEL = "gpt-4.1-mini"
-_spec = importlib.util.spec_from_file_location("mfr_fast_agent_example", ROOT / "examples/fast_agent.py")
+_spec = importlib.util.spec_from_file_location("evidattice_fast_agent_example", ROOT / "examples/fast_agent.py")
 example = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(example)
 

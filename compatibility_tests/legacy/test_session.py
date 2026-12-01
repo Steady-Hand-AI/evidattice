@@ -15,9 +15,9 @@ from pydantic import ValidationError
 import pytest
 import pytest_check as check
 
-from mcp_flightrecorder import Recorder
-from mcp_flightrecorder.integrations._mcp_capture import OperationEvidence as SharedEvidence
-from mcp_flightrecorder.integrations.mcp_session_legacy import OperationEvidence, wrap_session
+from evidattice import Recorder
+from evidattice.integrations._mcp_capture import OperationEvidence as SharedEvidence
+from evidattice.integrations.mcp_session_legacy import OperationEvidence, wrap_session
 from .support import (COVERAGE, events, finish, load_example, native_session,
                       rows, spy_method, wire_log)
 

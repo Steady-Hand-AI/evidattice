@@ -37,7 +37,7 @@ class _Diagnostics:
         self.pending = queue.Queue(maxsize=32)
         self.seen = set()
         self.lock = threading.Lock()
-        self.worker = threading.Thread(target=self._write, daemon=True, name="mfr-proxy-diagnostics")
+        self.worker = threading.Thread(target=self._write, daemon=True, name="evidattice-proxy-diagnostics")
         self.worker.start()
 
     def note(self, reason, detail=None):
@@ -145,7 +145,7 @@ class _Observer:
         self.disabled = False
         self.recorder = None
         self.scope = None
-        self.worker = threading.Thread(target=self._run, daemon=True, name="mfr-proxy-observer")
+        self.worker = threading.Thread(target=self._run, daemon=True, name="evidattice-proxy-observer")
         self.worker.start()
 
     def offer(self, direction, data):
@@ -481,11 +481,11 @@ class _Parser(argparse.ArgumentParser):
         super()._print_message(message, sys.stderr)
 
     def error(self, message):
-        self.exit(2, "fr proxy: invalid arguments; use fr proxy --help.\n")
+        self.exit(2, "evidattice proxy: invalid arguments; use evidattice proxy --help.\n")
 
 
 def main(arguments):
-    parser = _Parser(prog="fr proxy", description="Forward one POSIX stdio child; optionally record selected MCP evidence.")
+    parser = _Parser(prog="evidattice proxy", description="Forward one POSIX stdio child; optionally record selected MCP evidence.")
     parser.add_argument("--record", metavar="FILE_OR_DIR", help="Create a fresh file; an existing directory or trailing / chooses a new file. Omit for forwarding only.")
     parser.add_argument("--require-recording", action="store_true", help="Require actual recording initialization before child startup; later capture loss still reports loss. Requires --record.")
     parser.add_argument("--capture", choices=("metadata", "content"), help="Recording retention; default metadata.")
@@ -494,10 +494,10 @@ def main(arguments):
     if len(args.child) < 2 or args.child[0] != "--" or not args.child[1]:
         parser.error("child command required")
     if args.require_recording and args.record is None:
-        parser.exit(2, 'fr proxy: --require-recording requires --record FILE_OR_DIR.\n')
+        parser.exit(2, 'evidattice proxy: --require-recording requires --record FILE_OR_DIR.\n')
     if args.capture is not None and args.record is None or args.record == "":
         parser.error("capture requires a recording")
     if os.name != "posix":
-        parser.exit(2, "fr proxy: this stdio bridge requires POSIX pipes.\n")
+        parser.exit(2, "evidattice proxy: this stdio bridge requires POSIX pipes.\n")
     return run(args.child[1:], record=args.record, capture=args.capture or "metadata",
                require_recording=args.require_recording)

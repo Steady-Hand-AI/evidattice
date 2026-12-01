@@ -9,9 +9,9 @@ case "$profile" in
 esac
 unset PYTHONPATH PYTHONHOME PYTHONOPTIMIZE PYTEST_ADDOPTS PYTEST_DISABLE_PLUGIN_AUTOLOAD
 export PYTHONDONTWRITEBYTECODE=1
-python=$(command -v "${MFR_PYTHON:-python3}")
+python=$(command -v "${EVIDATTICE_PYTHON:-python3}")
 repo=$(git rev-parse --show-toplevel)
-work=$(mktemp -d "${MFR_CI_PARENT:-${RUNNER_TEMP:-/tmp}}/mfr-ci-XXXXXX")
+work=$(mktemp -d "${EVIDATTICE_CI_PARENT:-${RUNNER_TEMP:-/tmp}}/evidattice-ci-XXXXXX")
 "$python" -I -B - "$repo" "$work" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -42,10 +42,10 @@ cp -R "$source_dir" "$work/build-source"
 build_python="$work/build-env/bin/python"
 "$build_python" -I -B -m pip install build 'setuptools>=77.0.3' packaging
 "$build_python" -I -B -m build --no-isolation --wheel --sdist --outdir "$work/dist" "$work/build-source"
-wheel="$work/dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
-sdist="$work/dist/mcp_flightrecorder-0.5.24.tar.gz"
+wheel="$work/dist/evidattice-0.5.25-py3-none-any.whl"
+sdist="$work/dist/evidattice-0.5.25.tar.gz"
 "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$wheel" --sdist "$sdist" --report "$work/package-report.json"
-MFR_GUARD_SOURCE="$source_dir" MFR_GUARD_WHEEL="$wheel" MFR_GUARD_SDIST="$sdist" \
+EVIDATTICE_GUARD_SOURCE="$source_dir" EVIDATTICE_GUARD_WHEEL="$wheel" EVIDATTICE_GUARD_SDIST="$sdist" \
     "$python" -I -B "$source_dir/tools/test_package_guard.py"
 
 "$python" -I -B -m venv "$work/test-env"
@@ -97,8 +97,8 @@ import tarfile
 with tarfile.open(sys.argv[1]) as archive:
     archive.extractall(sys.argv[2], filter="data")
 PYTHON
-    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/mcp_flightrecorder-0.5.24"
-    rebuilt_wheel="$work/rebuilt-dist/mcp_flightrecorder-0.5.24-py3-none-any.whl"
+    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.25"
+    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.25-py3-none-any.whl"
     "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$rebuilt_wheel" --sdist "$sdist" --report "$work/rebuilt-report.json"
     "$python" -I -B -m venv "$work/rebuilt-env"
     "$work/rebuilt-env/bin/python" -I -B -m pip install "$rebuilt_wheel"
