@@ -339,3 +339,61 @@ def test_usage_messages_for_a_command_without_options_and_for_two_selectors(tmp_
     output = cli(tmp_path, "doctor", path, "--turn", "t_probe", "--last")
     message = json.loads(output.stdout)["error"]["message"]
     assert output.returncode == 1 and "--turn" in message and "--last" in message and "t_probe" not in output.stdout
+
+
+def test_gate_text_drops_the_proxy_caveat_only_when_model_and_host_coverage_passed(tmp_path):
+    """AR-AUD-03: a coverage item that is missing or not passed keeps the caveat."""
+    import copy
+
+    from evidattice._inspect_text import render
+    caveat = "MCP-only proxy evidence cannot establish this verdict."
+    path, run, *_ = recording(tmp_path)
+    result = inspect.gate(path, run, expect=("model", "host", "mcp"), min_activity={"answer_occurrences": 1})
+    statuses = {item["id"]: item["status"] for item in result["data"]["items"]}
+    assert statuses["coverage.model"] == statuses["coverage.host"] == "pass"
+    assert caveat not in render(result)
+    for name in ("coverage.model", "coverage.host"):
+        absent = copy.deepcopy(result)
+        absent["data"]["items"] = [item for item in absent["data"]["items"] if item["id"] != name]
+        assert caveat in render(absent), name + " absent"
+        unknown = copy.deepcopy(result)
+        next(item for item in unknown["data"]["items"] if item["id"] == name)["status"] = "unknown"
+        assert caveat in render(unknown), name + " unknown"
+
+
+def test_model_call_detail_text_survives_a_failed_overview_read(tmp_path, monkeypatch, capsys):
+    """AR-AUD-04: the extra read that numbers the call cannot break the detail view."""
+    from evidattice import cli
+    from evidattice._inspect_common import InspectionError
+    path, run, turn, *_ = recording(tmp_path)
+    call_id = inspect.explain(path, run, turn)["data"]["calls"][0]["model_call_id"]
+    real, calls = inspect.explain, []
+
+    def explain(*args, **kwargs):
+        calls.append(kwargs.get("model_call_id", args[3] if len(args) > 3 else None))
+        if len(calls) > 1:
+            raise InspectionError("deadline_exceeded", "deadline", "probe")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(inspect, "explain", explain)
+    monkeypatch.setattr(sys, "argv", ["evidattice", "explain", str(path), "--run", run, "--turn", turn,
+                                      "--model-call", call_id, "--text"])
+    assert cli.main() == 0
+    output = capsys.readouterr().out
+    assert len(calls) == 2 and "Model call " + json.dumps(call_id) in output
+
+
+def test_usage_message_failure_falls_back_to_the_generic_message(monkeypatch, capsys):
+    """AR-AUD-05: a failure while wording a usage error still yields the fixed invalid_cli result."""
+    from evidattice import cli
+
+    def broken(parser, message):
+        raise RuntimeError("probe")
+
+    monkeypatch.setattr(cli, "_usage_message", broken)
+    monkeypatch.setattr(sys, "argv", ["evidattice", "runs"])
+    assert cli.main() == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert (error["code"], error["reason"]) == ("invalid_request", "invalid_cli")
+    assert error["message"] == "The command or its arguments are invalid; use evidattice --help for the supported syntax."
+

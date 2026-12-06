@@ -687,3 +687,45 @@ def test_strict_closed_conversation_reports_unavailable_conversation(tmp_path):
         with pytest.raises(IntegrationError, match='conversation_unavailable'):
             with conv.model_call({'messages': []}) as call:
                 call.done({})
+
+
+def test_first_note_warning_is_claimed_once_under_threads(tmp_path, caplog, monkeypatch):
+    """AR-AUD-02: threads that hit the same new mistake together log it once."""
+    import threading
+
+    from evidattice import easy
+    workers = 8
+    together = threading.Barrier(workers)
+
+    def paused_min(*values):
+        # If the note count is updated through min(), hold every thread at the same count.
+        try:
+            together.wait(timeout=2)
+        except threading.BrokenBarrierError:
+            pass
+        return min(*values)
+
+    monkeypatch.setattr(easy, 'min', paused_min, raising=False)
+    caplog.set_level(logging.WARNING, logger='evidattice')
+    rec = AgentRecorder(tmp_path / 'threads/')
+    rec.start()
+    conv = rec.conversation('chat')
+    errors = []
+
+    def work():
+        try:
+            with conv.model_call({'messages': []}) as call:
+                call.done({'content': 'native'})
+        except Exception as error:  # pragma: no cover - reported below
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    rec.close()
+    assert errors == [] and not any(thread.is_alive() for thread in threads)
+    messages = [record.getMessage() for record in caplog.records if record.name == 'evidattice.easy']
+    assert messages == ['integration_note reason=turn_required'], messages
+

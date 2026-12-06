@@ -150,6 +150,7 @@ tests/test_comparisons.py
 tests/test_contract.py
 tests/test_core.py
 tests/test_deferred.py
+tests/test_docs_consistency.py
 tests/test_duplicate_transition.py
 tests/test_easy.py
 tests/test_easy_misuse_signals.py
