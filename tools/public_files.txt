@@ -41,6 +41,7 @@ compatibility_tests/native/test_receipts.py
 compatibility_tests/native/test_session.py
 compatibility_tests/recipes/__init__.py
 compatibility_tests/recipes/test_pydantic.py
+docs/agent-guide.md
 docs/agent-workflow.md
 docs/architecture.html
 docs/architecture.md
@@ -140,6 +141,7 @@ tests/producers/proxy_sdk_peer.py
 tests/producers/record_core.py
 tests/recordings.py
 tests/test_admission.py
+tests/test_agent_guide.py
 tests/test_async_shutdown.py
 tests/test_bindings.py
 tests/test_capture_values.py
@@ -149,6 +151,7 @@ tests/test_core.py
 tests/test_deferred.py
 tests/test_duplicate_transition.py
 tests/test_easy.py
+tests/test_easy_misuse_signals.py
 tests/test_easy_sdk.py
 tests/test_failures.py
 tests/test_finalization.py

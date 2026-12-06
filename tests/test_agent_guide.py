@@ -1,0 +1,274 @@
+"""Acceptance: the agent guide and README examples behave exactly as written.
+
+Reviewer-prepared checks. Documented commands are executed against the packaged
+synthetic demo with the same interpreter and installed package as this process.
+Guide convention under test: inside ``sh`` fences, every line that starts with
+``evidattice `` ends with ``# exit N`` and may use ``$DEMO`` for the folder that
+``evidattice demo`` prints.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+import pytest
+from pytest_check import check
+
+import evidattice
+from evidattice.easy import AgentRecorder
+
+if sys.flags.optimize:
+    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
+
+ROOT = Path(__file__).resolve().parents[1]
+GUIDE = ROOT / "docs" / "agent-guide.md"
+README = ROOT / "README.md"
+WORKFLOW = ROOT / "docs" / "agent-workflow.md"
+# docs/mcp-inspection.md: five default metadata tools; payload access is a startup opt-in.
+SPECIFIED_TOOLS = ("list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
+ANNOTATED = re.compile(r"^(evidattice\s.+?)\s+#\s*exit\s+(\d+)\s*$")
+FENCE = re.compile(r"^```([A-Za-z0-9_-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
+TRIVIAL_CHILD = [sys.executable, "-I", "-c", "pass"]
+
+
+def fenced(text, language):
+    return [body for name, body in FENCE.findall(text) if name == language]
+
+
+def guide_text():
+    assert GUIDE.is_file(), "docs/agent-guide.md does not exist."
+    return GUIDE.read_text(encoding="utf-8")
+
+
+def documented_commands(text):
+    """Return (annotated, bare): runnable guide commands with and without an exit code."""
+    annotated, bare = [], []
+    for body in fenced(text, "sh"):
+        for raw in body.splitlines():
+            line = raw.strip()
+            if not line.startswith("evidattice "):
+                continue
+            match = ANNOTATED.match(line)
+            if match:
+                annotated.append((line, shlex.split(match.group(1))[1:], int(match.group(2))))
+            else:
+                bare.append(line)
+    return annotated, bare
+
+
+def cli(arguments, cwd):
+    return subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice", *arguments], cwd=cwd,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+
+def recordings_under(root):
+    return sorted(Path(root).rglob("*.sqlite"))
+
+
+def local_destination(documented, root):
+    """Keep the documented leaf and its file-or-directory form under a private root."""
+    directory = documented.endswith(("/", os.sep))
+    return str(Path(root) / Path(documented.rstrip("/" + os.sep)).name) + ("/" if directory else "")
+
+
+def proxy_vector(tokens, root):
+    """Rebuild a documented proxy launch with a private destination and a trivial child."""
+    start = tokens.index("proxy")
+    separator = tokens.index("--", start)
+    options = list(tokens[start + 1:separator])
+    position = options.index("--record") + 1
+    documented = options[position]
+    options[position] = local_destination(documented, root)
+    return ["proxy", *options, "--", *TRIVIAL_CHILD], documented
+
+
+def launch_twice(vector, cwd):
+    return [cli(vector, cwd) for _ in range(2)]
+
+
+def check_records_every_launch(tokens, root, label):
+    vector, documented = proxy_vector(tokens, root)
+    runs = launch_twice(vector, root)
+    check.equal([run.returncode for run in runs], [0, 0], msg=f"{label}: both launches run the child normally.")
+    check.equal(len(recordings_under(root)), 2,
+                msg=f"{label}: a host runs the same command on every start, so two launches must leave "
+                    f"two recordings (documented destination: {documented}).")
+    check.is_false(any("recording_unavailable" in run.stderr for run in runs),
+                   msg=f"{label}: no launch may silently lose recording.")
+
+
+@pytest.fixture(scope="module")
+def demo(tmp_path_factory):
+    parent = tmp_path_factory.mktemp("agent-guide-demo")
+    origin = subprocess.run([sys.executable, "-I", "-B", "-c", "import evidattice; print(evidattice.__file__)"],
+                            cwd=parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert origin.stdout.strip() == evidattice.__file__, "Child commands must load the same installed package."
+    made = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice.demo", "--output-dir", str(parent)],
+                          cwd=parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert made.returncode == 0, made.stderr
+    folders = sorted(parent.glob("evidattice-demo-*"))
+    assert len(folders) == 1
+    return folders[0]
+
+
+def resolved(arguments, demo):
+    return [argument.replace("$DEMO", str(demo)) for argument in arguments]
+
+
+def test_control_launch_check_rejects_a_reused_file_and_accepts_a_directory(tmp_path):
+    """Sensitivity control for the relaunch check, on behavior that already exists."""
+    reused, fresh = tmp_path / "reused", tmp_path / "fresh"
+    reused.mkdir()
+    fresh.mkdir()
+    vector, _ = proxy_vector(shlex.split("evidattice proxy --record /x/y/one.sqlite -- SERVER ARG"), reused)
+    runs = launch_twice(vector, reused)
+    assert [run.returncode for run in runs] == [0, 0]
+    assert len(recordings_under(reused)) == 1 and "recording_unavailable" in runs[1].stderr
+    vector, _ = proxy_vector(shlex.split("evidattice proxy --record /x/y/recordings/ -- SERVER ARG"), fresh)
+    runs = launch_twice(vector, fresh)
+    assert [run.returncode for run in runs] == [0, 0]
+    assert len(recordings_under(fresh)) == 2 and not any("recording_unavailable" in run.stderr for run in runs)
+
+
+def test_control_command_parser_separates_annotated_and_bare_lines():
+    """Sensitivity control for the guide convention."""
+    sample = "intro\n```sh\nevidattice runs \"$DEMO/a b.sqlite\"  # exit 0\nevidattice turns x.sqlite\nls\n```\n" \
+             "```text\nevidattice gate y.sqlite  # exit 2\n```\n"
+    annotated, bare = documented_commands(sample)
+    assert annotated == [('evidattice runs "$DEMO/a b.sqlite"  # exit 0', ["runs", "$DEMO/a b.sqlite"], 0)]
+    assert bare == ["evidattice turns x.sqlite"]
+
+
+def test_every_documented_command_returns_its_documented_exit_code(demo, tmp_path):
+    """AR-DOC-01: an agent can run each guide command and get the stated exit code."""
+    annotated, bare = documented_commands(guide_text())
+    check.equal(bare, [], msg="Every evidattice command in a guide sh block states its exit code as '# exit N'.")
+    assert annotated, "The guide documents no runnable evidattice command."
+    for line, arguments, expected in annotated:
+        result = cli(resolved(arguments, demo), tmp_path)
+        check.equal(result.returncode, expected, msg=f"Documented exit code is wrong for: {line}")
+
+
+def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands(demo):
+    """AR-DOC-02: the guide shows PASS, FAIL and UNKNOWN, and that check/doctor are not verdicts."""
+    annotated, _ = documented_commands(guide_text())
+
+    def recording(arguments):
+        return next((argument for argument in arguments if argument.startswith("$DEMO/")), None)
+
+    gates = [(recording(arguments), expected) for _, arguments, expected in annotated if arguments[:1] == ["gate"]]
+    check.is_true({0, 2, 4} <= {expected for _, expected in gates},
+                  msg="The guide runs a gate that passes (0), one that fails (2) and one that is unknown (4).")
+    failing = {name for name, expected in gates if expected == 2 and name}
+    for command in ("doctor", "check"):
+        quiet = {recording(arguments) for _, arguments, expected in annotated
+                 if arguments[:1] == [command] and expected == 0}
+        check.is_true(bool(failing & quiet),
+                      msg=f"The guide runs `{command}` exiting 0 on a recording whose gate fails, "
+                          "so a reader sees that only gate gives the verdict.")
+    for command in ("runs", "turns", "explain"):
+        check.is_true(any(arguments[:1] == [command] for _, arguments, _ in annotated),
+                      msg=f"The guide runs `{command}` as a step of the investigation procedure.")
+
+
+def test_exit_code_table_matches_the_installed_contract(tmp_path):
+    """AR-DOC-03: the guide's exit-code table equals what the installed tool declares."""
+    text = guide_text()
+    section = re.search(r"^#+[^\n]*exit codes[^\n]*\n(.*?)(?=^#+ |\Z)", text, re.S | re.M | re.I)
+    assert section, "The guide has an 'Exit codes' section."
+    rows = {}
+    for line in section.group(1).splitlines():
+        if line.lstrip().startswith("|"):
+            cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
+            if cells and cells[0].isdigit():
+                rows[int(cells[0])] = " ".join(cells[1:]).lower()
+    contract = json.loads(cli(["schema"], tmp_path).stdout)["data"]
+    declared = (list(contract["errors"].values()) + list(contract["gate_statuses"]["exits"].values())
+                + list(contract["check_statuses"]["exits"].values()))
+    assert all(type(code) is int for code in declared), "The contract declares integer exit codes."
+    check.equal(set(rows), set(declared) | {0, 130},
+                msg="The table lists exactly the declared exit codes plus success (0) and interrupt (130).")
+    for status, code in contract["gate_statuses"]["exits"].items():
+        check.is_in(status, rows.get(code, ""), msg=f"The row for exit {code} names the gate status '{status}'.")
+
+
+def test_mcp_procedure_names_every_specified_tool():
+    """AR-DOC-04: the MCP procedure names each tool an agent will be offered."""
+    text = guide_text()
+    for tool in SPECIFIED_TOOLS:
+        check.is_true(f"`{tool}`" in text, msg=f"The guide names the MCP tool {tool}.")
+    check.is_true("`read_payload`" in text, msg="The guide names the opt-in payload tool.")
+    check.is_true("--allow-content" in text, msg="The guide states how payload access is enabled.")
+
+
+def test_host_configuration_block_records_every_launch(tmp_path):
+    """AR-DOC-05: the copy-paste host configuration is valid and keeps recording across launches."""
+    blocks = [json.loads(body) for body in fenced(guide_text(), "json") if "mcpServers" in body]
+    assert len(blocks) == 1, "The guide has exactly one mcpServers configuration block."
+    vectors = [[entry["command"], *entry["args"]] for entry in blocks[0]["mcpServers"].values()]
+    proxies = [vector for vector in vectors if "proxy" in vector]
+    inspectors = [vector for vector in vectors if "mcp" in vector and "proxy" not in vector]
+    check.equal((len(proxies), len(inspectors)), (1, 1),
+                msg="The block configures one recording proxy and one inspection server.")
+    if proxies:
+        check_records_every_launch(proxies[0], tmp_path, "Guide proxy entry")
+    if inspectors:
+        vector = inspectors[0]
+        position = vector.index("mcp") + 1
+        check.is_true(position < len(vector) and vector[position].endswith(".sqlite"),
+                      msg="The inspection entry names one explicit recording file.")
+
+
+def test_readme_proxy_example_records_every_launch(tmp_path):
+    """AR-DOC-06: the README proxy command, launched twice like a host does, records twice."""
+    lines = [line.strip() for line in README.read_text(encoding="utf-8").splitlines()
+             if line.strip().startswith("evidattice proxy ")]
+    assert lines, "The README shows an evidattice proxy command."
+    check_records_every_launch(shlex.split(lines[0]), tmp_path, "README proxy example")
+
+
+def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
+    """AR-DOC-07: the README recorder destination works on a second start; strict mode is shown."""
+    text = README.read_text(encoding="utf-8")
+    match = re.search(r"AgentRecorder\(\s*([\"'])(.+?)\1", text)
+    assert match, "The README shows AgentRecorder with a literal destination."
+    destination = local_destination(match.group(2), tmp_path)
+    outcomes = []
+    for _ in range(2):
+        rec = AgentRecorder(destination)
+        try:
+            rec.start()
+            outcomes.append("started")
+        except FileExistsError:
+            outcomes.append("FileExistsError")
+        finally:
+            rec.close()
+    check.equal(outcomes, ["started", "started"],
+                msg=f"A host process restarts; the README destination ({match.group(2)}) must start a second time.")
+    check.equal(len(recordings_under(tmp_path)), 2, msg="Two starts leave two recordings.")
+    check.is_true("strict=True" in text, msg="The README shows strict=True for catching integration mistakes.")
+
+
+def test_guide_is_reachable_from_the_entry_documents():
+    """AR-DOC-08: a reader of the README or the workflow page is sent to the guide."""
+    for document in (README, WORKFLOW):
+        check.is_true("agent-guide.md" in document.read_text(encoding="utf-8"),
+                      msg=f"{document.name} links to the agent guide.")
+
+
+def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):
+    """AR-DOC-09: the guide shows real output and is small enough to load whole."""
+    text = guide_text()
+    annotated, _ = documented_commands(text)
+    samples = "\n".join(fenced(text, "text"))
+    shown = []
+    for _, arguments, _ in annotated:
+        if arguments[:1] == ["gate"] and "--text" in arguments:
+            first = cli(resolved(arguments, demo), tmp_path).stdout.splitlines()[:1]
+            if first and first[0] in samples:
+                shown.append(first[0])
+    check.is_true(bool(shown), msg="A documented `gate --text` command is shown with its real first output line.")
+    check.less_equal(len(text.split()), 2000, msg="The guide stays at or under 2,000 words.")
