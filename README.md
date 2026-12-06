@@ -137,7 +137,7 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 | [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/mcp-inspection.md) | The read-only MCP server |
 | [Capture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
 | [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/integrations.md) | SDK adapters for the core `Recorder` |
-| [OpenAI and MCP example](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/openai_mcp.md), [tool roundtrip](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/tool_roundtrip.md) | Runnable examples |
+| [Examples](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/examples.md) | The runnable examples in `examples/` |
 | [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.md), [one-page diagram](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.html) | Modules, data flow, invariants |
 | [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/testing.md), [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/releasing.md) | Development |
 | [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/CHANGELOG.md), [release notes](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/release-notes.md) | History |

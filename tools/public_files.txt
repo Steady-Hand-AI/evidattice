@@ -46,15 +46,14 @@ docs/architecture.html
 docs/architecture.md
 docs/capture.md
 docs/easy-integration.md
+docs/examples.md
 docs/inspection.md
 docs/integrations.md
 docs/mcp-inspection.md
-docs/openai_mcp.md
 docs/proxy.md
 docs/release-notes.md
 docs/releasing.md
 docs/testing.md
-docs/tool_roundtrip.md
 examples/agent_recorder.py
 examples/fast_agent.py
 examples/fastmcp_session.py

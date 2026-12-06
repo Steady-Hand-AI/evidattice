@@ -161,4 +161,4 @@ evidattice doctor run.sqlite
 evidattice explain run.sqlite --last --text
 ```
 
-The tool here is local, so `gate` on this recording is UNKNOWN. `evidattice demo` writes recordings for PASS, FAIL and UNKNOWN; [openai_mcp.md](openai_mcp.md) is the same flow with real SDK clients.
+The tool here is local, so `gate` on this recording is UNKNOWN. `evidattice demo` writes recordings for PASS, FAIL and UNKNOWN; `examples/openai_mcp.py` is the same flow with real SDK clients ([Examples](examples.md)).
