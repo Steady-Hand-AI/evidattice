@@ -135,19 +135,14 @@ def test_explicit_attribution_tool_error_and_discovery_controls(tmp_path, status
     assert item(result, "operation_lifecycle")["applicable"] == 2
 
 
-@pytest.mark.parametrize("expect", [
-    None,
-    ["model", "host", 1],
-])
+@pytest.mark.parametrize("expect", [None, [], ["mcp"], ["model"], ["host"], ["model", "host", "host"], "model,host", ["model", "host", 1]])
 def test_gate_requires_explicit_host_boundaries(tmp_path, expect):
     result = inspect.gate(tmp_path / "absent.sqlite", expect=expect, min_activity={"model_requests": 1})
     assert not result["ok"] and result["error"]["reason"] == "invalid_expect"
 
 
-@pytest.mark.parametrize("minimum", [
-    None,
-    {"turns": 1},
-])
+@pytest.mark.parametrize("minimum", [None, {}, {"turns": 1}, {"model_requests": 0}, {"model_requests": True},
+                                     {"model_requests": 1.0}, {"model_requests": -1}, {"model_requests": 2**63}, {"unknown": 1}])
 def test_gate_rejects_vacuous_or_malformed_activity(tmp_path, minimum):
     result = inspect.gate(tmp_path / "absent.sqlite", expect=EXPECT, min_activity=minimum)
     assert not result["ok"] and result["error"]["code"] == "invalid_request"
@@ -651,10 +646,7 @@ def test_late_failure_after_many_exclusions_and_bounded_samples(tmp_path):
     assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) <= 8192
 
 
-@pytest.mark.parametrize("answers", [
-    None,
-    "local",
-])
+@pytest.mark.parametrize("answers", [None, "local", "MCP", [], True])
 def test_invalid_answer_scope_is_a_configuration_error(tmp_path, answers):
     result = inspect.gate(tmp_path / "absent.sqlite", expect=EXPECT, min_activity={"answer_occurrences": 1}, answers=answers)
     assert not result["ok"] and result["error"]["reason"] == "invalid_answers"

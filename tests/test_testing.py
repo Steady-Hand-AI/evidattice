@@ -55,10 +55,7 @@ def test_defaults_are_fresh_and_preserve_all_answer_scope(tmp_path, monkeypatch)
     assert first.kwargs["min_activity"] is not second.kwargs["min_activity"]
 
 
-@pytest.mark.parametrize("policy", [
-    "false",
-    1,
-])
+@pytest.mark.parametrize("policy", ["false", 1, None, object()])
 def test_local_scope_requires_exact_boolean(tmp_path, monkeypatch, policy):
     gate = Mock()
     monkeypatch.setattr(inspect, "gate", gate)
@@ -84,8 +81,11 @@ def test_completed_negative_reuses_gate_explanation(tmp_path, monkeypatch, statu
 
 
 @pytest.mark.parametrize(("options", "reason"), [
+    ({}, "storage_failure"),
+    ({"min_activity": {}}, "invalid_activity"),
     ({"min_activity": {"answer_occurrences": True}}, "invalid_min_activity"),
     ({"expect": ("mcp",)}, "invalid_expect"),
+    ({"run": 7}, "invalid_run_id"),
 ])
 def test_real_read_and_configuration_errors_keep_gate_reason(tmp_path, options, reason):
     path = tmp_path / "absent.sqlite"

@@ -309,11 +309,7 @@ def test_witness_info_reuse_requires_exact_current_scope(tmp_path, monkeypatch, 
         assert all(value is not info for value, _cost in ctx._cache.entries.values())
 
 
-@pytest.mark.parametrize("earlier", [
-    "complete",
-    "incomplete",
-    "malformed",
-])
+@pytest.mark.parametrize("earlier", ["complete", "incomplete", "malformed", "missing-reference", "omitted"])
 def test_prefix_minimum_never_replaces_earlier_membership_authority(tmp_path, monkeypatch, earlier):
     path = tmp_path / "authority.sqlite"
     ids = _history(path, 3)
@@ -557,14 +553,8 @@ def _r9_compare_original_members(path, run_id, monkeypatch, **selection):
 
 
 @pytest.mark.parametrize("message_path", [
-    None,
-    True,
-    7,
-], ids=[
-    "null",
-    "boolean",
-    "integer",
-])
+    None, True, 7, 0.30000000000000004, {"nested": 1}, ["messages"], "/messages",
+], ids=["null", "boolean", "integer", "precise-real", "object", "array", "text"])
 def test_member_path_guard_preserves_scalar_types(tmp_path, monkeypatch, message_path):
     path = tmp_path / "guard-path-type.sqlite"
     ids = _history(path, 4)

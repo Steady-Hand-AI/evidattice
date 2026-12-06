@@ -458,11 +458,7 @@ def test_duplicate_live_id_stays_poisoned_after_responses_without_harming_other_
         assert stored["first"]["status"] == "incomplete" and stored["first"]["end_event_id"] is None
 
 
-@pytest.mark.parametrize("bad_id", [
-    True,
-    None,
-    1.5,
-])
+@pytest.mark.parametrize("bad_id", [True, None, 1.5, [1], {"id": 1}, 2 ** 80, "x" * 257])
 def test_unobservable_request_id_disables_correlation_but_preserves_later_bytes(tmp_path, bad_id):
     data = wire(request(1, "earlier")) + wire(request(bad_id)) + wire(request(2, "later"))
     response = wire(answer(1)) + wire(answer(bad_id)) + wire(answer(2))
@@ -475,11 +471,9 @@ def test_unobservable_request_id_disables_correlation_but_preserves_later_bytes(
     assert len(stored) == 1 and stored[0]["name"] == "earlier" and stored[0]["status"] == "incomplete"
 
 
-@pytest.mark.parametrize("invalid", [
-    b'{"jsonrpc":"2.0","id":1,"id":2}\n',
+@pytest.mark.parametrize("invalid", [b'{bad json}\n', b'{"jsonrpc":"2.0","id":1,"id":2}\n',
     wire(request(3, arguments={"deep": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]})),
-    wire(request(3, arguments={"nodes": [0] * 4097})),
-])
+    wire(request(3, arguments={"nodes": [0] * 4097})), wire(request(3, arguments={"k" * 257: 1}))])
 def test_observer_parser_and_projection_limits_never_become_transport_limits(tmp_path, invalid):
     data = wire(request(1, "earlier")) + invalid + wire(request(2, "later"))
     response = wire(answer(1)) + b'opaque reply bytes\n' + wire(answer(2))
@@ -702,11 +696,7 @@ def test_blocked_diagnostic_stderr_cannot_hold_native_exit_or_child_reaping(tmp_
         os.close(read_fd)
 
 
-@pytest.mark.parametrize("marker", [
-    None,
-    0,
-    "false",
-])
+@pytest.mark.parametrize("marker", [None, 0, "false", [], {}, False, True, "absent"])
 def test_nonboolean_error_marker_is_partial_without_changing_native_result(tmp_path, marker):
     reply = answer(1)
     if marker == "absent":

@@ -316,13 +316,7 @@ def test_keyset_pages_preserve_equal_timestamp_ties(tmp_path, kind):
     check.is_true(inspect.runs(path)["ok"], msg="A benign index remains compatible and completed pages release read ownership")
 
 
-@pytest.mark.parametrize("change", [
-    "path",
-    "run",
-], ids=[
-    "path",
-    "run",
-])
+@pytest.mark.parametrize("change", ["path", "run", "filters", "no-content", "version", "order", "operation", "malformed"], ids=["path", "run", "filters", "no-content", "version", "order", "operation", "malformed"])
 def test_cursor_scope_mismatch(tmp_path, change):
     path = copied(tmp_path)
     clone_rows(path, "runs", "run_id", ["r_other"])
@@ -380,14 +374,11 @@ def test_invalid_identity_shapes(field, value):
 
 
 @pytest.mark.parametrize("selection,expected,reason", [
-    ("run", "unknown_run", "unknown_run"),
-    ("call", "unknown_event", "unknown_model_call"),
-    ("artifact", "unknown_artifact", "unknown_artifact"),
-], ids=[
-    "run",
-    "call",
-    "artifact",
-])
+    ("run", "unknown_run", "unknown_run"), ("turn", "unknown_turn", "unknown_turn"),
+    ("foreign-turn", "unknown_turn", "unknown_turn"), ("call", "unknown_event", "unknown_model_call"),
+    ("foreign-call", "unknown_event", "unknown_model_call"), ("artifact", "unknown_artifact", "unknown_artifact"),
+    ("foreign-artifact", "unknown_artifact", "unknown_artifact"),
+], ids=["run", "turn", "foreign-turn", "call", "foreign-call", "artifact", "foreign-artifact"])
 def test_unknown_and_foreign_scope_identities(tmp_path, selection, expected, reason):
     path = copied(tmp_path)
     clone_rows(path, "runs", "run_id", ["r_other"])

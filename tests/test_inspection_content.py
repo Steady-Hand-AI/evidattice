@@ -196,15 +196,7 @@ def test_retained_payload_states(tmp_path, state):
     check.is_none(data["next_offset"], msg="A complete retained body has no continuation, including a retained empty body")
 
 
-@pytest.mark.parametrize("offset,text,next_offset", [
-    (0, "Aé", 3),
-    (1, "é", 3),
-    (3, "中", 6),
-], ids=[
-    "zero",
-    "one",
-    "three",
-])
+@pytest.mark.parametrize("offset,text,next_offset", [(0, "Aé", 3), (1, "é", 3), (3, "中", 6), (6, "😀", 10), (10, "Z", None), (11, "", None)], ids=["zero", "one", "three", "six", "ten", "end-eleven"])
 def test_payload_utf8_boundaries(tmp_path, offset, text, next_offset):
     path = input_copy(tmp_path)
     artifact = retained(path, "Aé中😀Z")

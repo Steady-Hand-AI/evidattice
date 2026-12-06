@@ -288,9 +288,14 @@ def test_normal_raw_fields_transport_exclusion_and_recorder_only_arguments(recor
 
 
 @pytest.mark.parametrize("case,expected", [
-    ("default", None),
-    ("disabled", None),
-    ("reported", (100, 80, 10)),
+    ("default", None), ("disabled", None), ("reported", (100, 80, 10)),
+    ("absent", (None, None, None)), ("null", (None, None, None)),
+    ("empty", (None, None, None)), ("details-null", (100, None, None)),
+    ("cached-null", (100, None, 10)), ("write-missing", (100, 80, None)),
+    ("zeros", (0, 0, 0)), ("usage-unset", (None, None, None)),
+    ("prompt-unset", (None, 80, 10)), ("details-unset", (100, None, None)),
+    ("cached-unset", (100, None, 10)), ("write-unset", (100, 80, None)),
+    ("invalid-write", (100, 80, None)),
 ])
 def test_native_usage_presence_preserves_unknowns_and_explicit_zero(
         recording_factory, run_sdk_async, case, expected):
@@ -880,12 +885,14 @@ def test_catalog_changes_are_per_request_and_sdk_retry_is_unchanged(recording_fa
 
 
 @pytest.mark.parametrize("case,expected_count,expected_state", [
-    ("missing-function", 1, "partial"),
-    ("legacy", 0, "partial"),
-    ("non-function", 0, "partial"),
-    ("malformed-choices", 0, "partial"),
-    ("malformed-choice", 0, "partial"),
-    ("malformed-tools", 0, "partial"),
+    ("text-length", 0, "complete"), ("text-filter", 0, "complete"),
+    ("missing-name", 1, "partial"), ("missing-arguments", 1, "partial"),
+    ("missing-function", 1, "partial"), ("wrong-arguments-type", 1, "partial"),
+    ("missing-reference", 1, "complete"), ("legacy", 0, "partial"),
+    ("non-function", 0, "partial"), ("tool-length", 1, "partial"),
+    ("tool-filter", 1, "partial"), ("malformed-choices", 0, "partial"),
+    ("malformed-choice", 0, "partial"), ("malformed-tools", 0, "partial"),
+    ("duplicate-json-keys", 1, "complete"),
 ])
 def test_normal_partial_and_raw_argument_boundaries(recording_factory, run_sdk_async,
                                                     case, expected_count, expected_state):
@@ -1051,11 +1058,8 @@ def observed_next(native):
     return errors
 
 
-@pytest.mark.parametrize("action,consumed", [
-    ("zero-close", 0),
-    ("one-close", 1),
-    ("context", 1),
-])
+@pytest.mark.parametrize("action,consumed", [("zero-close", 0), ("one-close", 1), ("context", 1), ("aggregate-close", 3),
+                                             ("exhaust", 3), ("anext", 3), ("repeated-close", 1)])
 def test_stream_protocol_identity_and_counted_native_consumption(recording_factory, run_sdk_async, action, consumed):
     rec, path = recording_factory()
     values = [chunk([delta(content="first")]), chunk([delta(content="last", finish="stop")]),
@@ -1547,12 +1551,9 @@ def test_stream_completed_decisions_survive_pending_failure_and_frozen_scope(rec
                 msg="The single stream terminal preserves the actual exhaustion, explicit-close, native-failure or cancellation boundary.")
 
 
-@pytest.mark.parametrize("case", [
-    "legacy",
-    "malformed-choice",
-    "malformed-tool-index",
-    "duplicate-json-keys",
-])
+@pytest.mark.parametrize("case", ["empty-eof", "text-eof", "tool-eof", "missing-name", "missing-arguments",
+                                  "legacy", "non-function", "malformed-choices", "malformed-choice", "malformed-tool-index",
+                                  "text-length", "text-filter", "duplicate-json-keys", "unknown-fields"])
 def test_stream_partial_structure_and_finish_witnesses(recording_factory, run_sdk_async, case):
     rec, path = recording_factory()
     tool = {"index": 0, **function_call("{}")}
@@ -1767,11 +1768,8 @@ def test_stream_provisional_positions_keep_first_observed_receipt_order(recordin
                 msg="Interleaving changes assembly only; the persisted consumed-chunk observation retains native order and nulls exactly.")
 
 
-@pytest.mark.parametrize("case", [
-    "unsupported-after-provisional",
-    "unsupported-after-function",
-    "malformed-before-function",
-])
+@pytest.mark.parametrize("case", ["early-close", "native-error", "unconfirmed-finish", "unsupported-after-provisional",
+                                  "unsupported-after-function", "unsupported-before-function", "malformed-before-function"])
 def test_stream_provisional_and_unsupported_neighbors_remain_partial(recording_factory, run_sdk_async, case):
     rec, path = recording_factory()
     provisional = {"index": 0, "id": "call-", "type": None, "function": None}
@@ -2561,11 +2559,7 @@ def test_model_selective_retention_preserves_originals_and_detaches_output(
     assert (health.ordinary.used_slots, health.ordinary.used_bytes, health.completion.used_slots, health.completion.used_bytes) == (0, 0, 0, 0)
 
 
-@pytest.mark.parametrize("change", [
-    "null",
-    "missing-messages",
-    "non-array",
-])
+@pytest.mark.parametrize("change", ["null", "missing-messages", "non-array", "count", "reorder", "missing-tools", "position-replacement"])
 def test_model_request_retention_preserves_topology_or_omits_before_admission(
         recording_factory, run_sdk_async, monkeypatch, caplog, change):
     rec, path = recording_factory()

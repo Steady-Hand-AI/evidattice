@@ -195,10 +195,9 @@ def test_expect_supported_containers(coverage_recording, container, no_content):
     check.equal(digest(path), before, msg="All supported expectation forms leave public recording bytes unchanged.")
 
 
-@pytest.mark.parametrize("case", [
-    "duplicate-list",
-    "duplicate-tuple",
-])
+@pytest.mark.parametrize("case", ["duplicate-list", "duplicate-tuple", "unknown-list", "unknown-set", "unknown-frozenset",
+                                  "boolean-member", "nested-list", "mapping", "generator", "bare-string",
+                                  "boolean-container", "list-subclass", "string-subclass"])
 def test_expect_invalid_inputs_precede_storage(coverage_recording, tmp_path, case):
     class ListSubclass(list):
         pass

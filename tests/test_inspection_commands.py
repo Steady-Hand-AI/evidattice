@@ -359,10 +359,11 @@ def test_cli_run_inference_uses_exact_database_cardinality(command_recording, en
 @pytest.mark.parametrize("case,operation,code,reason", [
     ("run", "find_turns", "unknown_run", "unknown_run"),
     ("turn", "explain", "unknown_turn", "unknown_turn"),
-], ids=[
-    "unknown-run",
-    "unknown-turn",
-])
+    ("model-call", "explain", "unknown_event", "unknown_model_call"),
+    ("artifact", "payload", "unknown_artifact", "unknown_artifact"),
+    ("event", "slice", "unknown_event", "unknown_event"),
+    ("root-kind", "slice", "invalid_request", None),
+], ids=["unknown-run", "unknown-turn", "unknown-selected-model-call", "unknown-artifact", "unknown-event", "wrong-root-kind"])
 def test_cli_unknown_id_and_wrong_root_errors(command_recording, case, operation, code, reason):
     path, symbols, cwd = command_recording
     choices = {

@@ -230,11 +230,21 @@ def test_condition_key_ignores_dictionary_insertion_order(tmp_path):
     ({"prompt_tokens": 2 ** 63 - 1, "cached_tokens": 2 ** 63 - 1,
       "cache_write_tokens": 2 ** 63 - 1}, (2 ** 63 - 1,) * 3),
     ({"prompt_tokens": 1, "cached_tokens": 2, "cache_write_tokens": 3}, (1, 2, 3)),
-], ids=[
-    "explicit-zero",
-    "int64-maximum",
-    "inconsistent-valid-reports",
-])
+    ({}, (None, None, None)),
+    ({"prompt_tokens": 10, "cached_tokens": 8}, (10, 8, None)),
+    ({"cached_tokens": 0}, (None, 0, None)),
+    ({"prompt_tokens": True, "cached_tokens": 8, "cache_write_tokens": 2}, (None, 8, 2)),
+    ({"prompt_tokens": 10, "cached_tokens": False, "cache_write_tokens": 2}, (10, None, 2)),
+    ({"prompt_tokens": 10, "cached_tokens": 8, "cache_write_tokens": 2.0}, (10, 8, None)),
+    ({"prompt_tokens": "10", "cached_tokens": 8, "cache_write_tokens": None}, (None, 8, None)),
+    ({"prompt_tokens": float("nan"), "cached_tokens": -1,
+      "cache_write_tokens": 2 ** 63}, (None, None, None)),
+    ({"prompt_tokens": HostileValue(), "cached_tokens": 8, "cache_write_tokens": 2}, (None, 8, 2)),
+    ([HostileValue()], (None, None, None)),
+], ids=["explicit-zero", "int64-maximum", "inconsistent-valid-reports", "empty-object",
+        "missing-write", "missing-prompt-and-write", "boolean-prompt", "boolean-cached",
+        "float-write", "string-prompt", "nonfinite-negative-overflow", "unsupported-count",
+        "non-dictionary"])
 def test_response_usage_normalizes_counts_without_rejecting_response(tmp_path, usage, expected):
     path = tmp_path / "response-usage.sqlite"
     recorder = Recorder(path, capture="metadata", coverage=COVERAGE)
@@ -401,9 +411,8 @@ def test_response_usage_none_is_absent_and_unrelated_inputs_remain_strict(tmp_pa
 
 
 @pytest.mark.parametrize("case", [
-    "exact-none",
-    "exact-counts",
-    "subclass-usage-none",
+    "exact-none", "exact-counts", "subclass-usage-none", "subclass-usage-counts",
+    "subclass-state", "colliding-outer", "subclass-prompt", "colliding-prompt", "colliding-cached",
 ])
 def test_response_usage_key_boundary_preserves_admission_and_recovery(tmp_path, case):
     class FactName(str):
@@ -1310,11 +1319,13 @@ def test_request_path_overlap_rejects_once_without_identity(tmp_path, message_pa
      ['{"b":2,"a":1}', '{"a":1,"b":2}'], None),
     ([{"a": 1}, {"a": 2}], [{"a": 2}, {"a": 1}], None, None),
     ([True, 1], [1, True], None, None),
-], ids=[
-    "key-order",
-    "distinct-swap",
-    "bool-int",
-])
+    ([1, 1.0], [1.0, 1], None, None),
+    ([[1, 2], [2, 1]], [[2, 1], [1, 2]], None, None),
+    ([{"a": 1}, {"a": 2}], [{"a": "redacted"}, {"a": "redacted"}],
+     ['{"a":"redacted"}', '{"a":"redacted"}'], 2),
+    ([{"a": 1}, {"a": 1}], [{"a": 1}, {"a": 1}], ['{"a":1}', '{"a":1}'], 1),
+    ([True, 1, 1.0], [True, 1, 1.0], ['true', '1', '1.0'], 3),
+], ids=["key-order", "distinct-swap", "bool-int", "int-float", "array-order", "redaction", "duplicates", "unchanged-types"])
 def test_request_retention_preserves_canonical_value_order(tmp_path, originals, replacements, body_texts, distinct_handles):
     path = tmp_path / "canonical-request-retention.sqlite"
     recorder = Recorder(path, capture="content", coverage=COVERAGE)
@@ -1413,12 +1424,15 @@ print(json.dumps(json.loads(row[1])["args_digest"]))
 @pytest.mark.parametrize("characters,character,hint_override,one_shot", [
     (1_048_576 // 6 - 15, "x", None, True),
     (1_048_576 // 6 - 14, "x", None, True),
+    (1_048_576 // 6 - 13, "x", None, False),
+    (1_048_576 - 14, "x", None, False),
+    (1_048_576 - 13, "x", None, False),
+    (200_000, "\x7f", None, False),
+    (1_048_576 - 14, "x", 0, True),
     (1_048_576 - 13, "x", 0, True),
-], ids=[
-    "eligible-below",
-    "eligible-at",
-    "one-shot-over-cap",
-])
+    (4, "x", "absent", False),
+], ids=["eligible-below", "eligible-at", "eligible-above", "fallback-at-cap",
+        "fallback-over-cap", "del-sixfold", "one-shot-at-cap", "one-shot-over-cap", "unhinted"])
 def test_message_comparison_encoding_bounds(monkeypatch, characters, character, hint_override, one_shot):
     value = {"content": character * characters}
     original = b'{"content":"' + character.encode("utf-8") * characters + b'"}'

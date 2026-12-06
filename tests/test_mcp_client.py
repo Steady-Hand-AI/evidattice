@@ -1186,12 +1186,8 @@ def test_mcp_selective_retention_preserves_originals_and_detaches_policy_output(
                 msg="The joined selected-retention recording is complete and releases every reservation.")
 
 
-@pytest.mark.parametrize("failure", [
-    "conflict",
-    "nonfinite",
-    "invalid-utf8",
-    "coroutine",
-])
+@pytest.mark.parametrize("failure", ["exception", "callback-cancel", "none", "unknown-field", "conflict",
+                                     "unsupported", "nonfinite", "invalid-utf8", "coroutine"])
 def test_mcp_policy_failures_omit_once_without_raw_fallback(
         recording, monkeypatch, run_sdk_async, caplog, failure):
     rec, path = recording

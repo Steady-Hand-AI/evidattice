@@ -59,13 +59,17 @@ def _fingerprint(path):
     ("SELECT NULL AS n,'Aé中😀Z' AS t,42 AS i,1.25 AS f", None,
      ["n", "t", "i", "f"], [[None, "Aé中😀Z", 42, 1.25]]),
     ("SELECT ? AS v,? AS v,? AS v", [None, "bound", 3], ["v", "v", "v"], [[None, "bound", 3]]),
+    ("SELECT ?,?,?,?,?", (True, False, -(2 ** 63), 2 ** 63 - 1, 2.5),
+     ["?", "?", "?", "?", "?"], [[1, 0, -(2 ** 63), 2 ** 63 - 1, 2.5]]),
+    ("SELECT :text AS a,:integer AS b", {"text": "named", "integer": 7}, ["a", "b"], [["named", 7]]),
     (" \n-- leading comment\n/* SELECT is below */ WITH x(v) AS (SELECT 9) SELECT v FROM x", None,
      ["v"], [[9]]),
-], ids=[
-    "sqlite-scalars",
-    "positional-duplicates",
-    "commented-cte",
-])
+    ("SELECT 1 AS repeated,2 AS repeated WHERE 0", None, ["repeated", "repeated"], []),
+    ("SELECT ? AS literal", ["x'; DROP TABLE runs; --"], ["literal"], [["x'; DROP TABLE runs; --"]]),
+    ("SELECT hex(?) AS h,typeof(?) AS t,length(?) AS n", [b"\x00\xff", b"\x00\xff", b"\x00\xff"],
+     ["h", "t", "n"], [["00FF", "blob", 2]]),
+], ids=["sqlite-scalars", "positional-duplicates", "tuple-bool-int64-real", "named", "commented-cte",
+        "empty-columns", "bound-sql-looking-text", "explicit-blob-conversion"])
 def test_query_scalar_and_binding_values(query_recording, sql, params, columns, rows):
     before = _fingerprint(query_recording)
     data = _data(inspect.query(query_recording, sql, params))
@@ -213,12 +217,9 @@ def test_query_shipped_views_and_schema_metadata(query_recording, source, expect
 
 
 @pytest.mark.parametrize("sql,params", [
-    ("SELECT X'00FF'", None),
-    ("SELECT ?", [b"blob"]),
-], ids=[
-    "literal-blob",
-    "bound-blob",
-])
+    ("SELECT X'00FF'", None), ("SELECT ?", [b"blob"]), ("SELECT 1e999", None),
+    ("SELECT -1e999", None), ("SELECT 1 AS v UNION ALL SELECT X'01'", None),
+], ids=["literal-blob", "bound-blob", "positive-infinity", "negative-infinity", "bad-later-retained-cell"])
 def test_query_unsupported_result_rejects_entire_response(query_recording, sql, params):
     _error(inspect.query(query_recording, sql, params), "sql_rejected", "unsupported_sql_value")
 
