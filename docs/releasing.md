@@ -115,6 +115,6 @@ TMPDIR="$release_work" "$release_work/env/bin/python" -I -B \
     -m unittest discover -s tools -p 'test_release*.py' -v
 ```
 
-Tests that inspect a real candidate pair can use `EVIDATTICE_GUARD_SOURCE`, `EVIDATTICE_GUARD_WHEEL` and `EVIDATTICE_GUARD_SDIST` pointing to the pristine export and distributions built in the [testing recipe](testing.md#1-qualify-the-sdk-free-core). Keep these paths outside the checkout. The publish workflow owns release helper execution with its run identity and permissions; local tests do not provide a publication bypass.
+Tests that inspect a real candidate pair can use `EVIDATTICE_GUARD_SOURCE`, `EVIDATTICE_GUARD_WHEEL` and `EVIDATTICE_GUARD_SDIST` pointing to the pristine export and distributions built in the [testing recipe](testing.md). Keep these paths outside the checkout. The publish workflow owns release helper execution with its run identity and permissions; local tests do not provide a publication bypass.
 
 A local helper test is not evidence of a live registry upload, an OIDC exchange, a hosted release workflow or a published GitHub Release. Report those stages only after observing the authorized run. The release workflow changes no capture, inspection, schema or optional SDK contract.

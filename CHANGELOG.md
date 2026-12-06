@@ -2,13 +2,11 @@
 
 ## Unreleased
 
-- Add `docs/agent-guide.md`: install, exit codes, JSON fields, verdict commands, CLI and MCP procedures, host configuration and a glossary on one page. Its commands are executed by `tests/test_agent_guide.py`.
-- Use directory destinations in the README proxy and recorder examples so a second launch records again; show `strict=True` and state the supported model path and verdict limits.
-- `AgentRecorder` logs the first integration note for each reason once at `WARNING` on `evidattice.easy` when it has a destination. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
-- MCP inspection tools carry titles, read-only annotations and a description for every argument; the server instructions give the call order and state that no tool returns a verdict. Argument errors name the missing or accepted arguments, and startup refusals distinguish a missing file, a directory, a non-database file and a non-portable recording.
-- Command-line usage errors name the argument to fix without echoing values; every subcommand's `--help` documents each argument, the exit codes and one example. Gate text prints caveats only when they apply, prints each `UNKNOWN:` line once and shows `Expected:` and `Actual:` lines. The model-call detail view keeps the overview's call number. JSON output is unchanged.
-- Replace `docs/architecture.html` with a one-page static diagram of capture, the recording and the read side; `tests/test_docs_consistency.py` checks its names against the schema, the CLI, the readers and the MCP tools, and checks that `docs/testing.md` lists the modules `tools/ci.sh` runs.
-- Harden the earlier entries: the first integration note is logged once even when threads hit it together; gate text keeps the proxy-only caveat unless model and host coverage both passed; a failed extra read or a failure while wording a usage error can no longer replace the result with a traceback.
+- Add `docs/agent-guide.md`: commands, exit codes, JSON fields, MCP call order and host configuration for agents. The test suite runs its commands.
+- Shorten the documentation. `docs/agent-workflow.md` is merged into the agent guide, `docs/examples.md` replaces `docs/openai_mcp.md` and `docs/tool_roundtrip.md`, and `docs/architecture.html` is a one-page diagram. README examples use directory destinations so a restarted host records again.
+- `AgentRecorder` logs each kind of integration mistake once at `WARNING` on `evidattice.easy`. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
+- MCP inspection tools carry titles, read-only annotations and argument descriptions; the server instructions give the call order and state that no tool returns a verdict. Argument errors and startup refusals say what is wrong.
+- Command-line usage errors name the argument to fix; every subcommand's `--help` documents its arguments, exit codes and one example. Gate text adds `Expected:` and `Actual:` lines, prints caveats only when they apply and each `UNKNOWN:` line once. JSON output is unchanged.
 
 ## 0.5.25
 

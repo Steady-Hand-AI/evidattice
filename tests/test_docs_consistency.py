@@ -1,10 +1,9 @@
 """Documents that list product facts agree with the product.
 
-* ``docs/testing.md`` prints the two test selections that ``tools/ci.sh`` runs.
-* ``docs/architecture.html`` is one small, static, offline page holding one
-  diagram. Map convention under test: an element that shows a product name
-  carries one of the ``data-`` attributes below, set to that name, and the
-  name is also in the element's visible text.
+``docs/architecture.html`` is one small, static, offline page holding one
+diagram. Convention under test: an element that shows a product name
+carries one of the ``data-`` attributes below, set to that name, and the name
+is also in the element's visible text.
 
   ``data-table``    table in ``sql/schema.sql``
   ``data-command``  ``evidattice`` subcommand
@@ -27,8 +26,6 @@ from evidattice import inspect
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTING = ROOT / "docs" / "testing.md"
-CI = ROOT / "tools" / "ci.sh"
 MAP = ROOT / "docs" / "architecture.html"
 ARCHITECTURE = ROOT / "docs" / "architecture.md"
 README = ROOT / "README.md"
@@ -39,55 +36,6 @@ MAX_MAP_BYTES = 40_000
 MAX_MAP_WORDS = 600
 NAMED = ("data-table", "data-command", "data-reader", "data-tool", "data-module", "data-boundary", "data-verdict")
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
-MODULE = re.compile(r"tests/test_\w+\.py")
-FENCE = re.compile(r"^```([A-Za-z0-9_-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
-
-
-def ci_selections(script):
-    """The core and integration module lists, in the order the script defines them."""
-    return [MODULE.findall(body) for body in re.findall(r"^\s*tests=\((.*?)^\s*\)", script, re.S | re.M)]
-
-
-def section(text, number):
-    """Body of the numbered second-level section of the testing document."""
-    match = re.search(rf"^## {number}\. .*?(?=^## |\Z)", text, re.S | re.M)
-    return match.group(0) if match else ""
-
-
-def documented_selection(text, number):
-    """Modules of the first pytest command inside one numbered section."""
-    for language, body in FENCE.findall(section(text, number)):
-        if language == "sh" and "-m pytest" in body:
-            return MODULE.findall(body[body.index("-m pytest"):])
-    return []
-
-
-def stated_counts(text):
-    """Every 'N-module' statement about the core and the integration selection."""
-    core = [int(n) for n in re.findall(r"(\d+)-module (?:SDK-free|core) suite", text)]
-    integration = [int(n) for n in re.findall(r"(\d+)-module (?:main )?integration (?:selection|suite)", text)]
-    return core, integration
-
-
-def selection_problems(script, document):
-    problems = []
-    lists = ci_selections(script)
-    if len(lists) != 2:
-        return ["tools/ci.sh no longer defines exactly two tests=( ... ) lists"]
-    counts = stated_counts(document)
-    for name, number, selected, stated in (("core", 1, lists[0], counts[0]), ("integration", 2, lists[1], counts[1])):
-        shown = documented_selection(document, number)
-        if len(set(selected)) != len(selected) or len(set(shown)) != len(shown):
-            problems.append(name + ": a module is listed twice")
-        missing, extra = sorted(set(selected) - set(shown)), sorted(set(shown) - set(selected))
-        if missing:
-            problems.append(name + ": run by tools/ci.sh but not shown in docs/testing.md: " + ", ".join(missing))
-        if extra:
-            problems.append(name + ": shown in docs/testing.md but not run by tools/ci.sh: " + ", ".join(extra))
-        if not stated or any(count != len(selected) for count in stated):
-            problems.append(name + ": docs/testing.md states " + str(stated) + " modules; tools/ci.sh runs "
-                            + str(len(selected)))
-    return problems
 
 
 class Page(HTMLParser):
@@ -169,16 +117,6 @@ def static_page_problems(text):
     return problems
 
 
-def test_control_selection_check_reports_a_module_missing_from_the_document():
-    script = "if core; then\n    tests=(\n        tests/test_a.py tests/test_b.py\n    )\nelse\n    tests=(\n        tests/test_c.py\n    )\nfi\n"
-    stale = ("## 1. Core\nThe **1-module SDK-free suite**.\n```sh\npython -m pytest tests/test_a.py\n```\n"
-             "## 2. SDK\nThe **1-module integration selection**.\n```sh\npython -m pytest tests/test_c.py\n```\n")
-    current = stale.replace("1-module SDK-free", "2-module SDK-free").replace("tests/test_a.py", "tests/test_a.py tests/test_b.py")
-    assert any("tests/test_b.py" in problem for problem in selection_problems(script, stale)), \
-        "The control document omits a module and must be reported."
-    assert selection_problems(script, current) == [], "The control document that matches the script must pass."
-
-
 def test_control_page_check_reports_scripts_remote_resources_and_size():
     good = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width">'
             "<title>t</title></head><body><main><h1>Map</h1><p>one diagram</p></main></body></html>")
@@ -188,12 +126,6 @@ def test_control_page_check_reports_scripts_remote_resources_and_size():
     problems = " | ".join(static_page_problems(bad))
     for expected in ("<script>", "<img>", "https://", "visible words"):
         assert expected in problems, "The control page defect must be reported: " + expected
-
-
-def test_testing_document_shows_the_selections_that_ci_runs():
-    """Docs/testing.md lists and counts the modules tools/ci.sh runs."""
-    problems = selection_problems(CI.read_text(encoding="utf-8"), TESTING.read_text(encoding="utf-8"))
-    assert problems == [], "docs/testing.md and tools/ci.sh disagree: " + " | ".join(problems)
 
 
 def test_map_is_one_small_static_offline_page():
