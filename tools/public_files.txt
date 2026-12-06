@@ -42,7 +42,6 @@ compatibility_tests/native/test_session.py
 compatibility_tests/recipes/__init__.py
 compatibility_tests/recipes/test_pydantic.py
 docs/agent-guide.md
-docs/agent-workflow.md
 docs/architecture.html
 docs/architecture.md
 docs/capture.md

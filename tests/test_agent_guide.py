@@ -23,7 +23,6 @@ from evidattice.easy import AgentRecorder
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
 README = ROOT / "README.md"
-WORKFLOW = ROOT / "docs" / "agent-workflow.md"
 # docs/mcp-inspection.md: five default metadata tools; payload access is a startup opt-in.
 SPECIFIED_TOOLS = ("list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
 ANNOTATED = re.compile(r"^(evidattice\s.+?)\s+#\s*exit\s+(\d+)\s*$")
@@ -249,11 +248,8 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
     check.is_true("strict=True" in text, msg="The README shows strict=True for catching integration mistakes.")
 
 
-def test_guide_is_reachable_from_the_entry_documents():
-    """A reader of the README or the workflow page is sent to the guide."""
-    for document in (README, WORKFLOW):
-        check.is_true("agent-guide.md" in document.read_text(encoding="utf-8"),
-                      msg=f"{document.name} links to the agent guide.")
+def test_guide_is_reachable_from_the_readme():
+    assert "agent-guide.md" in README.read_text(encoding="utf-8"), "README links to the agent guide."
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):
