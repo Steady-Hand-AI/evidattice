@@ -149,7 +149,6 @@ def test_installed_demo_uses_fresh_paths_and_real_gate_exits(tmp_path):
         assert "Synthetic controlled observations" in demo.stdout
         commands = [shlex.split(line) for line in demo.stdout.splitlines() if line.startswith("evidattice gate ")]
         assert len(commands) == 5
-        assert len([line for line in demo.stdout.splitlines() if line.startswith("uvx --from ")]) == 5
         folder = Path(commands[0][2]).parent
         assert folder.is_absolute() and folder.parent == parent.resolve()
         generated.append(folder)
@@ -285,7 +284,7 @@ def test_installed_help_and_version_remain_human_text(tmp_path, entry, options, 
 
 
 CLI_ERRORS = [
-    ([], "schema"), (["unassigned-command"], "schema"), (["--no-content", "runs", "DB"], "schema"),
+    (["unassigned-command"], "schema"), (["--no-content", "runs", "DB"], "schema"),
     (["runs"], "runs"), (["runs", "DB", "--text"], "runs"), (["check", "DB", "--acceptance"], "check"),
     (["sql", "DB", "SELECT 1", "--params", "{"], "query"),
     (["sql", "DB", "SELECT 1", "--params", "null"], "query"),
@@ -310,7 +309,7 @@ CLI_ERRORS = [
     (["snapshot", "DB", "OUT", "--max-output-bytes", "1024"], "snapshot"),
     (["schema", "--no-content"], "schema"), (["sql", "DB", "SELECT 1", "--run", "r"], "query"),
 ]
-CLI_ERROR_IDS = ["missing-command", "unknown-command", "options-before-command", "missing-database", "removed-text",
+CLI_ERROR_IDS = ["unknown-command", "options-before-command", "missing-database", "removed-text",
                  "removed-acceptance", "malformed-json", "null-json-params", "nonfinite-json-params", "nested-json-params",
                  "oversized-json-integer", "boolean-integer-spelling", "zero-limit", "invalid-boolean-filter",
                  "invalid-capture-filter", "empty-outcome-filter", "empty-condition-filter", "small-output-budget",

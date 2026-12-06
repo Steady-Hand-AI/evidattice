@@ -3,7 +3,7 @@
 Read-only readers for a recording, as a Python module and as the `evidattice` CLI (package 0.5.25, schema 6, formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
 
 ```sh
-evidattice gate FILE --expect model,host,mcp --min-answer-occurrences 1 --text   # the verdict
+evidattice gate FILE --text                           # the verdict
 evidattice doctor FILE                                # recorded gaps
 evidattice turns FILE --last --text                   # turns with their flags
 evidattice explain FILE --last --text                 # one turn
@@ -159,7 +159,7 @@ inspect.gate("recording.sqlite", run_id=None, expect=["model", "host", "mcp"],
              answers="all")
 ```
 
-- `expect` must contain `model` and `host`; `mcp` is optional. `min_activity` needs at least one positive minimum other than `turns`. CLI: `--expect`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`.
+- `expect` must contain `model` and `host`; `mcp` is optional. `min_activity` needs at least one positive minimum other than `turns`. In Python both are required. The CLI and the MCP `gate` tool default to `model,host,mcp` and `{"answer_occurrences": 1}`, the policy `assert_evidence` uses; the result states the applied policy in `data.expectations`. CLI: `--expect`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`.
 - Passing requires: the expected coverage, clean capture health, complete turns, and for every submitted answer a valid link to its decision and result, with matching text or a fully validated declared preparation. Every `tools/call` must be attributed to a model decision or a declared host operation.
 - A tool error that was recorded completely is not a failure.
 - `answers="mcp"` (`--answers mcp`) excludes the text comparison of validated local answers only. It then needs at least one MCP answer, and excluded answers are reported in `excluded_count`; their forwarding is not verified.
@@ -201,7 +201,7 @@ All commands print one JSON object; options follow the subcommand. Common: `--ma
 - `--last` selects the latest turn by `started_at`.
 - A usage error is `invalid_request` / `invalid_cli` with exit 1; the message names the argument to fix and does not echo values. Every subcommand's `--help` lists its arguments, exit codes and one example.
 - On a recording with no turns, `turns --text` lists the MCP operations.
-- `python -m evidattice` is the same CLI.
+- `python -m evidattice` is the same CLI. With no arguments it prints where to start.
 
 ## `snapshot`
 

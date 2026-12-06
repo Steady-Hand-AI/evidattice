@@ -201,8 +201,8 @@ h3 { font-size: 1rem; }
       <div>
         <h3>MCP server</h3>
         <p><code>evidattice <span data-command="mcp">mcp</span> FILE</code></p>
-        <p class="chips"><code data-tool="list_runs">list_runs</code><code data-tool="find_turns">find_turns</code><code data-tool="explain_turn">explain_turn</code><code data-tool="trace_back">trace_back</code><code data-tool="summarize_problems">summarize_problems</code><code data-tool="read_payload">read_payload</code></p>
-        <p><code>read_payload</code> exists only with <code>--allow-content</code>. No tool gives a verdict.</p>
+        <p class="chips"><code data-tool="gate">gate</code><code data-tool="list_runs">list_runs</code><code data-tool="find_turns">find_turns</code><code data-tool="explain_turn">explain_turn</code><code data-tool="trace_back">trace_back</code><code data-tool="summarize_problems">summarize_problems</code><code data-tool="read_payload">read_payload</code></p>
+        <p><code>gate</code> returns the verdict. <code>read_payload</code> exists only with <code>--allow-content</code>.</p>
       </div>
     </div>
     <p class="note">The same readers under other names: <code>turns</code> is <code>find_turns</code>, <code>sql</code> is <code>query</code>, <code>doctor</code> and <code>summarize_problems</code> are <code>diagnose</code>, <code>trace_back</code> is <code>slice</code>.</p>

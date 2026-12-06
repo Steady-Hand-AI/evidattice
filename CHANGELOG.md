@@ -6,6 +6,8 @@
 - Shorten the documentation. `docs/agent-workflow.md` is merged into the agent guide, `docs/examples.md` replaces `docs/openai_mcp.md` and `docs/tool_roundtrip.md`, and `docs/architecture.html` is a one-page diagram. README examples use directory destinations so a restarted host records again.
 - `AgentRecorder` logs each kind of integration mistake once at `WARNING` on `evidattice.easy`. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
 - MCP inspection tools carry titles, read-only annotations and argument descriptions; the server instructions give the call order and state that no tool returns a verdict. Argument errors and startup refusals say what is wrong.
+- `evidattice gate FILE` works without flags: it defaults to `--expect model,host,mcp --min-answer-occurrences 1` and states the applied policy in its result. `evidattice` with no arguments prints where to start, command summaries are in plain words, and `evidattice demo` prints shorter commands.
+- The MCP inspection server has a `gate` tool that returns the verdict, and `run_id` is optional on every tool when the recording holds one run.
 - Command-line usage errors name the argument to fix; every subcommand's `--help` documents its arguments, exit codes and one example. Gate text adds `Expected:` and `Actual:` lines, prints caveats only when they apply and each `UNKNOWN:` line once. JSON output is unchanged.
 
 ## 0.5.25

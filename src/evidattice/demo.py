@@ -83,17 +83,18 @@ def main(argv=None, prog=None):
     print("Synthetic controlled observations. No provider or credentials are used.")
     print("Recordings: " + shlex.quote(str(folder)))
     print("The mutated fixture changes submitted text from 42 to 43. The incomplete fixture disables comparisons.")
-    uvx = ["uvx", "--from", f"evidattice=={__version__}", "evidattice"]
+    print(f"Launched with uvx? Put this before each command: uvx --from evidattice=={__version__}")
     for case, status, exit_code in cases:
-        command = ["gate", str(folder / (case + ".sqlite")), "--expect", "model,host,mcp",
-                   "--min-answer-occurrences", "1", "--text"]
+        command = ["evidattice", "gate", str(folder / (case + ".sqlite")), "--text"]
         print(f"\n{case}: expected {status} (exit {exit_code})")
-        print(shlex.join(["evidattice", *command]))
-        print(shlex.join([*uvx, *command]))
+        print(shlex.join(command))
         if case == "mixed":
-            print("Mixed, MCP comparison scope: expected PASS (exit 0), one local comparison excluded.")
-            print(shlex.join(["evidattice", *command, "--answers", "mcp"]))
-            print(shlex.join([*uvx, *command, "--answers", "mcp"]))
+            print("mixed, comparing MCP answers only: expected PASS (exit 0), one local answer left out")
+            print(shlex.join([*command, "--answers", "mcp"]))
+    mutated = str(folder / "mutated.sqlite")
+    print("\nSee why the mutated recording fails:")
+    print(shlex.join(["evidattice", "turns", mutated, "--last", "--text"]))
+    print(shlex.join(["evidattice", "explain", mutated, "--last", "--text"]))
     return 0
 
 

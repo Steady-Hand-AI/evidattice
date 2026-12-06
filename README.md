@@ -78,13 +78,14 @@ Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5
 ## Inspect and gate
 
 ```sh
-evidattice gate run.sqlite --expect model,host,mcp --min-answer-occurrences 1 --text
+evidattice gate run.sqlite --text
 evidattice turns run.sqlite --last --text
 evidattice explain run.sqlite --last --text
 evidattice doctor run.sqlite
 ```
 
 - Only `gate` gives a verdict: exit 0 pass, 2 fail, 4 unknown. `check` and `doctor` can exit 0 on a recording that fails the gate.
+- With no flags `gate` requires model, host and MCP evidence and at least one submitted tool answer. State another policy with `--expect` and the `--min-*` flags.
 - A host whose tools are all local reaches UNKNOWN, not PASS.
 - The gate checks evidence, not answer quality, and cannot prove that no unobserved call happened.
 - Readers print one JSON object; `--text` gives a short human view.
@@ -97,7 +98,7 @@ from evidattice.testing import assert_evidence
 assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKNOWN
 ```
 
-Over MCP: `pip install 'evidattice[mcp]==0.5.25'`, then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
+Over MCP: `pip install 'evidattice[mcp]==0.5.25'`, then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
 
 Agents: the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-guide.md) (`docs/agent-guide.md`) has the commands, exit codes, JSON fields and MCP call order on one page.
 

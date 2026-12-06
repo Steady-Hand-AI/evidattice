@@ -16,6 +16,7 @@
 
 | Tool | Reader | Arguments |
 |---|---|---|
+| `gate` | `gate` | `run_id`, `expect`, `min_activity`, `answers="all"`. All optional |
 | `list_runs` | `runs` | `limit=50`, `cursor` |
 | `find_turns` | `find_turns` | `run_id`, `filters`, `limit=50`, `cursor`, `last=false` |
 | `explain_turn` | `explain` | `run_id`, `turn_id`, `model_call_id` |
@@ -23,8 +24,10 @@
 | `summarize_problems` | `diagnose` | `run_id`, `turn_id`, `limit=50` |
 | `read_payload` | `payload` | `run_id`, `artifact_id`, `offset=0`, `max_bytes=4096`. Only with `--allow-content` |
 
-- Call order: `list_runs` → `find_turns` → `explain_turn` → `trace_back`. Every argument has a description that says which tool supplies each identifier.
-- **No tool gives a verdict.** An empty `summarize_problems` is not a pass. Run `evidattice gate` on the command line.
+- **Start with `gate`.** `data.status` is the verdict: `pass`, `fail` or `unknown`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer; `data.expectations` states the policy applied.
+- Then `find_turns` → `explain_turn` → `trace_back` to see why. Every argument has a description that says which tool supplies each identifier.
+- `run_id` is optional when the recording holds one run. With several, take it from `list_runs`.
+- An empty `summarize_problems` is not a pass.
 - Every tool also takes `timeout=10.0` (at most 30 s) and `max_output_bytes=65536` (1,024 to 1,048,576).
 - A result is one text block holding the reader's JSON object. There is no structured copy. Check `has_more`, `unknowns` and `cutoffs` before treating a page as complete.
 - All tools are annotated read-only.

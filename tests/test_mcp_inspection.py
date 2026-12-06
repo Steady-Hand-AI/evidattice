@@ -27,7 +27,7 @@ from .recordings import integration_recording
 
 
 URI = "mfr://schema/inspection"
-TOOLS = {"summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
+TOOLS = {"gate", "summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
 CLI = str(Path(sys.executable).with_name("evidattice"))
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 SECRET = "retained-only secret 🌱 café "
@@ -93,8 +93,8 @@ def test_installed_stdio_discovery_and_reader_equivalent_navigation(recording, t
             assert native.server_info.version == "0.5.25"
             declarations = await native.list_tools()
             check.equal({tool.name for tool in declarations.tools}, TOOLS,
-                        msg="The default server exposes exactly five bounded read-only tools.")
-            check.equal(len(declarations.tools), 5, msg="Discovery has no duplicate tools.")
+                        msg="The default server exposes exactly six bounded read-only tools.")
+            check.equal(len(declarations.tools), 6, msg="Discovery has no duplicate tools.")
             for tool in declarations.tools:
                 schema = tool.input_schema
                 check.is_false(schema["additionalProperties"], msg="No undeclared path, SQL or command argument is accepted.")
@@ -161,7 +161,6 @@ def test_pagination_cutoffs_and_session_recovery(recording, tmp_path, run_sdk_as
     ("list_runs", {"max_output_bytes": 1023}),
     ("list_runs", {"max_output_bytes": 1048577}),
     ("list_runs", {"cursor": "PRIVATE-CURSOR-SENTINEL"}),
-    ("find_turns", {}),
     ("find_turns", {"run_id": "PRIVATE-UNKNOWN-RUN"}),
     ("find_turns", {"run_id": "R", "filters": {"sql": "PRIVATE-SQL-SENTINEL"}}),
     ("explain_turn", {"run_id": "R", "turn_id": "PRIVATE-UNKNOWN-TURN"}),

@@ -105,14 +105,14 @@ def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
     check.is_true("--tool-error" in message and "true" in message and "false" in message,
                   msg="An invalid choice names its option and the valid choices.")
 
-    for arguments in ([], [VALUE_SENTINEL]):
+    for arguments in ([VALUE_SENTINEL],):
         message = usage_error(arguments, tmp_path)
         check.is_true("gate" in message and "runs" in message and "turns" in message,
                       msg="A missing or unknown command lists the commands.")
 
-    message = usage_error(["gate", recording], tmp_path)
-    check.is_true("--min-answer-occurrences 1" in message and "--expect" in message,
-                  msg="The gate keeps its own complete usage message.")
+    message = usage_error(["gate", recording, "--answers", VALUE_SENTINEL], tmp_path)
+    check.is_true("evidattice gate FILE" in message and "--help" in message,
+                  msg="The gate keeps its own usage message.")
 
 
 def test_every_option_has_help_and_each_command_states_exit_codes_and_an_example(demo, tmp_path):
@@ -221,3 +221,26 @@ def test_model_call_detail_keeps_its_label_and_drops_the_stale_hint(demo, tmp_pa
     check.is_true(f'Model call 2 "{second}"' in detail, msg="The detail view keeps the overview's label for the call.")
     check.is_false("Use --model-call ID for call detail" in detail,
                    msg="The detail view does not tell the reader to request the detail it is showing.")
+
+
+def test_gate_runs_without_flags_and_states_its_policy(demo, tmp_path):
+    """`evidattice gate FILE` is enough; the result says which policy was applied."""
+    for name, code in (("faithful", 0), ("mutated", 2), ("incomplete", 4)):
+        result = cli(["gate", demo / (name + ".sqlite")], tmp_path)
+        assert result.returncode == code, name
+        expectations = json.loads(result.stdout)["data"]["expectations"]
+        assert sorted(expectations["boundaries"]) == ["host", "mcp", "model"]
+        assert expectations["min_activity"] == {"answer_occurrences": 1}
+    explicit = cli(["gate", demo / "faithful.sqlite", "--expect", "model,host", "--min-turns", "1", "--min-decisions", "1"], tmp_path)
+    expectations = json.loads(explicit.stdout)["data"]["expectations"]
+    assert sorted(expectations["boundaries"]) == ["host", "model"]
+    assert expectations["min_activity"] == {"turns": 1, "decisions": 1}
+
+
+def test_no_arguments_prints_where_to_start(tmp_path):
+    result = cli([], tmp_path)
+    assert result.returncode == 0 and result.stderr == ""
+    assert not result.stdout.lstrip().startswith("{")
+    for expected in ("evidattice demo", "evidattice gate FILE", "evidattice mcp FILE", "--help"):
+        assert expected in result.stdout, expected
+

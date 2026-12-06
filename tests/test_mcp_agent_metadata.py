@@ -20,7 +20,7 @@ import evidattice
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
-DEFAULT_TOOLS = {"summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
+DEFAULT_TOOLS = {"gate", "summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
 # An identifier argument must say which tool's result supplies it.
 ID_SOURCES = {
     "run_id": ("list_runs",),
@@ -159,15 +159,14 @@ def test_every_tool_is_titled_and_declared_read_only(session):
 
 
 def test_server_instructions_give_the_call_order_and_the_verdict_limit(session):
-    """The instructions tell an agent which tools exist and that none gives a verdict."""
+    """The instructions tell an agent which tools exist and to start with the verdict."""
     instructions = session().initialize().get("instructions") or ""
     for tool in sorted(DEFAULT_TOOLS):
         check.is_true(tool in instructions, msg=f"The instructions name {tool}.")
-    positions = [instructions.find(tool) for tool in ("list_runs", "find_turns", "explain_turn", "trace_back")]
+    positions = [instructions.find(tool) for tool in ("gate", "find_turns", "explain_turn", "trace_back")]
     check.is_true(all(position >= 0 for position in positions) and positions == sorted(positions),
-                  msg="The instructions present list_runs, find_turns, explain_turn, trace_back in call order.")
-    check.is_true("verdict" in instructions, msg="The instructions state the verdict limit.")
-    check.is_true("evidattice gate" in instructions, msg="The instructions point to the gate command for a verdict.")
+                  msg="The instructions present gate, find_turns, explain_turn, trace_back in call order.")
+    check.is_true("verdict" in instructions, msg="The instructions say where the verdict comes from.")
     check.is_true("untrusted" in instructions, msg="The instructions keep the untrusted-content warning.")
     check.less_equal(len(instructions), 2000, msg="The instructions stay short.")
 
@@ -196,10 +195,10 @@ def test_argument_errors_name_the_problem_without_echoing_caller_text(session, r
 
 
 def test_wire_shape_stays_bounded_and_unduplicated(session):
-    """Five default tools, one JSON text block, no structured copy."""
+    """The default tools, one JSON text block, no structured copy."""
     current = session()
     tools = listed_tools(current)
-    check.equal({tool["name"] for tool in tools}, DEFAULT_TOOLS, msg="The default server lists exactly five tools.")
+    check.equal({tool["name"] for tool in tools}, DEFAULT_TOOLS, msg="The default server lists exactly these tools.")
     for tool in tools:
         check.is_false(tool["inputSchema"]["additionalProperties"], msg="No undeclared argument is accepted.")
     result, body = tool_text(current.request("tools/call", {"name": "list_runs", "arguments": {}}))
@@ -256,3 +255,19 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
                   msg="A non-database file is reported as not a SQLite recording.")
     check.is_true("evidattice snapshot" in messages["open_wal"],
                   msg="An open recording names the snapshot command as the remedy.")
+
+
+def test_gate_tool_gives_the_verdict_and_run_id_is_optional(session):
+    """An agent gets the verdict in one call and need not look up the run of a one-run recording."""
+    current = session()
+    assert [tool["name"] for tool in listed_tools(current)][0] == "gate"
+    _, verdict = tool_text(current.request("tools/call", {"name": "gate", "arguments": {}}))
+    assert verdict["ok"] and verdict["operation"] == "gate"
+    assert verdict["data"]["status"] in ("pass", "fail", "unknown")
+    assert verdict["data"]["expectations"]["min_activity"] == {"answer_occurrences": 1}
+    _, turns = tool_text(current.request("tools/call", {"name": "find_turns", "arguments": {}}))
+    assert turns["ok"] and turns["data"]["items"]
+    turn_id = turns["data"]["items"][0]["turn"]["turn_id"]
+    _, explained = tool_text(current.request("tools/call", {"name": "explain_turn", "arguments": {"turn_id": turn_id}}))
+    assert explained["ok"] and explained["scope"]["turn_id"] == turn_id
+

@@ -23,8 +23,8 @@ from evidattice.easy import AgentRecorder
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
 README = ROOT / "README.md"
-# docs/mcp-inspection.md: five default metadata tools; payload access is a startup opt-in.
-SPECIFIED_TOOLS = ("list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
+# docs/mcp-inspection.md: six default tools; payload access is a startup opt-in.
+SPECIFIED_TOOLS = ("gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
 ANNOTATED = re.compile(r"^(evidattice\s.+?)\s+#\s*exit\s+(\d+)\s*$")
 FENCE = re.compile(r"^```([A-Za-z0-9_-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
 TRIVIAL_CHILD = [sys.executable, "-I", "-c", "pass"]

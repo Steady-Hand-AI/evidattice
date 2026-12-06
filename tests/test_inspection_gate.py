@@ -343,7 +343,7 @@ def test_timeout_and_required_output_failure_never_return_partial_pass(tmp_path,
     assert small["data"] is None
 
 
-@pytest.mark.parametrize("case,expected", [("pass", 0), ("fail", 2), ("unknown", 4), ("missing", 1), ("bounded", 1), ("timeout", 1)])
+@pytest.mark.parametrize("case,expected", [("pass", 0), ("fail", 2), ("unknown", 4), ("bounded", 1), ("timeout", 1)])
 def test_actual_cli_exit_matches_gate_status(tmp_path, case, expected):
     path, run, _ = record(tmp_path, submitted="Changed" if case == "fail" else None, comparisons=case != "unknown")
     command = [sys.executable, "-I", "-B", "-m", "evidattice", "gate", str(path),
@@ -670,10 +670,10 @@ def test_actual_gate_cli_scope_text_and_useful_usage(tmp_path):
     assert json.loads(raw.stdout)["data"]["excluded_count"] == 1
     assert "VERDICT: PASS" in text.stdout and "Answer comparison scope: mcp" in text.stdout
     assert "not verified" in text.stdout and "No MCP result to compare (expected" in text.stdout
-    missing = subprocess.run(base, cwd=tmp_path, capture_output=True, text=True)
-    assert missing.returncode == 1
-    error = json.loads(missing.stdout)["error"]
-    assert error["reason"] == "invalid_cli" and "--min-answer-occurrences 1" in error["message"]
+    default = subprocess.run(base + ["--run", run], cwd=tmp_path, capture_output=True, text=True)
+    expectations = json.loads(default.stdout)["data"]["expectations"]
+    assert sorted(expectations["boundaries"]) == ["host", "mcp", "model"]
+    assert expectations["min_activity"] == {"answer_occurrences": 1} and expectations["answers"] == "all"
 
 
 def test_explicit_selected_mcp_identity_survives_shared_decision_attempts(tmp_path):

@@ -36,12 +36,12 @@ Readers print one JSON object with these keys: `format`, `operation`, `ok`, `sco
 
 ## Get the verdict
 
-Only `gate` gives a verdict. State what the recording must contain. FAIL takes precedence over UNKNOWN. Do not change `--expect`, the minima, `--answers`, capture settings or preparation declarations to turn a verdict green.
+Only `gate` gives a verdict. With no flags it requires model, host and MCP evidence and at least one submitted tool answer (`--expect model,host,mcp --min-answer-occurrences 1`); pass the flags to state a different policy. FAIL takes precedence over UNKNOWN. Do not change `--expect`, the minima, `--answers`, capture settings or preparation declarations to turn a verdict green.
 
 ```sh
-evidattice gate "$DEMO/faithful.sqlite" --expect model,host,mcp --min-answer-occurrences 1 --text   # exit 0
-evidattice gate "$DEMO/mutated.sqlite" --expect model,host,mcp --min-answer-occurrences 1 --text   # exit 2
-evidattice gate "$DEMO/incomplete.sqlite" --expect model,host,mcp --min-answer-occurrences 1 --text   # exit 4
+evidattice gate "$DEMO/faithful.sqlite" --text   # exit 0
+evidattice gate "$DEMO/mutated.sqlite" --text   # exit 2
+evidattice gate "$DEMO/incomplete.sqlite" --text   # exit 4
 ```
 
 The failing recording starts like this:
@@ -67,8 +67,8 @@ No diagnostic items in this bounded view; this does not establish complete captu
 A host whose tools are all local (not MCP) cannot reach a pass. With the default scope a local answer makes the gate unknown; `--answers mcp` excludes validated local answers but then needs at least one MCP answer:
 
 ```sh
-evidattice gate "$DEMO/mixed.sqlite" --expect model,host,mcp --min-answer-occurrences 1   # exit 4
-evidattice gate "$DEMO/mixed.sqlite" --expect model,host,mcp --min-answer-occurrences 1 --answers mcp   # exit 0
+evidattice gate "$DEMO/mixed.sqlite"   # exit 4
+evidattice gate "$DEMO/mixed.sqlite" --answers mcp   # exit 0
 ```
 
 ## Investigate with the CLI
@@ -84,7 +84,7 @@ evidattice runs "$DEMO/missing.sqlite"   # exit 3
 ```
 
 1. `runs FILE`: take `data.items[].run_id`.
-2. `gate FILE --run RUN ...`: read `data.status`.
+2. `gate FILE --run RUN`: read `data.status`.
 3. `turns FILE --run RUN`: read `data.items[].flags` (`text_mismatch`, `tool_error`, `unattributed_operation`, `forwarded_change`) and take `data.items[].turn.turn_id`.
 4. `explain FILE --run RUN --turn TURN`: take `data.calls[].model_call_id`. `explain` needs `--turn` or `--last`; without either it exits 1.
 5. `explain ... --model-call CALL`: `data.detail.input_answers[]` has `text_equal`, `result_event_id` and `message_artifact_id`; `data.detail.events[].payload_ref` gives artifact IDs.
@@ -103,16 +103,15 @@ Report the file, the run, the gate flags, the verdict with its exit code, the ev
 
 `evidattice mcp FILE` serves one closed recording over stdio. It needs the `mcp` extra. A recording that is still being written is refused; run `evidattice snapshot SOURCE COPY` first and serve the copy.
 
-Each tool returns one text block holding the same JSON object as the CLI. Call the tools in this order:
+Each tool returns one text block holding the same JSON object as the CLI. `run_id` can be left out when the recording holds one run.
 
-1. `list_runs`: take `data.items[].run_id`.
-2. `find_turns` with `run_id`: read `flags`, take `turn.turn_id`. `filters` narrows the list, for example `{"text_mismatch": true}`; `last: true` returns the newest turn.
-3. `explain_turn` with `run_id` and `turn_id`: take `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for the detail.
-4. `trace_back` with `run_id` and `request_event_id`: the events, artifacts and links behind one model request.
-5. `summarize_problems`: recorded gaps, the same view as `doctor`.
-6. `read_payload` with `run_id` and `artifact_id`: retained text. The tool exists only when the server was started with `--allow-content`.
-
-There is no verdict tool. An empty `summarize_problems` does not mean the recording passed: on the demo's failing recording it is empty. Use `find_turns` flags, or run `evidattice gate` on the command line.
+1. `gate`: the verdict, in `data.status`. No arguments are needed; `data.expectations` states the policy that was applied.
+2. `find_turns`: read `flags`, take `turn.turn_id`. `filters` narrows the list, for example `{"text_mismatch": true}`; `last: true` returns the newest turn.
+3. `explain_turn` with `turn_id`: take `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for the detail.
+4. `trace_back` with `request_event_id`: the events, artifacts and links behind one model request.
+5. `summarize_problems`: capture gaps, the same view as `doctor`. An empty result is not a pass.
+6. `list_runs`: needed only when the recording holds several runs; take `data.items[].run_id` and pass it as `run_id`.
+7. `read_payload` with `artifact_id`: retained text. The tool exists only when the server was started with `--allow-content`.
 
 ## Configure a host
 

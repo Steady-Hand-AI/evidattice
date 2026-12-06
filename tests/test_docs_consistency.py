@@ -30,8 +30,8 @@ MAP = ROOT / "docs" / "architecture.html"
 ARCHITECTURE = ROOT / "docs" / "architecture.md"
 README = ROOT / "README.md"
 SCHEMA_SQL = ROOT / "sql" / "schema.sql"
-# docs/mcp-inspection.md: five default metadata tools and the opt-in payload tool.
-SPECIFIED_TOOLS = {"list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems", "read_payload"}
+# docs/mcp-inspection.md: six default tools and the opt-in payload tool.
+SPECIFIED_TOOLS = {"gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems", "read_payload"}
 MAX_MAP_BYTES = 40_000
 MAX_MAP_WORDS = 600
 NAMED = ("data-table", "data-command", "data-reader", "data-tool", "data-module", "data-boundary", "data-verdict")

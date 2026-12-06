@@ -15,6 +15,26 @@ from ._inspect_text import render
 
 
 _HELP = "See evidattice --help."
+_EXPECT = ("model", "host", "mcp")
+_MIN_ACTIVITY = {"answer_occurrences": 1}
+_START = """Evidattice records what an agent host does and checks the evidence.
+
+Start here
+  evidattice demo                        write four example recordings
+  evidattice gate FILE --text            the verdict: PASS, FAIL or UNKNOWN (exit 0, 2, 4)
+  evidattice turns FILE --last --text    the last turn and its issue flags
+  evidattice explain FILE --last --text  that turn in detail
+  evidattice doctor FILE                 capture gaps and how to fix them
+
+Record
+  evidattice proxy --record DIR/ -- SERVER_COMMAND ...   one MCP server, no code change
+  from evidattice.easy import AgentRecorder               your own host
+
+Agents
+  evidattice mcp FILE                    read-only MCP server (needs evidattice[mcp])
+
+FILE may be a directory; its newest recording is used.
+evidattice COMMAND --help shows arguments, exit codes and an example."""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
@@ -68,7 +88,7 @@ class Parser(argparse.ArgumentParser):
 
     def error(self, message):
         if self.prog == "evidattice gate":
-            raise InspectionError("invalid_request", "invalid_cli", "Use evidattice gate FILE --expect model,host,mcp --min-answer-occurrences 1. A positive non-turn minimum is required; see evidattice gate --help.")
+            raise InspectionError("invalid_request", "invalid_cli", "Use evidattice gate FILE, optionally with --expect model,host,mcp --min-answer-occurrences 1; see evidattice gate --help.")
         try:
             text = _usage_message(self, message)
         except Exception:
@@ -95,7 +115,8 @@ def _run_options(parser):
 
 
 def _parser():
-    parser = Parser(prog="evidattice", description="Inspect retained recording evidence as bounded JSON or opt-in text.")
+    parser = Parser(prog="evidattice", description="Record what an agent host does at the model, host and MCP boundaries, and check the evidence.",
+                    formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_START.split("\n\n", 1)[1])
     parser.add_argument("--version", action="version", version="evidattice " + __version__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     raw = argparse.RawDescriptionHelpFormatter
@@ -104,7 +125,7 @@ def _parser():
         return commands.add_parser(name, help=summary, description=summary, formatter_class=raw,
                                    epilog=exits + "\nExample: evidattice " + name + " " + example)
 
-    runs = add("runs", "List recorded runs.", _EXITS, "FILE")
+    runs = add("runs", "List the runs in a recording.", _EXITS, "FILE")
     runs.add_argument("database", help=_DATABASE)
     _common(runs)
     runs.add_argument("--limit", type=int, default=50, help="Maximum number of runs per page (1 to 200; default 50).")
@@ -115,7 +136,7 @@ def _parser():
     check.add_argument("database", help=_DATABASE)
     _run_options(check)
     check.add_argument("--expect", help="Comma-separated boundaries that must be covered: model, host, mcp.")
-    turns = add("turns", "Find recorded turns.", _EXITS, "FILE --last --text")
+    turns = add("turns", "List turns with their issue flags.", _EXITS, "FILE --last --text")
     turns.add_argument("database", help=_DATABASE)
     _run_options(turns)
     turns.add_argument("--limit", type=int, default=50, help="Maximum number of turns per page (1 to 200; default 50).")
@@ -132,7 +153,7 @@ def _parser():
                        ("forwarded-change", "forwarded arguments that the host changed")):
         turns.add_argument("--" + name, choices=("true", "false"),
                            help="true keeps turns with " + text + "; false keeps turns without.")
-    explain = add("explain", "Explain one turn or model call.", _EXITS, "FILE --last --text")
+    explain = add("explain", "Show one turn, or one model call in detail.", _EXITS, "FILE --last --text")
     explain.add_argument("database", help=_DATABASE)
     selection = explain.add_mutually_exclusive_group(required=True)
     selection.add_argument("--turn", help="Turn ID from evidattice turns.")
@@ -140,7 +161,7 @@ def _parser():
     explain.add_argument("--model-call", help="Model call ID from the turn overview; shows that call in detail.")
     explain.add_argument("--text", action="store_true", help="Render a readable view instead of JSON.")
     _run_options(explain)
-    doctor = add("doctor", "Describe bounded recorded gaps and likely corrective actions; not a PASS gate.", _EXITS,
+    doctor = add("doctor", "List capture gaps and how to fix them; not a verdict.", _EXITS,
                  "FILE")
     doctor.add_argument("database", help=_DATABASE)
     _run_options(doctor)
@@ -150,14 +171,14 @@ def _parser():
     selection = doctor.add_mutually_exclusive_group()
     selection.add_argument("--turn", help="Limit the report to this turn ID.")
     selection.add_argument("--last", action="store_true", help="Limit the report to the latest recorded turn.")
-    payload = add("payload", "Read explicitly requested retained content.", _EXITS, "FILE ARTIFACT_ID")
+    payload = add("payload", "Read the retained content of one artifact.", _EXITS, "FILE ARTIFACT_ID")
     payload.add_argument("database", help=_DATABASE)
     payload.add_argument("artifact_id", help="Artifact ID, such as a payload_ref from evidattice explain.")
     payload.add_argument("--offset", type=int, default=0, help="Byte offset into the retained text (default 0).")
     payload.add_argument("--max-bytes", type=int, default=4096,
                          help="Maximum number of UTF-8 bytes returned (4 to 65536; default 4096).")
     _run_options(payload)
-    graph = add("slice", "Follow explicit submitted-input ancestry.", _EXITS, "FILE REQUEST_EVENT_ID")
+    graph = add("slice", "Trace everything behind one model request.", _EXITS, "FILE REQUEST_EVENT_ID")
     graph.add_argument("database", help=_DATABASE)
     graph.add_argument("request_event_id", help="Model request event ID from evidattice explain (request_event_ids).")
     graph.add_argument("--limit", type=int, default=1000,
@@ -165,38 +186,38 @@ def _parser():
     graph.add_argument("--max-depth", type=int, default=12,
                        help="Maximum number of link steps followed back (0 to 12; default 12).")
     _run_options(graph)
-    query = add("sql", "Run one explicit bounded SELECT or WITH query.", _EXITS, 'FILE "SELECT COUNT(*) FROM events"')
+    query = add("sql", "Run one read-only SELECT or WITH query.", _EXITS, 'FILE "SELECT COUNT(*) FROM events"')
     query.add_argument("database", help=_DATABASE)
     query.add_argument("sql", help="One read-only SELECT or WITH statement.")
     query.add_argument("--params", help="JSON array or object of bound parameters.")
     query.add_argument("--limit", type=int, default=200, help="Maximum number of rows (1 to 1000; default 200).")
     _timeout(query)
     _common(query)
-    commands.add_parser("schema", help="Describe the installed inspection contract.")
-    copy = add("snapshot", "Create one new portable local recording copy.", _EXITS, "FILE OUTPUT")
+    commands.add_parser("schema", help="Print the installed inspection contract.")
+    copy = add("snapshot", "Copy a recording, even an open one, into a new portable file.", _EXITS, "FILE OUTPUT")
     copy.add_argument("database", help="Source recording file; it may still be open.")
     copy.add_argument("output", help="New file to create; it must not exist.")
     _timeout(copy)
-    gate = add("gate", "Verify complete host evidence against explicit coverage and activity expectations.",
-               _VERDICT_EXITS, "FILE --expect model,host,mcp --min-answer-occurrences 1 --text")
+    gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
     gate.add_argument("database", help=_DATABASE)
     gate.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
     gate.add_argument("--text", action="store_true", help="Render the completed verdict, scope and bounded evidence witnesses.")
-    gate.add_argument("--expect", required=True, help="Comma-separated boundaries, including model and host.")
+    gate.add_argument("--expect", help="Comma-separated boundaries that must be covered, including model and host (default model,host,mcp).")
     for name in ("turns", "model-requests", "model-responses", "decisions", "tool-calls", "answer-occurrences"):
         gate.add_argument("--min-" + name, type=int,
-                          help="Require at least this many " + name.replace("-", " ") + ".")
+                          help="Require at least this many " + name.replace("-", " ") + "."
+                          + (" Used with 1 when no minimum is given." if name == "answer-occurrences" else ""))
     _timeout(gate)
     gate.add_argument("--max-output-bytes", type=int, default=65_536,
                       help="Upper bound on the JSON result in UTF-8 bytes (1024 to 1048576; default 65536).")
-    mcp = add("mcp", "Serve one stable portable recording through optional stdio MCP.",
+    mcp = add("mcp", "Serve one recording to an MCP client, read-only.",
               "Exit codes: 0 after the client disconnects; 1 the MCP extra is not installed; 3 the recording is "
               "missing, not a database or not portable.", "FILE")
     mcp.add_argument("database", help="One closed, portable recording file to serve.")
     mcp.add_argument("--allow-content", action="store_true", help="Enable explicit retained-payload reads; other tools still omit bodies.")
-    commands.add_parser("proxy", help="Forward one stdio child with optional MCP-boundary recording.")
-    commands.add_parser("demo", help="Generate synthetic recordings and commands to inspect them.")
+    commands.add_parser("proxy", help="Record one stdio MCP server by wrapping its launch command.")
+    commands.add_parser("demo", help="Write four example recordings and print how to inspect them.")
     parser.command_names = tuple(commands.choices)
     parser.subcommands = commands.choices
     return parser
@@ -371,7 +392,9 @@ def _dispatch(args):
             validate_int(budget, 1024, 1_048_576, "max_output_bytes")
             # Fit the completed evaluator result separately from the text view.
             budget = max(budget, 65_536)
-        return inspect.gate(args.database, args.run, expect=_expect(args.expect), min_activity=minima or None,
+        # With no flags the policy is the one assert_evidence uses; the result states it under data.expectations.
+        return inspect.gate(args.database, args.run, expect=list(_EXPECT) if args.expect is None else _expect(args.expect),
+                            min_activity=minima or dict(_MIN_ACTIVITY),
                             answers=args.answers, timeout=args.timeout, max_output_bytes=budget)
     common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content}
     if args.command == "runs":
@@ -422,6 +445,9 @@ def _call_numbers(args, result):
 def main():
     """Emit one result; expected errors never include arbitrary parser input."""
     arguments = sys.argv[1:]
+    if not arguments:
+        sys.stdout.write(_START + "\n")
+        return 0
     if arguments and arguments[0] == "proxy":
         # This transport owns stdout even for configuration failures and help.
         from ._proxy import main as proxy_main
