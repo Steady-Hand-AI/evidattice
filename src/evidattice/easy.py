@@ -103,10 +103,12 @@ class AgentRecorder:
 
     def _note(self, reason, hint, *, misuse=False):
         # Reasons are internal constants; neither prompts nor native errors enter this map.
-        item = self._notes.setdefault(reason, {"count": 0, "hint": hint})
+        fresh = {"count": 0, "hint": hint}
+        item = self._notes.setdefault(reason, fresh)
         item["count"] = min(item["count"] + 1, 2 ** 63 - 1)
-        if item["count"] == 1 and self._destination is not None:
+        if item is fresh and self._destination is not None:
             # Once per reason for a recorder that was meant to record; a disabled one stays silent.
+            # setdefault keeps one entry per reason, so only the thread whose entry was stored logs.
             emit(_logger, logging.WARNING, "integration_note reason=%s", reason)
         if misuse and self.strict:
             raise IntegrationError(reason, hint)

@@ -35,8 +35,9 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
         data = result["data"]
         lines.append("Run " + _label(result["scope"].get("run_id")))
         if result["operation"] == "gate":
-            if any(item["id"] in ("coverage.model", "coverage.host") and item["status"] != "pass"
-                   for item in data["items"]):
+            passed = {item["id"] for item in data["items"] if item["status"] == "pass"}
+            if not {"coverage.model", "coverage.host"} <= passed:
+                # Shown unless both producers are known to be covered; an absent item keeps the caveat.
                 lines.append("Host policy requires model and host coverage; MCP-only proxy evidence cannot establish this verdict.")
             for answer in data["answer_witnesses"]:
                 ids = answer["ids"]

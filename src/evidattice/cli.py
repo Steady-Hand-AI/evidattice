@@ -15,6 +15,7 @@ from ._inspect_text import render
 
 
 _HELP = "See evidattice --help."
+_GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
                   "recording; 4 unknown.")
@@ -26,9 +27,16 @@ def _long_options(parser):
                   if option.startswith("--") and option != "--help")
 
 
+def _action_name(action):
+    """The name argparse puts in its messages: the option strings, else the metavar, else the destination."""
+    if action.option_strings:
+        return "/".join(action.option_strings)
+    return action.metavar if isinstance(action.metavar, str) else action.dest
+
+
 def _usage_message(parser, message):
     """Build a fixed-category message from this parser's own names; argument values are never echoed."""
-    actions = {argparse._get_action_name(action): action for action in parser._actions}
+    actions = {_action_name(action): action for action in parser._actions}
     if message.startswith("the following arguments are required: "):
         names = message.split(": ", 1)[1]
         if names == "command":
@@ -52,7 +60,7 @@ def _usage_message(parser, message):
                 return "Use only one of: " + name + ", " + other + ". See " + parser.prog + " --help."
         if action is not None:
             return "Invalid or missing value for " + name + ". See " + parser.prog + " --help."
-    return "The command or its arguments are invalid; use evidattice --help for the supported syntax."
+    return _GENERIC
 
 
 class Parser(argparse.ArgumentParser):
@@ -61,7 +69,12 @@ class Parser(argparse.ArgumentParser):
     def error(self, message):
         if self.prog == "evidattice gate":
             raise InspectionError("invalid_request", "invalid_cli", "Use evidattice gate FILE --expect model,host,mcp --min-answer-occurrences 1. A positive non-turn minimum is required; see evidattice gate --help.")
-        raise InspectionError("invalid_request", "invalid_cli", _usage_message(self, message))
+        try:
+            text = _usage_message(self, message)
+        except Exception:
+            # Wording the error is a convenience; it must never replace the invalid_cli result.
+            text = _GENERIC
+        raise InspectionError("invalid_request", "invalid_cli", text)
 
 
 def _common(parser):
@@ -395,8 +408,12 @@ def _call_numbers(args, result):
     """Overview positions of a turn's model calls, so a detail view keeps the overview's labels."""
     if args.command != "explain" or args.model_call is None or not result["ok"]:
         return None
-    overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
-                               max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
+    try:
+        # One more bounded read with its own deadline; the label is optional, so its failure is not an error.
+        overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
+                                   max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
+    except InspectionError:
+        return None
     if not overview["ok"]:
         return None
     return {call["model_call_id"]: index for index, call in enumerate(overview["data"]["calls"], 1)}
