@@ -328,3 +328,14 @@ def test_text_controls_are_escaped_and_cutoffs_are_visible(tmp_path):
     assert output.returncode == 0
     assert "\x1b" not in output.stdout and "CUTOFF" in output.stdout
     assert len(output.stdout.encode()) <= 2048
+
+
+def test_usage_messages_for_a_command_without_options_and_for_two_selectors(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    Recorder(path, capture="metadata", coverage=COVERAGE).close()
+    output = cli(tmp_path, "schema", "EXTRA_PROBE")
+    message = json.loads(output.stdout)["error"]["message"]
+    assert output.returncode == 1 and "takes no options" in message and "EXTRA_PROBE" not in output.stdout
+    output = cli(tmp_path, "doctor", path, "--turn", "t_probe", "--last")
+    message = json.loads(output.stdout)["error"]["message"]
+    assert output.returncode == 1 and "--turn" in message and "--last" in message and "t_probe" not in output.stdout

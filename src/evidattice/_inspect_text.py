@@ -125,8 +125,8 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                         lines.append("    No MCP result to compare (expected for this validated local origin).")
                 for link in detail["links"]:
                     lines.append("  " + _label(link["relation"]) + " " + _label(link["source_event_id"]) + " -> " + _label(link["target_event_id"]))
-            lines.append(("Use --model-call ID for call detail; doctor" if detail is None else "doctor")
-                         + " --turn ID explains recorded gaps and preparation.")
+            lines.append("Use --model-call ID for call detail; doctor --turn ID explains recorded gaps and preparation."
+                         if detail is None else "Use doctor --turn ID to explain recorded gaps and preparation.")
         shown = set()
         for item in result["unknowns"]:
             line = "UNKNOWN: " + _label(item["code"]) + " " + _label(item["ids"])

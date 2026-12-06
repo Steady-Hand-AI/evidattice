@@ -422,9 +422,11 @@ def main():
             if extra:
                 # List the selected command's own options; the unrecognized text is not echoed.
                 selected = parser.subcommands[args.command]
+                options = _long_options(selected)
                 raise InspectionError("invalid_request", "invalid_cli",
-                                      "Unrecognized argument. " + selected.prog + " accepts: "
-                                      + ", ".join(_long_options(selected)) + ". See " + selected.prog + " --help.")
+                                      "Unrecognized argument. " + selected.prog
+                                      + (" accepts: " + ", ".join(options) if options else " takes no options")
+                                      + ". See " + selected.prog + " --help.")
             if args.command == "mcp":
                 from ._mcp_inspect import serve
                 serve(args.database, allow_content=args.allow_content)
