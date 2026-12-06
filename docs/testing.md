@@ -55,7 +55,7 @@ cd "$work_dir/source"
 
 ```
 
-Run the following **26-module SDK-free suite** after the build and installation above. It includes the facade, process/lifecycle ownership, diagnostic reader, complete-run gate, evidence assertion and public snapshot API tests. Six other inspection modules use the real OpenAI/MCP-backed integration recording fixture and run with the native adapter, facade and roundtrip tests in the **separate integration environment** in §2. These full selections match `tools/ci.sh`; do not skip modules or substitute mocked SDKs.
+Run the following **30-module SDK-free suite** after the build and installation above. It includes the facade, process/lifecycle ownership, diagnostic reader, complete-run gate, evidence assertion and public snapshot API tests, and four modules that check agent-facing text: the agent guide and README examples, facade misuse signals, command-line messages, and that this document and the one-page map agree with the product. Six other inspection modules use the real OpenAI/MCP-backed integration recording fixture and run with the native adapter, facade and roundtrip tests in the **separate integration environment** in §2. These full selections match `tools/ci.sh`; do not skip modules or substitute mocked SDKs.
 
 ```sh
 env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOLOAD -u PYTEST_ADDOPTS PYTHONDONTWRITEBYTECODE=1 TMPDIR="$work_dir" \
@@ -68,7 +68,9 @@ env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOL
     tests/test_inspection_logging.py tests/test_inspection_query.py \
     tests/test_inspection_snapshot.py tests/test_inspection_snapshot_api.py \
     tests/test_inspection_gate.py tests/test_logging.py tests/test_proxy.py \
-    tests/test_scope_validation.py tests/test_shutdown.py tests/test_scale_regressions.py tests/test_testing.py
+    tests/test_scope_validation.py tests/test_shutdown.py tests/test_scale_regressions.py tests/test_testing.py \
+    tests/test_agent_guide.py tests/test_easy_misuse_signals.py tests/test_cli_messages.py \
+    tests/test_docs_consistency.py
 ```
 
 Check that `evidattice.__file__` points to the installed venv. The SDK-specific adapter/fixture modules are `test_integration_fixture.py`, `test_integration_history.py`, `test_mcp_client.py` and `test_openai_chat.py`. The integration selection also includes `test_easy_sdk.py`, `test_tool_roundtrip.py`, `test_openai_mcp_example.py`, the genuine stdio client/server `test_mcp_inspection.py`, and `test_proxy_sdk.py`.
@@ -92,7 +94,7 @@ Snapshot checks require the copied main database to be independently readable, p
 
 ## 2. SDK-specific main tests and optional compatibility environments
 
-The **15-module integration selection** runs in a separate fresh environment created with the same selected interpreter. It comprises four adapter/fixture modules, native facade tests, the two OpenAI and MCP roundtrip example suites, the MCP stdio inspector, the genuine SDK proxy comparisons, and six SDK-backed inspection modules. Install the same wheel first, then `requirements/test.txt` together with `requirements/integration.txt` (direct dependencies, resolved by pip).
+The **16-module integration selection** runs in a separate fresh environment created with the same selected interpreter. It comprises four adapter/fixture modules, native facade tests, the two OpenAI and MCP roundtrip example suites, the MCP stdio inspector and its agent-metadata checks, the genuine SDK proxy comparisons, and six SDK-backed inspection modules. Install the same wheel first, then `requirements/test.txt` together with `requirements/integration.txt` (direct dependencies, resolved by pip).
 
 ```sh
 "$evidattice_python" -m venv "$work_dir/integration-env"
@@ -107,7 +109,8 @@ env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOL
     tests/test_mcp_client.py tests/test_openai_chat.py \
     tests/test_inspection_checks.py tests/test_inspection_commands.py \
     tests/test_inspection_content.py tests/test_inspection_inputs.py \
-    tests/test_inspection_navigation.py tests/test_inspection_slice.py
+    tests/test_inspection_navigation.py tests/test_inspection_slice.py \
+    tests/test_mcp_agent_metadata.py
 ```
 
 Each optional compatibility profile uses a **separate fresh venv** created with the same selected interpreter, the built wheel first, and *only* its own requirements file. These direct requirements each include `-r test.txt`; do not add the main integration profile or merge incompatible legacy and modern MCP API families.
@@ -227,7 +230,7 @@ mkdir -p "$work_dir/results/tmp"
 "$work_dir/current-env/bin/python" -I -B -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); s.close()'
 ```
 
-The following focused selection runs 21 core modules and seven SDK modules from the exported source directory, sequentially with four workers. It covers retention and shared lifecycle behavior. The full 26-module core suite and 15-module main integration suite are in §1 and §2. Both commands use normal assertions and ordinary autoload for pytest-xdist and pytest-check. Unset `PYTEST_DISABLE_PLUGIN_AUTOLOAD` and clear `PYTEST_ADDOPTS` to run with the documented plugin and worker options. Load pytest-check once through autoload.
+The following focused selection runs 21 core modules and seven SDK modules from the exported source directory, sequentially with four workers. It covers retention and shared lifecycle behavior. The full 30-module core suite and 16-module main integration suite are in §1 and §2. Both commands use normal assertions and ordinary autoload for pytest-xdist and pytest-check. Unset `PYTEST_DISABLE_PLUGIN_AUTOLOAD` and clear `PYTEST_ADDOPTS` to run with the documented plugin and worker options. Load pytest-check once through autoload.
 
 ```sh
 env -u PYTHONPATH -u PYTHONHOME -u PYTHONOPTIMIZE -u PYTEST_DISABLE_PLUGIN_AUTOLOAD -u PYTEST_ADDOPTS PYTHONDONTWRITEBYTECODE=1 TMPDIR="$work_dir/results/tmp" \

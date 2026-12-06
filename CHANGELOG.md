@@ -7,6 +7,8 @@
 - `AgentRecorder` logs the first integration note for each reason once at `WARNING` on `evidattice.easy` when it has a destination. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
 - MCP inspection tools carry titles, read-only annotations and a description for every argument; the server instructions give the call order and state that no tool returns a verdict. Argument errors name the missing or accepted arguments, and startup refusals distinguish a missing file, a directory, a non-database file and a non-portable recording.
 - Command-line usage errors name the argument to fix without echoing values; every subcommand's `--help` documents each argument, the exit codes and one example. Gate text prints caveats only when they apply, prints each `UNKNOWN:` line once and shows `Expected:` and `Actual:` lines. The model-call detail view keeps the overview's call number. JSON output is unchanged.
+- Replace `docs/architecture.html` with a one-page static diagram of capture, the recording and the read side; `tests/test_docs_consistency.py` checks its names against the schema, the CLI, the readers and the MCP tools, and checks that `docs/testing.md` lists the modules `tools/ci.sh` runs.
+- Harden the earlier entries: the first integration note is logged once even when threads hit it together; gate text keeps the proxy-only caveat unless model and host coverage both passed; a failed extra read or a failure while wording a usage error can no longer replace the result with a traceback.
 
 ## 0.5.25
 
