@@ -14,104 +14,178 @@ from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
 
 
+_HELP = "See evidattice --help."
+_EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
+_VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
+                  "recording; 4 unknown.")
+_DATABASE = "Recording file, or a directory whose newest recording is selected and named on stderr."
+
+
+def _long_options(parser):
+    return sorted(option for action in parser._actions for option in action.option_strings
+                  if option.startswith("--") and option != "--help")
+
+
+def _usage_message(parser, message):
+    """Build a fixed-category message from this parser's own names; argument values are never echoed."""
+    actions = {argparse._get_action_name(action): action for action in parser._actions}
+    if message.startswith("the following arguments are required: "):
+        names = message.split(": ", 1)[1]
+        if names == "command":
+            return "A command is required. Commands: " + ", ".join(parser.command_names) + ". " + _HELP
+        return "Missing required argument: " + names + ". See " + parser.prog + " --help."
+    if message.startswith("one of the arguments ") and message.endswith(" is required"):
+        names = message[len("one of the arguments "):-len(" is required")]
+        return "One of these arguments is required: " + names + ". See " + parser.prog + " --help."
+    if message.startswith("argument "):
+        name = message[len("argument "):].split(": ", 1)[0]
+        rest = message[len("argument ") + len(name) + 2:]
+        action = actions.get(name)
+        if action is not None and rest.startswith("invalid choice"):
+            if name == "command":
+                return "Unknown command. Commands: " + ", ".join(parser.command_names) + ". " + _HELP
+            return ("Invalid choice for " + name + ". Choose from: " + ", ".join(map(str, action.choices))
+                    + ". See " + parser.prog + " --help.")
+        if action is not None and rest.startswith("not allowed with argument "):
+            other = rest[len("not allowed with argument "):]
+            if other in actions:
+                return "Use only one of: " + name + ", " + other + ". See " + parser.prog + " --help."
+        if action is not None:
+            return "Invalid or missing value for " + name + ". See " + parser.prog + " --help."
+    return "The command or its arguments are invalid; use evidattice --help for the supported syntax."
+
+
 class Parser(argparse.ArgumentParser):
+    command_names = ()
+
     def error(self, message):
         if self.prog == "evidattice gate":
             raise InspectionError("invalid_request", "invalid_cli", "Use evidattice gate FILE --expect model,host,mcp --min-answer-occurrences 1. A positive non-turn minimum is required; see evidattice gate --help.")
-        raise InspectionError("invalid_request", "invalid_cli", "The command or its arguments are invalid; use evidattice --help for the supported syntax.")
+        raise InspectionError("invalid_request", "invalid_cli", _usage_message(self, message))
 
 
 def _common(parser):
-    parser.add_argument("--max-output-bytes", type=int, default=65_536)
-    parser.add_argument("--no-content", action="store_true")
+    parser.add_argument("--max-output-bytes", type=int, default=65_536,
+                        help="Upper bound on the JSON result in UTF-8 bytes (1024 to 1048576; default 65536).")
+    parser.add_argument("--no-content", action="store_true", help="Do not return retained payload content.")
+
+
+def _timeout(parser):
+    parser.add_argument("--timeout", type=float, default=10.0,
+                        help="Deadline for the read in seconds (default 10; at most 30).")
 
 
 def _run_options(parser):
     _common(parser)
-    parser.add_argument("--run")
-    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
+    _timeout(parser)
 
 
 def _parser():
     parser = Parser(prog="evidattice", description="Inspect retained recording evidence as bounded JSON or opt-in text.")
     parser.add_argument("--version", action="version", version="evidattice " + __version__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
-    runs = commands.add_parser("runs", help="List recorded runs.")
-    runs.add_argument("database")
+    raw = argparse.RawDescriptionHelpFormatter
+
+    def add(name, summary, exits, example):
+        return commands.add_parser(name, help=summary, description=summary, formatter_class=raw,
+                                   epilog=exits + "\nExample: evidattice " + name + " " + example)
+
+    runs = add("runs", "List recorded runs.", _EXITS, "FILE")
+    runs.add_argument("database", help=_DATABASE)
     _common(runs)
-    runs.add_argument("--limit", type=int, default=50)
-    runs.add_argument("--cursor")
-    runs.add_argument("--timeout", type=float, default=10.0)
-    check = commands.add_parser("check", help="Check integrity and evidence availability.")
-    check.add_argument("database")
+    runs.add_argument("--limit", type=int, default=50, help="Maximum number of runs per page (1 to 200; default 50).")
+    runs.add_argument("--cursor", help="Continue from the next_cursor of a previous result.")
+    _timeout(runs)
+    check = add("check", "Check integrity and evidence availability; not a verdict on answers.", _VERDICT_EXITS,
+                "FILE --expect model,host,mcp")
+    check.add_argument("database", help=_DATABASE)
     _run_options(check)
-    check.add_argument("--expect")
-    turns = commands.add_parser("turns", help="Find recorded turns.")
-    turns.add_argument("database")
+    check.add_argument("--expect", help="Comma-separated boundaries that must be covered: model, host, mcp.")
+    turns = add("turns", "Find recorded turns.", _EXITS, "FILE --last --text")
+    turns.add_argument("database", help=_DATABASE)
     _run_options(turns)
-    turns.add_argument("--limit", type=int, default=50)
-    turns.add_argument("--cursor")
+    turns.add_argument("--limit", type=int, default=50, help="Maximum number of turns per page (1 to 200; default 50).")
+    turns.add_argument("--cursor", help="Continue from the next_cursor of a previous result of the same query.")
     turns.add_argument("--text", action="store_true", help="Render readable labels and machine IDs.")
     turns.add_argument("--last", action="store_true", help="Select the latest matching recorded turn.")
-    for name in ("condition-key", "host-outcome", "capture-state"):
-        turns.add_argument("--" + name)
-    for name in ("tool-error", "text-mismatch", "unattributed-operation", "forwarded-change"):
-        turns.add_argument("--" + name, choices=("true", "false"))
-    explain = commands.add_parser("explain", help="Explain one turn or model call.")
-    explain.add_argument("database")
+    for name, text in (("condition-key", "Only turns with this exact condition key."),
+                       ("host-outcome", "Only turns with this host outcome: returned, error or cancelled."),
+                       ("capture-state", "Only turns with this capture state: complete, partial or unknown.")):
+        turns.add_argument("--" + name, help=text)
+    for name, text in (("tool-error", "a tool, protocol, transport, timeout or local error"),
+                       ("text-mismatch", "a submitted answer whose text differs from its tool result"),
+                       ("unattributed-operation", "a tools/call with no recorded link to a model decision"),
+                       ("forwarded-change", "forwarded arguments that the host changed")):
+        turns.add_argument("--" + name, choices=("true", "false"),
+                           help="true keeps turns with " + text + "; false keeps turns without.")
+    explain = add("explain", "Explain one turn or model call.", _EXITS, "FILE --last --text")
+    explain.add_argument("database", help=_DATABASE)
     selection = explain.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--turn")
+    selection.add_argument("--turn", help="Turn ID from evidattice turns.")
     selection.add_argument("--last", action="store_true", help="Select the latest recorded turn in the selected run.")
-    explain.add_argument("--model-call")
-    explain.add_argument("--text", action="store_true")
+    explain.add_argument("--model-call", help="Model call ID from the turn overview; shows that call in detail.")
+    explain.add_argument("--text", action="store_true", help="Render a readable view instead of JSON.")
     _run_options(explain)
-    doctor = commands.add_parser("doctor", help="Describe bounded recorded gaps and likely corrective actions; not a PASS gate.")
-    doctor.add_argument("database")
+    doctor = add("doctor", "Describe bounded recorded gaps and likely corrective actions; not a PASS gate.", _EXITS,
+                 "FILE")
+    doctor.add_argument("database", help=_DATABASE)
     _run_options(doctor)
-    doctor.add_argument("--limit", type=int, default=50)
+    doctor.add_argument("--limit", type=int, default=50,
+                        help="Maximum number of events inspected and diagnostics shown (1 to 200; default 50).")
     doctor.add_argument("--json", action="store_true", help="Emit the separate mfr.diagnose/1 envelope.")
     selection = doctor.add_mutually_exclusive_group()
-    selection.add_argument("--turn")
-    selection.add_argument("--last", action="store_true")
-    payload = commands.add_parser("payload", help="Read explicitly requested retained content.")
-    payload.add_argument("database")
-    payload.add_argument("artifact_id")
-    payload.add_argument("--offset", type=int, default=0)
-    payload.add_argument("--max-bytes", type=int, default=4096)
+    selection.add_argument("--turn", help="Limit the report to this turn ID.")
+    selection.add_argument("--last", action="store_true", help="Limit the report to the latest recorded turn.")
+    payload = add("payload", "Read explicitly requested retained content.", _EXITS, "FILE ARTIFACT_ID")
+    payload.add_argument("database", help=_DATABASE)
+    payload.add_argument("artifact_id", help="Artifact ID, such as a payload_ref from evidattice explain.")
+    payload.add_argument("--offset", type=int, default=0, help="Byte offset into the retained text (default 0).")
+    payload.add_argument("--max-bytes", type=int, default=4096,
+                         help="Maximum number of UTF-8 bytes returned (4 to 65536; default 4096).")
     _run_options(payload)
-    graph = commands.add_parser("slice", help="Follow explicit submitted-input ancestry.")
-    graph.add_argument("database")
-    graph.add_argument("request_event_id")
-    graph.add_argument("--limit", type=int, default=1000)
-    graph.add_argument("--max-depth", type=int, default=12)
+    graph = add("slice", "Follow explicit submitted-input ancestry.", _EXITS, "FILE REQUEST_EVENT_ID")
+    graph.add_argument("database", help=_DATABASE)
+    graph.add_argument("request_event_id", help="Model request event ID from evidattice explain (request_event_ids).")
+    graph.add_argument("--limit", type=int, default=1000,
+                       help="Maximum number of records gathered (1 to 1000; default 1000).")
+    graph.add_argument("--max-depth", type=int, default=12,
+                       help="Maximum number of link steps followed back (0 to 12; default 12).")
     _run_options(graph)
-    query = commands.add_parser("sql", help="Run one explicit bounded SELECT or WITH query.")
-    query.add_argument("database")
-    query.add_argument("sql")
-    query.add_argument("--params")
-    query.add_argument("--limit", type=int, default=200)
-    query.add_argument("--timeout", type=float, default=10.0)
+    query = add("sql", "Run one explicit bounded SELECT or WITH query.", _EXITS, 'FILE "SELECT COUNT(*) FROM events"')
+    query.add_argument("database", help=_DATABASE)
+    query.add_argument("sql", help="One read-only SELECT or WITH statement.")
+    query.add_argument("--params", help="JSON array or object of bound parameters.")
+    query.add_argument("--limit", type=int, default=200, help="Maximum number of rows (1 to 1000; default 200).")
+    _timeout(query)
     _common(query)
     commands.add_parser("schema", help="Describe the installed inspection contract.")
-    copy = commands.add_parser("snapshot", help="Create one new portable local recording copy.")
-    copy.add_argument("database")
-    copy.add_argument("output")
-    copy.add_argument("--timeout", type=float, default=10.0)
-    gate = commands.add_parser("gate", help="Verify complete host evidence against explicit coverage and activity expectations.")
-    gate.add_argument("database")
-    gate.add_argument("--run")
+    copy = add("snapshot", "Create one new portable local recording copy.", _EXITS, "FILE OUTPUT")
+    copy.add_argument("database", help="Source recording file; it may still be open.")
+    copy.add_argument("output", help="New file to create; it must not exist.")
+    _timeout(copy)
+    gate = add("gate", "Verify complete host evidence against explicit coverage and activity expectations.",
+               _VERDICT_EXITS, "FILE --expect model,host,mcp --min-answer-occurrences 1 --text")
+    gate.add_argument("database", help=_DATABASE)
+    gate.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
     gate.add_argument("--text", action="store_true", help="Render the completed verdict, scope and bounded evidence witnesses.")
     gate.add_argument("--expect", required=True, help="Comma-separated boundaries, including model and host.")
     for name in ("turns", "model-requests", "model-responses", "decisions", "tool-calls", "answer-occurrences"):
-        gate.add_argument("--min-" + name, type=int)
-    gate.add_argument("--timeout", type=float, default=10.0)
-    gate.add_argument("--max-output-bytes", type=int, default=65_536)
-    mcp = commands.add_parser("mcp", help="Serve one stable portable recording through optional stdio MCP.")
-    mcp.add_argument("database")
+        gate.add_argument("--min-" + name, type=int,
+                          help="Require at least this many " + name.replace("-", " ") + ".")
+    _timeout(gate)
+    gate.add_argument("--max-output-bytes", type=int, default=65_536,
+                      help="Upper bound on the JSON result in UTF-8 bytes (1024 to 1048576; default 65536).")
+    mcp = add("mcp", "Serve one stable portable recording through optional stdio MCP.",
+              "Exit codes: 0 after the client disconnects; 1 the MCP extra is not installed; 3 the recording is "
+              "missing, not a database or not portable.", "FILE")
+    mcp.add_argument("database", help="One closed, portable recording file to serve.")
     mcp.add_argument("--allow-content", action="store_true", help="Enable explicit retained-payload reads; other tools still omit bodies.")
     commands.add_parser("proxy", help="Forward one stdio child with optional MCP-boundary recording.")
     commands.add_parser("demo", help="Generate synthetic recordings and commands to inspect them.")
+    parser.command_names = tuple(commands.choices)
+    parser.subcommands = commands.choices
     return parser
 
 
@@ -317,6 +391,17 @@ def exit_status(result):
     return 0
 
 
+def _call_numbers(args, result):
+    """Overview positions of a turn's model calls, so a detail view keeps the overview's labels."""
+    if args.command != "explain" or args.model_call is None or not result["ok"]:
+        return None
+    overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
+                               max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
+    if not overview["ok"]:
+        return None
+    return {call["model_call_id"]: index for index, call in enumerate(overview["data"]["calls"], 1)}
+
+
 def main():
     """Emit one result; expected errors never include arbitrary parser input."""
     arguments = sys.argv[1:]
@@ -326,13 +411,20 @@ def main():
         return proxy_main(arguments[1:])
     if arguments and arguments[0] == "demo":
         from .demo import main as demo_main
-        return demo_main(arguments[1:])
+        return demo_main(arguments[1:], prog="evidattice demo")
     operation = _operation(arguments[0] if arguments else None)
     args = None
     selected_path = None
     try:
         try:
-            args = _parser().parse_args(arguments)
+            parser = _parser()
+            args, extra = parser.parse_known_args(arguments)
+            if extra:
+                # List the selected command's own options; the unrecognized text is not echoed.
+                selected = parser.subcommands[args.command]
+                raise InspectionError("invalid_request", "invalid_cli",
+                                      "Unrecognized argument. " + selected.prog + " accepts: "
+                                      + ", ".join(_long_options(selected)) + ". See " + selected.prog + " --help.")
             if args.command == "mcp":
                 from ._mcp_inspect import serve
                 serve(args.database, allow_content=args.allow_content)
@@ -355,7 +447,8 @@ def main():
             result["format"] = DIAGNOSTIC_FORMAT
         as_text = args is not None and (getattr(args, "text", False) or (args.command == "doctor" and not args.json))
         if as_text:
-            sys.stdout.write(render(result, args.max_output_bytes, selected_path=selected_path))
+            sys.stdout.write(render(result, args.max_output_bytes, selected_path=selected_path,
+                                    call_numbers=_call_numbers(args, result)))
         else:
             serialized = encode(result).decode("utf-8")
             sys.stdout.write(serialized + "\n")

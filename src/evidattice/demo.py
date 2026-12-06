@@ -66,8 +66,8 @@ def _record(path, case):
         raise RuntimeError(f"Synthetic recording did not close portably: {closed.reason}")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("--output-dir", type=Path, help="Existing parent for a fresh recording directory.")
     args = parser.parse_args(argv)
     try:

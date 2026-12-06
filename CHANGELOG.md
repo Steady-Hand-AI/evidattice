@@ -6,6 +6,7 @@
 - Use directory destinations in the README proxy and recorder examples so a second launch records again; show `strict=True` and state the supported model path and verdict limits.
 - `AgentRecorder` logs the first integration note for each reason once at `WARNING` on `evidattice.easy` when it has a destination. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
 - MCP inspection tools carry titles, read-only annotations and a description for every argument; the server instructions give the call order and state that no tool returns a verdict. Argument errors name the missing or accepted arguments, and startup refusals distinguish a missing file, a directory, a non-database file and a non-portable recording.
+- Command-line usage errors name the argument to fix without echoing values; every subcommand's `--help` documents each argument, the exit codes and one example. Gate text prints caveats only when they apply, prints each `UNKNOWN:` line once and shows `Expected:` and `Actual:` lines. The model-call detail view keeps the overview's call number. JSON output is unchanged.
 
 ## 0.5.25
 

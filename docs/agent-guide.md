@@ -32,6 +32,7 @@ Readers print one JSON object with these keys: `format`, `operation`, `ok`, `sco
 - `ok` only says the read completed. The verdict is `data.status` (`pass`, `fail` or `unknown`) of `gate`.
 - A non-empty `unknowns` or `cutoffs`, or `has_more: true`, means the view is incomplete.
 - `turns`, `explain` and `gate` accept `--text` for a short human view. `doctor` prints text unless given `--json`.
+- A usage error exits 1 and `error.message` names the argument to fix. Every subcommand's `--help` lists its arguments, exit codes and one example.
 
 ## Get the verdict
 

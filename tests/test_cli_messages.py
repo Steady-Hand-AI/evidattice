@@ -1,0 +1,238 @@
+"""Acceptance: command-line errors, help and gate text tell the reader what to do.
+
+Reviewer-prepared checks. Every command runs in a child of this interpreter
+against the packaged synthetic demo, and only public output is asserted.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+import pytest
+from pytest_check import check
+
+import evidattice
+
+if sys.flags.optimize:
+    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
+
+VALUE_SENTINEL = "VALUE_SENTINEL_5e1f"
+TYPO_SENTINEL = "--zz-typo-sentinel-77b3"
+GATE = ["--expect", "model,host,mcp", "--min-answer-occurrences", "1"]
+HELP_COMMANDS = ("runs", "check", "turns", "explain", "doctor", "payload", "slice", "sql", "snapshot", "gate", "mcp")
+ENVELOPE_KEYS = {"format", "operation", "ok", "scope", "data", "unknowns", "cutoffs", "diagnostics_omitted",
+                 "error", "untrusted_content"}
+ACTIVITY = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
+
+
+def cli(arguments, cwd, module="evidattice"):
+    environment = {**os.environ, "COLUMNS": "200"}
+    return subprocess.run([sys.executable, "-I", "-B", "-m", module, *map(str, arguments)], cwd=cwd, env=environment,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+
+@pytest.fixture(scope="module")
+def demo(tmp_path_factory):
+    parent = tmp_path_factory.mktemp("cli-messages-demo")
+    origin = subprocess.run([sys.executable, "-I", "-B", "-c", "import evidattice; print(evidattice.__file__)"],
+                            cwd=parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert origin.stdout.strip() == evidattice.__file__, "Child commands must load the same installed package."
+    made = cli(["--output-dir", parent], parent, module="evidattice.demo")
+    assert made.returncode == 0, made.stderr
+    folders = sorted(parent.glob("evidattice-demo-*"))
+    assert len(folders) == 1
+    return folders[0]
+
+
+def usage_error(arguments, cwd):
+    result = cli(arguments, cwd)
+    envelope = json.loads(result.stdout)
+    check.equal(result.returncode, 1, msg=f"{arguments}: a usage error exits 1.")
+    check.equal(result.stderr, "", msg=f"{arguments}: the error is the JSON on stdout, not stderr text.")
+    check.is_true(envelope["ok"] is False, msg=f"{arguments}: the envelope reports failure.")
+    check.equal((envelope["error"]["code"], envelope["error"]["reason"]), ("invalid_request", "invalid_cli"),
+                msg=f"{arguments}: the error code and reason are unchanged.")
+    for sentinel in (VALUE_SENTINEL, TYPO_SENTINEL):
+        check.is_false(sentinel in result.stdout, msg=f"{arguments}: caller-supplied text is not echoed.")
+    return envelope["error"]["message"]
+
+
+def argument_entries(help_text):
+    """(invocation, description) for each entry of the argument sections of argparse help."""
+    entries, current, inside = [], None, False
+    for line in help_text.splitlines():
+        if re.match(r"^(positional arguments|options|optional arguments):$", line):
+            inside, current = True, None
+            continue
+        if inside and line and not line.startswith(" "):
+            inside = False
+        if not inside or not line.strip():
+            continue
+        if re.match(r"^  \S", line):
+            parts = re.split(r"\s{2,}", line.strip(), maxsplit=1)
+            current = [parts[0], parts[1] if len(parts) > 1 else ""]
+            entries.append(current)
+        elif current is not None:
+            current[1] = (current[1] + " " + line.strip()).strip()
+    return [tuple(entry) for entry in entries]
+
+
+def undocumented(help_text):
+    return [invocation for invocation, description in argument_entries(help_text)
+            if not invocation.startswith("-h") and len(description.split()) < 2]
+
+
+def test_control_help_parser_finds_entries_without_a_description():
+    """Sensitivity control for the help check."""
+    sample = ("usage: tool [-h] [--limit LIMIT] [--very-long-option VERY_LONG_OPTION] [--bare BARE] file\n\n"
+              "positional arguments:\n  file\n\noptions:\n"
+              "  -h, --help            show this help message and exit\n"
+              "  --limit LIMIT         Maximum number of items.\n"
+              "  --very-long-option VERY_LONG_OPTION\n"
+              "                        Described on the next line.\n"
+              "  --bare BARE\n\nExit codes: 0 success.\n")
+    assert undocumented(sample) == ["file", "--bare BARE"]
+
+
+def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
+    """AR-CLI-01: a wrong command line says which argument to fix."""
+    recording = demo / "mutated.sqlite"
+    message = usage_error(["turns"], tmp_path)
+    check.is_true("database" in message, msg="A missing recording argument is named.")
+
+    message = usage_error(["turns", recording, "--limit", VALUE_SENTINEL], tmp_path)
+    check.is_true("--limit" in message, msg="An invalid value names its option.")
+
+    message = usage_error(["turns", recording, TYPO_SENTINEL, "5"], tmp_path)
+    check.is_true("unrecognized" in message.lower() or "unknown" in message.lower(),
+                  msg="An option that does not exist is reported as unrecognized.")
+    check.is_true("--limit" in message and "--last" in message,
+                  msg="The message lists the options the command accepts.")
+
+    message = usage_error(["explain", recording], tmp_path)
+    check.is_true("--turn" in message and "--last" in message, msg="A missing selection names both alternatives.")
+
+    message = usage_error(["turns", recording, "--tool-error", VALUE_SENTINEL], tmp_path)
+    check.is_true("--tool-error" in message and "true" in message and "false" in message,
+                  msg="An invalid choice names its option and the valid choices.")
+
+    for arguments in ([], [VALUE_SENTINEL]):
+        message = usage_error(arguments, tmp_path)
+        check.is_true("gate" in message and "runs" in message and "turns" in message,
+                      msg="A missing or unknown command lists the commands.")
+
+    message = usage_error(["gate", recording], tmp_path)
+    check.is_true("--min-answer-occurrences 1" in message and "--expect" in message,
+                  msg="The gate keeps its own complete usage message.")
+
+
+def test_every_option_has_help_and_each_command_states_exit_codes_and_an_example(demo, tmp_path):
+    """AR-CLI-02: help alone is enough to use each command."""
+    for command in HELP_COMMANDS + ("demo",):
+        result = cli([command, "--help"], tmp_path)
+        check.equal(result.returncode, 0, msg=f"{command} --help exits 0.")
+        check.equal(undocumented(result.stdout), [], msg=f"{command}: every argument has help text.")
+    for command in HELP_COMMANDS:
+        text = cli([command, "--help"], tmp_path).stdout
+        codes = next((line for line in text.splitlines() if line.strip().startswith("Exit codes:")), "")
+        expected = {"0", "1", "3"} | ({"2", "4"} if command in ("gate", "check") else set())
+        check.is_true(expected <= set(re.findall(r"\b\d+\b", codes)),
+                      msg=f"{command}: help has an 'Exit codes:' line listing {sorted(expected)}.")
+        check.is_true(any(line.strip().startswith("Example: evidattice " + command) for line in text.splitlines()),
+                      msg=f"{command}: help has an 'Example: evidattice {command} ...' line.")
+
+
+def test_every_help_example_runs_as_written(demo, tmp_path):
+    """AR-CLI-02: the example in each command's help succeeds on a real recording."""
+    recording = demo / "faithful.sqlite"
+    overview = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]
+    call = overview["calls"][0]
+    detail = json.loads(cli(["explain", recording, "--last", "--model-call", call["model_call_id"]],
+                            tmp_path).stdout)["data"]["detail"]
+    placeholders = {
+        "FILE": str(recording),
+        "OUTPUT": str(tmp_path / "snapshot-copy.sqlite"),
+        "REQUEST_EVENT_ID": call["request_event_ids"][0],
+        "ARTIFACT_ID": next(event["payload_ref"] for event in detail["events"] if event.get("payload_ref")),
+    }
+    for command in HELP_COMMANDS:
+        if command == "mcp":  # a server that waits for a client; its example is checked for presence only
+            continue
+        text = cli([command, "--help"], tmp_path).stdout
+        examples = [line.strip()[len("Example: "):] for line in text.splitlines()
+                    if line.strip().startswith("Example: evidattice " + command)]
+        assert examples, f"{command}: no example to run."
+        arguments = [placeholders.get(token, token) for token in shlex.split(examples[0])[1:]]
+        result = cli(arguments, tmp_path)
+        check.equal(result.returncode, 0, msg=f"{command}: the help example exits 0: {examples[0]}")
+
+
+def test_demo_help_names_its_own_command(tmp_path):
+    """AR-CLI-03."""
+    first = cli(["demo", "--help"], tmp_path).stdout.splitlines()[0]
+    check.is_true(first.startswith("usage: evidattice demo"), msg="demo --help shows 'usage: evidattice demo'.")
+
+
+def test_gate_text_prints_caveats_only_when_they_apply(demo, tmp_path):
+    """AR-CLI-04: a clean pass carries no warning text; real caveats stay."""
+    faithful = cli(["gate", demo / "faithful.sqlite", *GATE, "--text"], tmp_path).stdout
+    check.is_true(faithful.startswith("VERDICT: PASS"), msg="The faithful demo passes.")
+    check.is_false("not verified" in faithful, msg="A pass with no excluded local answer has no forwarding caveat.")
+    check.is_false("MCP-only proxy evidence" in faithful,
+                   msg="A recording with model and host producers has no proxy-only caveat.")
+
+    mixed = cli(["gate", demo / "mixed.sqlite", *GATE, "--answers", "mcp", "--text"], tmp_path).stdout
+    check.is_true(mixed.startswith("VERDICT: PASS"), msg="The mixed demo passes with explicit MCP scope.")
+    check.is_true("local forwarding is not verified" in mixed,
+                  msg="An excluded local answer keeps the forwarding caveat.")
+
+    recordings = tmp_path / "proxy-only"
+    recordings.mkdir()
+    launched = cli(["proxy", "--record", str(recordings) + "/", "--require-recording", "--",
+                    sys.executable, "-I", "-c", "pass"], tmp_path)
+    assert launched.returncode == 0, launched.stderr
+    proxy_only = cli(["gate", next(recordings.glob("*.sqlite")), "--expect", "model,host,mcp",
+                      "--min-tool-calls", "1", "--text"], tmp_path)
+    check.equal(proxy_only.returncode, 2, msg="A proxy-only recording fails the host gate.")
+    check.is_true("MCP-only proxy evidence cannot establish this verdict" in proxy_only.stdout,
+                  msg="A recording without model and host producers keeps the proxy-only caveat.")
+
+
+def test_gate_text_prints_each_unknown_once_and_shows_expected_and_actual(demo, tmp_path):
+    """AR-CLI-04: no repeated lines; the reader sees what was required and what was found."""
+    for name, extra in (("incomplete.sqlite", []), ("mixed.sqlite", ["--answers", "mcp"])):
+        text = cli(["gate", demo / name, *GATE, *extra, "--text"], tmp_path).stdout
+        unknown = [line for line in text.splitlines() if line.startswith("UNKNOWN:")]
+        check.is_true(bool(unknown), msg=f"{name}: the unknown evidence is still reported.")
+        check.equal(len(unknown), len(set(unknown)), msg=f"{name}: each UNKNOWN line is printed once.")
+
+    arguments = ["gate", demo / "faithful.sqlite", *GATE]
+    envelope = json.loads(cli(arguments, tmp_path).stdout)
+    check.equal(set(envelope), ENVELOPE_KEYS, msg="The JSON envelope keys are unchanged.")
+    lines = cli([*arguments, "--text"], tmp_path).stdout.splitlines()
+    expected = next((line for line in lines if line.startswith("Expected:")), "")
+    actual = next((line for line in lines if line.startswith("Actual:")), "")
+    check.is_true(all(boundary in expected for boundary in ("model", "host", "mcp"))
+                  and "answer_occurrences=1" in expected,
+                  msg="An 'Expected:' line shows the required boundaries and minima.")
+    for name in ACTIVITY:
+        value = envelope["data"]["actual_activity"][name]
+        assert type(value) is int
+        check.is_true(re.search(rf"\b{name}={value}\b", actual) is not None,
+                      msg=f"An 'Actual:' line shows {name}={value} from the same evaluation.")
+
+
+def test_model_call_detail_keeps_its_label_and_drops_the_stale_hint(demo, tmp_path):
+    """AR-CLI-05: the second call is still called 2 in its own detail view."""
+    recording = demo / "mutated.sqlite"
+    calls = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]["calls"]
+    second = calls[1]["model_call_id"]
+    overview = cli(["explain", recording, "--last", "--text"], tmp_path).stdout
+    assert f'Model call 2 "{second}"' in overview, "The overview labels the second call as 2."
+    detail = cli(["explain", recording, "--last", "--model-call", second, "--text"], tmp_path).stdout
+    check.is_true(f'Model call 2 "{second}"' in detail, msg="The detail view keeps the overview's label for the call.")
+    check.is_false("Use --model-call ID for call detail" in detail,
+                   msg="The detail view does not tell the reader to request the detail it is showing.")

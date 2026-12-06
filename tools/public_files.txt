@@ -145,6 +145,7 @@ tests/test_agent_guide.py
 tests/test_async_shutdown.py
 tests/test_bindings.py
 tests/test_capture_values.py
+tests/test_cli_messages.py
 tests/test_comparisons.py
 tests/test_contract.py
 tests/test_core.py

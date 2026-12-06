@@ -9,15 +9,22 @@ def _label(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def render(result, max_output_bytes=65536, *, selected_path=None):
+def _activity(counts):
+    return " ".join(name + "=" + str(value) for name, value in counts.items())
+
+
+def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=None):
     lines = []
     if result["ok"] and result["operation"] == "gate":
         data = result["data"]
         lines.extend(["VERDICT: " + data["status"].upper(),
                       "Answer comparison scope: " + data["expectations"]["answers"],
                       "Excluded local answer occurrences (including replay): " + str(data["excluded_count"]) +
-                      "; local forwarding is not verified.",
-                      "Evaluation complete: " + str(data["evaluation_complete"]).lower()])
+                      ("; local forwarding is not verified." if data["excluded_count"] else ""),
+                      "Evaluation complete: " + str(data["evaluation_complete"]).lower(),
+                      "Expected: boundaries " + ",".join(data["expectations"]["boundaries"]) + "; minimum "
+                      + (_activity(data["expectations"]["min_activity"]) or "none"),
+                      "Actual: " + _activity(data["actual_activity"])])
     if selected_path is not None:
         lines.append("Selected recording: " + _label(str(selected_path)))
     if not result["ok"]:
@@ -28,7 +35,9 @@ def render(result, max_output_bytes=65536, *, selected_path=None):
         data = result["data"]
         lines.append("Run " + _label(result["scope"].get("run_id")))
         if result["operation"] == "gate":
-            lines.append("Host policy requires model and host coverage; MCP-only proxy evidence cannot establish this verdict.")
+            if any(item["id"] in ("coverage.model", "coverage.host") and item["status"] != "pass"
+                   for item in data["items"]):
+                lines.append("Host policy requires model and host coverage; MCP-only proxy evidence cannot establish this verdict.")
             for answer in data["answer_witnesses"]:
                 ids = answer["ids"]
                 lines.append("Answer decision " + _label(ids["source_event_id"]) +
@@ -101,7 +110,10 @@ def render(result, max_output_bytes=65536, *, selected_path=None):
             lines.append("Turn " + _label(data["turn"]["turn_id"]) + "  capture=" + _label(data["turn"]["capture_state"]))
             lines.append("Counts " + _label(data["counts"]) + "  Flags " + _label(data["flags"]))
             for index, call in enumerate(data["calls"], 1):
-                lines.append("Model call " + str(index) + " " + _label(call["model_call_id"]) + "  complete=" + _label(call["complete"]))
+                # A detail view holds one call; label it with its overview position when that is known.
+                number = index if data["detail"] is None else (call_numbers or {}).get(call["model_call_id"])
+                lines.append("Model call " + ("" if number is None else str(number) + " ") + _label(call["model_call_id"])
+                             + "  complete=" + _label(call["complete"]))
             detail = data["detail"]
             if detail is not None:
                 for event in detail["events"]:
@@ -113,9 +125,14 @@ def render(result, max_output_bytes=65536, *, selected_path=None):
                         lines.append("    No MCP result to compare (expected for this validated local origin).")
                 for link in detail["links"]:
                     lines.append("  " + _label(link["relation"]) + " " + _label(link["source_event_id"]) + " -> " + _label(link["target_event_id"]))
-            lines.append("Use --model-call ID for call detail; doctor --turn ID explains recorded gaps and preparation.")
+            lines.append(("Use --model-call ID for call detail; doctor" if detail is None else "doctor")
+                         + " --turn ID explains recorded gaps and preparation.")
+        shown = set()
         for item in result["unknowns"]:
-            lines.append("UNKNOWN: " + _label(item["code"]) + " " + _label(item["ids"]))
+            line = "UNKNOWN: " + _label(item["code"]) + " " + _label(item["ids"])
+            if line not in shown:  # the JSON keeps every entry; text prints each distinct one once
+                shown.add(line)
+                lines.append(line)
         for item in result["cutoffs"]:
             lines.append("CUTOFF: " + _label(item["code"]) + " at " + _label(item["path"]))
         if any(result["diagnostics_omitted"].values()):
