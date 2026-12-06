@@ -75,7 +75,7 @@ Start an `AgentRecorder` in the worker, create one conversation handle, and wrap
 ```python
 from evidattice.easy import AgentRecorder
 
-rec = AgentRecorder("new-recording.sqlite", capture="metadata")
+rec = AgentRecorder("recordings/", capture="metadata")
 rec.start()
 conversation = rec.conversation("chat-123")
 tools = rec.mcp(native_session, kind="session")
@@ -96,6 +96,10 @@ finally:
 
 This is an attachment fragment: `native_session`, model calls, parsing, messages and result formatting belong to the application. The [complete guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/easy-integration.md) covers startup/close checks, native OpenAI, replay keys, selected retry attempts, parallel tools, prepared messages, local calls and consumed streams. It also explains limits, health and fresh-path recovery. `path=None` disables recording; construction alone starts no writer. Declare `all_model_calls_recorded=True` only when your host actually promises that coverage.
 
+The destination above ends with `/`, so each start writes a new file in that directory; a fixed file name raises `FileExistsError` when the process starts again. While integrating, pass `strict=True` so wiring mistakes raise. In normal mode the host keeps running and the mistakes are listed in `rec.diagnostics`.
+
+Support and limits: the facade's native model path is the async OpenAI Chat Completions client; the synchronous client is not supported. Other providers use the manual calls shown above (`call.done(response)`), which do not record streaming; [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/integrations.md) describes the lower-level any-llm/Ollama adapter. Only `evidattice gate` gives a verdict: `check` and `doctor` exit 0 on a recording that fails the gate. A host whose tools are all local reaches UNKNOWN, not PASS. The [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-guide.md) puts the commands, exit codes, JSON fields and MCP call order on one page.
+
 An answer binds the invocation your host selected, including unavailable capture. The library handles receipts, event IDs and insertion annotations. It never substitutes an earlier successful retry, guesses provenance from equal text, or changes native execution because capture is full. The [model → tool → model walkthrough](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/tool_roundtrip.md) remains a complete lower-level SDK-backed example.
 
 The installed `evidattice` command and `python -m evidattice` share the same readers. Existing commands retain JSON defaults; `turns --text` and `explain --text` add readable labels and IDs, and `doctor --json` exposes the separate diagnostic envelope. `--last` selects a recorded turn; files with multiple runs require `--run`. See the [inspection contract](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/inspection.md) for bounds, preparation explanations and exit codes.
@@ -107,10 +111,10 @@ The [complete OpenAI and MCP host example](https://github.com/Steady-Hand-AI/evi
 For a host whose MCP server launch command you can edit, use the installed recording bridge:
 
 ```text
-evidattice proxy --record /absolute/path/to/new-recording.sqlite -- SERVER_COMMAND ARGUMENT...
+evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUMENT...
 ```
 
-One client connects to one child server. Native bytes keep their order; capture observes supported `tools/list` and `tools/call` exchanges without retrying native calls. Recording defaults to metadata; `--capture content` opts into retained bodies, and omitting `--record` forwards without a database. Keep stderr separate from protocol stdout and use a fresh recording path.
+One client connects to one child server. Native bytes keep their order; capture observes supported `tools/list` and `tools/call` exchanges without retrying native calls. Recording defaults to metadata; `--capture content` opts into retained bodies, and omitting `--record` forwards without a database. Keep stderr separate from protocol stdout. The destination above ends with `/`: a host starts this command on every launch, and a directory gives each launch a new file. An explicit file records only the first launch; later launches keep forwarding and report `recording_unavailable` on stderr. Add `--require-recording` to refuse startup instead.
 
 This records the MCP boundary only: no model choices, host turns or prepared-answer relationships are invented. Use `evidattice check recording.sqlite --expect mcp` and the [proxy walkthrough](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/proxy.md) for the deterministic source-shipped peer, public operation/payload queries and real MCP inspection. The existing host evidence gate is not a passing check for an MCP-only recording. The bridge requires POSIX pipes; capture loss is visible on stderr and does not repair or conceal native transport failure.
 
@@ -228,6 +232,7 @@ The manual [release workflow](https://github.com/Steady-Hand-AI/evidattice/blob/
 
 | Resource | Purpose |
 |---|---|
+| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-guide.md) | Commands, exit codes, JSON fields, MCP call order and host configuration on one page |
 | [Agent investigation workflow](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-workflow.md) | Resolve a recording, preserve evidence policy and cite actual IDs |
 | [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/easy-integration.md) | Concepts, host attachment, replay/retries, diagnostics and operations |
 | [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.md) / [HTML map](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.html) | Current modules, data flow and invariants |

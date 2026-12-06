@@ -2,6 +2,8 @@
 
 Use this workflow with the [synthetic demo](../README.md#install-and-record) or an application recording. The demo labels its data as synthetic controlled observations; diagnose the seeded fault, rather than inventing an application bug or fix. Evidence fidelity and application correctness are separate questions.
 
+The [agent guide](agent-guide.md) lists the commands, exit codes, JSON fields and MCP tool order on one page; this workflow explains the policy behind them.
+
 If you launched through uvx, keep the printed `uvx --from ... evidattice` prefix for every follow-up. Otherwise use the installed `evidattice` command.
 
 ## Select one file and run
