@@ -131,7 +131,8 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
         shown = set()
         for item in result["unknowns"]:
             line = "UNKNOWN: " + _label(item["code"]) + " " + _label(item["ids"])
-            if line not in shown:  # the JSON keeps every entry; text prints each distinct one once
+            # Gate text prints each distinct line once; other views keep every entry, like the JSON.
+            if result["operation"] != "gate" or line not in shown:
                 shown.add(line)
                 lines.append(line)
         for item in result["cutoffs"]:

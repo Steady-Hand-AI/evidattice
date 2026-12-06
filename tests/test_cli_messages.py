@@ -244,3 +244,21 @@ def test_no_arguments_prints_where_to_start(tmp_path):
     for expected in ("evidattice demo", "evidattice gate FILE", "evidattice mcp FILE", "--help"):
         assert expected in result.stdout, expected
 
+
+def test_usage_error_is_json_even_where_the_command_prints_text(demo, tmp_path):
+    for arguments in (["doctor", demo / "faithful.sqlite", VALUE_SENTINEL], ["turns", demo / "faithful.sqlite", "--text", VALUE_SENTINEL]):
+        result = cli(arguments, tmp_path)
+        error = json.loads(result.stdout)["error"]
+        assert result.returncode == 1 and (error["code"], error["reason"]) == ("invalid_request", "invalid_cli")
+        assert "accepts" in error["message"] and VALUE_SENTINEL not in result.stdout
+
+
+def test_only_gate_text_collapses_repeated_unknown_lines(demo, tmp_path):
+    recording = demo / "mixed.sqlite"
+    envelope = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)
+    text = cli(["explain", recording, "--last", "--text"], tmp_path).stdout
+    assert len([line for line in text.splitlines() if line.startswith("UNKNOWN:")]) == len(envelope["unknowns"])
+    gate = cli(["gate", recording, "--text"], tmp_path).stdout
+    unknown = [line for line in gate.splitlines() if line.startswith("UNKNOWN:")]
+    assert len(unknown) == len(set(unknown))
+

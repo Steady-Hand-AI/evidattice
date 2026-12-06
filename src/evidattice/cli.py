@@ -466,6 +466,7 @@ def main():
                 # List the selected command's own options; the unrecognized text is not echoed.
                 selected = parser.subcommands[args.command]
                 options = _long_options(selected)
+                args = None  # a usage error is reported as JSON, exactly as when parsing itself fails
                 raise InspectionError("invalid_request", "invalid_cli",
                                       "Unrecognized argument. " + selected.prog
                                       + (" accepts: " + ", ".join(options) if options else " takes no options")
