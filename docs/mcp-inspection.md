@@ -1,6 +1,6 @@
 # MCP inspection server
 
-`evidattice mcp FILE` serves one closed recording to an MCP client over stdio, read-only, with the same bounded readers as the CLI. Server name: `evidattice-inspection`. Needs `pip install 'evidattice[mcp]==0.5.25'`.
+`evidattice mcp FILE` serves one closed recording to an MCP client over stdio, read-only, with the same bounded readers as the CLI. Server name: `evidattice-inspection`. Needs the `mcp` extra: `python -m pip install './evidattice[mcp]'` from a checkout.
 
 ```json
 {"mcpServers": {"evidattice-inspection": {"command": "evidattice", "args": ["mcp", "/absolute/path/to/recording.sqlite"]}}}

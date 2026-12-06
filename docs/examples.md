@@ -3,8 +3,8 @@
 The examples are in `examples/` in the source tree and the source distribution, not in the wheel. They use deterministic local peers: no credentials, no network service.
 
 ```sh
-python -m pip install 'evidattice[openai-chat,mcp]==0.5.25' 'httpx2>=2.15.1' 'mcp-types>=2.3.0'
-git clone --depth 1 --branch 0.5.25 https://github.com/Steady-Hand-AI/evidattice.git
+git clone --depth 1 https://github.com/Steady-Hand-AI/evidattice.git
+python -m pip install './evidattice[openai-chat,mcp]' 'httpx2>=2.15.1' 'mcp-types>=2.3.0'
 python evidattice/examples/tool_roundtrip.py --output run.sqlite
 ```
 

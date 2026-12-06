@@ -64,7 +64,7 @@ with conversation.turn(user_input):
 
 ## Native OpenAI Chat
 
-Needs `evidattice[openai-chat]==0.5.25` and the async client.
+Needs the `openai-chat` extra and the async client.
 
 ```python
 with conversation.model_call(payload, create=client.chat.completions.create) as call:
@@ -131,7 +131,7 @@ with conversation.model_call({"messages": messages}, message_keys=message_keys) 
 ## Complete SDK-free host example
 
 ```sh
-python -m pip install evidattice==0.5.25
+python -m pip install ./evidattice   # a checkout, as in the README
 python - run.sqlite <<'PYTHON'
 import sys
 from evidattice.easy import AgentRecorder

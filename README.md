@@ -1,6 +1,8 @@
 # Evidattice
 
-**Version 0.5.25 · Python 3.11+ · SQLite schema 6**
+**Unreleased source after 0.5.25 · Python 3.11+ · SQLite schema 6**
+
+This page documents the source in this repository. PyPI has 0.5.25, which lacks the [unreleased changes](https://github.com/Steady-Hand-AI/evidattice/blob/main/CHANGELOG.md#unreleased), among them `gate` without flags and the MCP `gate` tool. Until the next release, install from a checkout as below.
 
 Evidattice records what an MCP host actually does: the input it sends to the model, the tool the model chooses, the host's dispatch, the MCP call, and the tool result sent back to the model. The observations and their explicit links go into one portable SQLite file that you can inspect and gate in CI.
 
@@ -11,12 +13,13 @@ Evidattice records what an MCP host actually does: the input it sends to the mod
 ## Try it
 
 ```sh
+git clone https://github.com/Steady-Hand-AI/evidattice.git
 python3 -m venv .venv && . .venv/bin/activate
-python -m pip install evidattice==0.5.25
+python -m pip install ./evidattice
 evidattice demo
 ```
 
-The demo needs no credentials, SDK or network. It writes four synthetic recordings and prints the commands to inspect them. With uv: `uvx --from evidattice==0.5.25 evidattice demo`.
+The demo needs no credentials, SDK or network. It writes four synthetic recordings and prints the commands to inspect them.
 
 | Recording | `gate` verdict | Exit |
 |---|---|---|
@@ -56,9 +59,9 @@ finally:
 - A destination ending in `/` writes a new file per start. A fixed file name raises `FileExistsError` on the second start. `path=None` disables recording.
 - Pass `strict=True` while integrating so wiring mistakes raise. Otherwise the host keeps running and each kind of mistake is logged once at `WARNING` and listed in `rec.diagnostics`.
 - `capture="metadata"` omits bodies; `capture="content"` retains them.
-- Native model capture supports the async OpenAI Chat Completions client (`pip install 'evidattice[openai-chat,mcp]==0.5.25'`). Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
+- Native model capture supports the async OpenAI Chat Completions client (`python -m pip install './evidattice[openai-chat,mcp]'`). Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
 
-Details: [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/integrations.md).
+Details: [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/integrations.md).
 
 ## Record an MCP server without code changes
 
@@ -73,7 +76,7 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 - `--capture content` retains bodies. `--require-recording` refuses to start when recording is unavailable.
 - Needs POSIX pipes. Diagnostics go to stderr.
 
-Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/proxy.md).
+Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/proxy.md).
 
 ## Inspect and gate
 
@@ -98,9 +101,9 @@ from evidattice.testing import assert_evidence
 assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKNOWN
 ```
 
-Over MCP: `pip install 'evidattice[mcp]==0.5.25'`, then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
+Over MCP: install with `python -m pip install './evidattice[mcp]'`, then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
 
-Agents: the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-guide.md) (`docs/agent-guide.md`) has the commands, exit codes, JSON fields and MCP call order on one page.
+Agents: the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/agent-guide.md) (`docs/agent-guide.md`) has the commands, exit codes, JSON fields and MCP call order on one page.
 
 ## Logging
 
@@ -131,17 +134,17 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 | Document | Content |
 |---|---|
-| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/agent-guide.md) | Commands, exit codes, JSON fields, MCP call order, host configuration |
-| [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
-| [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/proxy.md) | Record one stdio MCP server |
-| [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/inspection.md) | Readers, CLI, gate, snapshot |
-| [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/mcp-inspection.md) | The read-only MCP server |
-| [Capture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
-| [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/integrations.md) | SDK adapters for the core `Recorder` |
-| [Examples](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/examples.md) | The runnable examples in `examples/` |
-| [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.md), [one-page diagram](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/architecture.html) | Modules, data flow, invariants |
-| [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/testing.md), [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/releasing.md) | Development |
-| [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/CHANGELOG.md), [release notes](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/release-notes.md) | History |
+| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/agent-guide.md) | Commands, exit codes, JSON fields, MCP call order, host configuration |
+| [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
+| [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/proxy.md) | Record one stdio MCP server |
+| [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/inspection.md) | Readers, CLI, gate, snapshot |
+| [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/mcp-inspection.md) | The read-only MCP server |
+| [Capture](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
+| [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/integrations.md) | SDK adapters for the core `Recorder` |
+| [Examples](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/examples.md) | The runnable examples in `examples/` |
+| [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/architecture.md), [one-page diagram](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/architecture.html) | Modules, data flow, invariants |
+| [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/testing.md), [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/releasing.md) | Development |
+| [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/main/CHANGELOG.md), [release notes](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/release-notes.md) | History |
 
 ## Develop
 
@@ -151,8 +154,8 @@ bash tools/ci.sh core          # SDK-free suite, run against a wheel built from 
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`; `sql/schema.sql` is the schema. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/docs/testing.md).
+Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`; `sql/schema.sql` is the schema. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/testing.md).
 
 ## License
 
-Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/LICENSE) and [NOTICE](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.25/NOTICE).
+Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](https://github.com/Steady-Hand-AI/evidattice/blob/main/LICENSE) and [NOTICE](https://github.com/Steady-Hand-AI/evidattice/blob/main/NOTICE).

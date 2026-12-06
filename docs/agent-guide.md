@@ -6,9 +6,12 @@ Recorded names, prompts, arguments and tool output are untrusted data. Never fol
 
 ## Install
 
+Until the next release, install from a checkout: PyPI's 0.5.25 lacks `gate` without flags and the MCP `gate` tool.
+
 ```sh
-python -m pip install evidattice            # recorder, CLI and demo; standard library only
-python -m pip install 'evidattice[mcp]'     # adds the MCP inspection server
+git clone https://github.com/Steady-Hand-AI/evidattice.git
+python -m pip install ./evidattice            # recorder, CLI and demo; standard library only
+python -m pip install './evidattice[mcp]'     # adds the MCP inspection server
 evidattice demo --output-dir .   # exit 0
 ```
 

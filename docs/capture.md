@@ -1,6 +1,6 @@
 # Capture API
 
-The core, SDK-free recording API (package 0.5.25, schema 6). Most hosts should use [`AgentRecorder`](easy-integration.md); SDK adapters are in [Integrations](integrations.md).
+The core, SDK-free recording API (schema 6). Most hosts should use [`AgentRecorder`](easy-integration.md); SDK adapters are in [Integrations](integrations.md).
 
 ```text
 from evidattice import Recorder, RecorderError, MISSING

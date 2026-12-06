@@ -1,6 +1,6 @@
 # Inspection
 
-Read-only readers for a recording, as a Python module and as the `evidattice` CLI (package 0.5.25, schema 6, formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
+Read-only readers for a recording, as a Python module and as the `evidattice` CLI (schema 6, formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
 
 ```sh
 evidattice gate FILE --text                           # the verdict
