@@ -7,10 +7,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import inspect
 import json
+import logging
 import os
 import weakref
 
 from . import MISSING, Recorder
+from ._logging import emit
 from ._recording_path import recording_path
 from .integrations._common import (EvidenceBase, copy_json, policy_retention,
                                    validate_label, validate_retention_policy)
@@ -18,6 +20,7 @@ from .integrations._common import (EvidenceBase, copy_json, policy_retention,
 __all__ = ("AgentRecorder", "IntegrationError")
 _ACTIVE = ContextVar("evidattice_easy_attempt", default=None)
 _TURN = ContextVar("evidattice_easy_turn", default=None)
+_logger = logging.getLogger(__name__)
 
 
 class IntegrationError(ValueError):
@@ -102,6 +105,9 @@ class AgentRecorder:
         # Reasons are internal constants; neither prompts nor native errors enter this map.
         item = self._notes.setdefault(reason, {"count": 0, "hint": hint})
         item["count"] = min(item["count"] + 1, 2 ** 63 - 1)
+        if item["count"] == 1 and self._destination is not None:
+            # Once per reason for a recorder that was meant to record; a disabled one stays silent.
+            emit(_logger, logging.WARNING, "integration_note reason=%s", reason)
         if misuse and self.strict:
             raise IntegrationError(reason, hint)
 
@@ -233,12 +239,13 @@ class Conversation:
     def prepared_bytes(self):
         return self._prepared_bytes
 
-    def _valid(self):
+    def _valid(self, *, misuse=False):
         valid = (not self._closed and self.owner._live()
                  and self._generation == self.owner._generation)
         if not valid:
             self.owner._note("conversation_unavailable", "Start in the worker, then create a new "
-                             "conversation for this run; replayed answers need new explicit bindings.")
+                             "conversation for this run; replayed answers need new explicit bindings.",
+                             misuse=misuse)
         return valid
 
     def close(self):
@@ -270,7 +277,10 @@ class Conversation:
 
     def _current_scope(self):
         turn = _TURN.get()
-        if self._valid() and turn is self._turn and turn is not None and not turn.closed:
+        # An unavailable conversation is the cause to report; its turn cannot be the missing step.
+        if not self._valid(misuse=True):
+            return None
+        if turn is self._turn and turn is not None and not turn.closed:
             return turn.scope
         self.owner._note("turn_required", "Use this conversation's turn context around native work.", misuse=True)
         return None

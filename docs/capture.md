@@ -157,6 +157,7 @@ Use the standard Python logger namespace `evidattice`. Each component uses `logg
 | `evidattice._recorder` | INFO startup and clean portable closure; WARNING capture rejection/capacity loss and incomplete or pending closure; ERROR unexpected capture failure, lost admitted prerequisite or storage finalization error; DEBUG existing-destination refusal, post-close capture and internal storage verification. |
 | `evidattice._storage` | ERROR writer transaction, drain or closure failure, with a fixed stage and bounded numeric counts. |
 | `evidattice.integrations._common` | WARNING when an invocation first acquires a fixed evidence-loss reason, including when the caller omitted an evidence object. |
+| `evidattice.easy` | WARNING the first time a recorder that has a destination records each integration note reason, such as `conversation_unavailable` or `turn_required`. The message carries the fixed reason only. A recorder disabled with `path=None` logs none. |
 | `evidattice._inspect_common` | DEBUG completed reads and expected input/selection refusals; WARNING schema, storage, WAL or deadline failures. |
 | `evidattice._snapshot` | INFO verified snapshot completion; DEBUG expected destination/input refusals; WARNING operational failure; ERROR failure to clean up newly owned output, including during interruption. |
 

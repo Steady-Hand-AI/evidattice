@@ -141,7 +141,7 @@ Many MCP hosts read a `mcpServers` object. Check your host's documentation for t
 [Easy integration](easy-integration.md) has the complete example. The points that go wrong:
 
 - Call `rec.start()`, and wrap every model call in `conversation.turn(...)`. Without them nothing is recorded and your host still runs.
-- While integrating, construct `AgentRecorder(..., strict=True)` so mistakes raise. In normal mode read `rec.diagnostics`.
+- While integrating, construct `AgentRecorder(..., strict=True)` so mistakes raise. In normal mode each kind of mistake is logged once at `WARNING` and listed in `rec.diagnostics`.
 - Give `AgentRecorder` a directory destination such as `"recordings/"`. A fixed file name raises `FileExistsError` when the process starts a second time.
 - The native model path supports the async OpenAI Chat Completions client only. Other providers and synchronous clients use the manual JSON path, which does not record streaming.
 

@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 from copy import deepcopy
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -631,3 +632,58 @@ def test_actual_writer_failure_never_controls_native_work(tmp_path, monkeypatch,
                 assert attempt.call(lambda: native) is native
         assert rec.health().writer_errors == 1
         assert rec.health().state == 'failed'
+
+
+def test_disabled_recorder_stays_silent_even_when_misused(caplog):
+    caplog.set_level(logging.DEBUG, logger='evidattice')
+    rec = AgentRecorder(None)
+    rec.start()
+    conv = rec.conversation('chat')
+    with conv.model_call({'messages': []}) as call:  # outside a turn
+        assert call.done({'content': 'native'}) == {'content': 'native'}
+    rec.close()
+    assert [note['reason'] for note in rec.diagnostics] == ['turn_required']
+    assert [record for record in caplog.records if record.name == 'evidattice.easy'] == []
+
+
+def test_note_warning_names_the_reason_only(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger='evidattice')
+    rec = AgentRecorder(tmp_path / 'note-warning.sqlite')
+    rec.start()
+    conv = rec.conversation('chat')
+    for _ in range(2):
+        with conv.model_call({'messages': []}) as call:
+            call.done({'content': 'native'})
+    rec.close()
+    notes = [record for record in caplog.records if record.name == 'evidattice.easy']
+    assert [(record.levelno, record.getMessage()) for record in notes] == [
+        (logging.WARNING, 'integration_note reason=turn_required')]
+
+
+def test_broken_log_handler_cannot_change_host_work(tmp_path):
+    class BrokenHandler(logging.Handler):
+        def emit(self, record):
+            raise RuntimeError('handler failure')
+
+    logger = logging.getLogger('evidattice.easy')
+    handler = BrokenHandler()
+    logger.addHandler(handler)
+    try:
+        rec = AgentRecorder(tmp_path / 'broken-handler.sqlite')
+        rec.start()
+        conv = rec.conversation('chat')
+        with conv.model_call({'messages': []}) as call:
+            assert call.done({'content': 'native'}) == {'content': 'native'}
+        assert rec.close().portable
+        assert [note['reason'] for note in rec.diagnostics] == ['turn_required']
+    finally:
+        logger.removeHandler(handler)
+
+
+def test_strict_closed_conversation_reports_unavailable_conversation(tmp_path):
+    with AgentRecorder(tmp_path / 'closed-conversation.sqlite', strict=True) as rec:
+        conv = rec.conversation('chat')
+        conv.close()
+        with pytest.raises(IntegrationError, match='conversation_unavailable'):
+            with conv.model_call({'messages': []}) as call:
+                call.done({})

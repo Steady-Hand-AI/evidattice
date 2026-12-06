@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `docs/agent-guide.md`: install, exit codes, JSON fields, verdict commands, CLI and MCP procedures, host configuration and a glossary on one page. Its commands are executed by `tests/test_agent_guide.py`.
+- Use directory destinations in the README proxy and recorder examples so a second launch records again; show `strict=True` and state the supported model path and verdict limits.
+- `AgentRecorder` logs the first integration note for each reason once at `WARNING` on `evidattice.easy` when it has a destination. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
+
 ## 0.5.25
 
 - Rename the distribution, Python package and sole installed command to `evidattice`, with repository `Steady-Hand-AI/evidattice` and MCP inspection server name `evidattice-inspection`.
