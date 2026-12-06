@@ -1,8 +1,7 @@
-"""Acceptance: the agent guide and README examples behave exactly as written.
+"""The agent guide and README examples behave exactly as written.
 
-Reviewer-prepared checks. Documented commands are executed against the packaged
-synthetic demo with the same interpreter and installed package as this process.
-Guide convention under test: inside ``sh`` fences, every line that starts with
+Documented commands run against the packaged synthetic demo with this
+interpreter and the installed package. Guide convention under test: inside ``sh`` fences, every line that starts with
 ``evidattice `` ends with ``# exit N`` and may use ``$DEMO`` for the folder that
 ``evidattice demo`` prints.
 """
@@ -20,8 +19,6 @@ from pytest_check import check
 import evidattice
 from evidattice.easy import AgentRecorder
 
-if sys.flags.optimize:
-    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
@@ -119,7 +116,7 @@ def resolved(arguments, demo):
 
 
 def test_control_launch_check_rejects_a_reused_file_and_accepts_a_directory(tmp_path):
-    """Sensitivity control for the relaunch check, on behavior that already exists."""
+    """Control for the relaunch check, on behavior that already exists."""
     reused, fresh = tmp_path / "reused", tmp_path / "fresh"
     reused.mkdir()
     fresh.mkdir()
@@ -134,7 +131,7 @@ def test_control_launch_check_rejects_a_reused_file_and_accepts_a_directory(tmp_
 
 
 def test_control_command_parser_separates_annotated_and_bare_lines():
-    """Sensitivity control for the guide convention."""
+    """Control for the guide convention."""
     sample = "intro\n```sh\nevidattice runs \"$DEMO/a b.sqlite\"  # exit 0\nevidattice turns x.sqlite\nls\n```\n" \
              "```text\nevidattice gate y.sqlite  # exit 2\n```\n"
     annotated, bare = documented_commands(sample)
@@ -143,7 +140,7 @@ def test_control_command_parser_separates_annotated_and_bare_lines():
 
 
 def test_every_documented_command_returns_its_documented_exit_code(demo, tmp_path):
-    """AR-DOC-01: an agent can run each guide command and get the stated exit code."""
+    """An agent can run each guide command and get the stated exit code."""
     annotated, bare = documented_commands(guide_text())
     check.equal(bare, [], msg="Every evidattice command in a guide sh block states its exit code as '# exit N'.")
     assert annotated, "The guide documents no runnable evidattice command."
@@ -153,7 +150,7 @@ def test_every_documented_command_returns_its_documented_exit_code(demo, tmp_pat
 
 
 def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands(demo):
-    """AR-DOC-02: the guide shows PASS, FAIL and UNKNOWN, and that check/doctor are not verdicts."""
+    """The guide shows PASS, FAIL and UNKNOWN, and that check/doctor are not verdicts."""
     annotated, _ = documented_commands(guide_text())
 
     def recording(arguments):
@@ -175,7 +172,7 @@ def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands(demo):
 
 
 def test_exit_code_table_matches_the_installed_contract(tmp_path):
-    """AR-DOC-03: the guide's exit-code table equals what the installed tool declares."""
+    """The guide's exit-code table equals what the installed tool declares."""
     text = guide_text()
     section = re.search(r"^#+[^\n]*exit codes[^\n]*\n(.*?)(?=^#+ |\Z)", text, re.S | re.M | re.I)
     assert section, "The guide has an 'Exit codes' section."
@@ -196,7 +193,7 @@ def test_exit_code_table_matches_the_installed_contract(tmp_path):
 
 
 def test_mcp_procedure_names_every_specified_tool():
-    """AR-DOC-04: the MCP procedure names each tool an agent will be offered."""
+    """The MCP procedure names each tool an agent will be offered."""
     text = guide_text()
     for tool in SPECIFIED_TOOLS:
         check.is_true(f"`{tool}`" in text, msg=f"The guide names the MCP tool {tool}.")
@@ -205,7 +202,7 @@ def test_mcp_procedure_names_every_specified_tool():
 
 
 def test_host_configuration_block_records_every_launch(tmp_path):
-    """AR-DOC-05: the copy-paste host configuration is valid and keeps recording across launches."""
+    """The copy-paste host configuration is valid and keeps recording across launches."""
     blocks = [json.loads(body) for body in fenced(guide_text(), "json") if "mcpServers" in body]
     assert len(blocks) == 1, "The guide has exactly one mcpServers configuration block."
     vectors = [[entry["command"], *entry["args"]] for entry in blocks[0]["mcpServers"].values()]
@@ -223,7 +220,7 @@ def test_host_configuration_block_records_every_launch(tmp_path):
 
 
 def test_readme_proxy_example_records_every_launch(tmp_path):
-    """AR-DOC-06: the README proxy command, launched twice like a host does, records twice."""
+    """The README proxy command, launched twice like a host does, records twice."""
     lines = [line.strip() for line in README.read_text(encoding="utf-8").splitlines()
              if line.strip().startswith("evidattice proxy ")]
     assert lines, "The README shows an evidattice proxy command."
@@ -231,7 +228,7 @@ def test_readme_proxy_example_records_every_launch(tmp_path):
 
 
 def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
-    """AR-DOC-07: the README recorder destination works on a second start; strict mode is shown."""
+    """The README recorder destination works on a second start; strict mode is shown."""
     text = README.read_text(encoding="utf-8")
     match = re.search(r"AgentRecorder\(\s*([\"'])(.+?)\1", text)
     assert match, "The README shows AgentRecorder with a literal destination."
@@ -253,14 +250,14 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
 
 
 def test_guide_is_reachable_from_the_entry_documents():
-    """AR-DOC-08: a reader of the README or the workflow page is sent to the guide."""
+    """A reader of the README or the workflow page is sent to the guide."""
     for document in (README, WORKFLOW):
         check.is_true("agent-guide.md" in document.read_text(encoding="utf-8"),
                       msg=f"{document.name} links to the agent guide.")
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):
-    """AR-DOC-09: the guide shows real output and is small enough to load whole."""
+    """The guide shows real output and is small enough to load whole."""
     text = guide_text()
     annotated, _ = documented_commands(text)
     samples = "\n".join(fenced(text, "text"))

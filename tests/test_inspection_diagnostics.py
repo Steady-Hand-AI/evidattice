@@ -342,7 +342,7 @@ def test_usage_messages_for_a_command_without_options_and_for_two_selectors(tmp_
 
 
 def test_gate_text_drops_the_proxy_caveat_only_when_model_and_host_coverage_passed(tmp_path):
-    """AR-AUD-03: a coverage item that is missing or not passed keeps the caveat."""
+    """A coverage item that is missing or not passed keeps the caveat."""
     import copy
 
     from evidattice._inspect_text import render
@@ -362,7 +362,7 @@ def test_gate_text_drops_the_proxy_caveat_only_when_model_and_host_coverage_pass
 
 
 def test_model_call_detail_text_survives_a_failed_overview_read(tmp_path, monkeypatch, capsys):
-    """AR-AUD-04: the extra read that numbers the call cannot break the detail view."""
+    """The extra read that numbers the call cannot break the detail view."""
     from evidattice import cli
     from evidattice._inspect_common import InspectionError
     path, run, turn, *_ = recording(tmp_path)
@@ -384,7 +384,7 @@ def test_model_call_detail_text_survives_a_failed_overview_read(tmp_path, monkey
 
 
 def test_usage_message_failure_falls_back_to_the_generic_message(monkeypatch, capsys):
-    """AR-AUD-05: a failure while wording a usage error still yields the fixed invalid_cli result."""
+    """A failure while wording a usage error still yields the fixed invalid_cli result."""
     from evidattice import cli
 
     def broken(parser, message):
@@ -396,4 +396,3 @@ def test_usage_message_failure_falls_back_to_the_generic_message(monkeypatch, ca
     error = json.loads(capsys.readouterr().out)["error"]
     assert (error["code"], error["reason"]) == ("invalid_request", "invalid_cli")
     assert error["message"] == "The command or its arguments are invalid; use evidattice --help for the supported syntax."
-

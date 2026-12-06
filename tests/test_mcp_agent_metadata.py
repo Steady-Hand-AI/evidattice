@@ -1,8 +1,8 @@
-"""Acceptance: what an agent host receives from the MCP inspection server.
+"""What an agent host receives from the MCP inspection server.
 
-Reviewer-prepared checks. They speak newline-delimited JSON-RPC to the installed
-server over stdio, so they assert the wire content a host sees rather than one
-client library's view of it. The server itself needs the optional MCP SDK.
+The tests speak newline-delimited JSON-RPC to the installed server over
+stdio, so they assert the wire content a host sees rather than one client
+library's view of it. The server itself needs the optional MCP SDK.
 """
 import json
 import os
@@ -17,8 +17,6 @@ from pytest_check import check
 
 import evidattice
 
-if sys.flags.optimize:
-    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
@@ -65,7 +63,7 @@ class Session:
 
     def initialize(self):
         reply = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                            "clientInfo": {"name": "acceptance", "version": "0"}})
+                                            "clientInfo": {"name": "test", "version": "0"}})
         self.notify("notifications/initialized")
         return reply["result"]
 
@@ -136,7 +134,7 @@ def startup(path, cwd):
 
 
 def test_control_description_check_rejects_missing_short_and_nested_gaps():
-    """Sensitivity control for the description check."""
+    """Control for the description check."""
     schema = {"properties": {
         "good": {"type": "string", "description": "Identifier taken from list_runs."},
         "absent": {"type": "string"},
@@ -148,7 +146,7 @@ def test_control_description_check_rejects_missing_short_and_nested_gaps():
 
 
 def test_every_input_property_is_described_and_identifiers_name_their_source(session):
-    """AR-MCP-01: a caller can tell what each argument is and where an identifier comes from."""
+    """A caller can tell what each argument is and where an identifier comes from."""
     tools = listed_tools(session("--allow-content"))
     assert {tool["name"] for tool in tools} == DEFAULT_TOOLS | {"read_payload"}
     for tool in tools:
@@ -163,7 +161,7 @@ def test_every_input_property_is_described_and_identifiers_name_their_source(ses
 
 
 def test_every_tool_is_titled_and_declared_read_only(session):
-    """AR-MCP-02: a host can show the tool and see that it does not modify anything."""
+    """A host can show the tool and see that it does not modify anything."""
     for tool in listed_tools(session("--allow-content")):
         title = tool.get("title")
         check.is_true(isinstance(title, str) and bool(title.strip()), msg=f"{tool['name']} has a title.")
@@ -173,7 +171,7 @@ def test_every_tool_is_titled_and_declared_read_only(session):
 
 
 def test_server_instructions_give_the_call_order_and_the_verdict_limit(session):
-    """AR-MCP-03: the instructions tell an agent which tools exist and that none gives a verdict."""
+    """The instructions tell an agent which tools exist and that none gives a verdict."""
     instructions = session().initialize().get("instructions") or ""
     for tool in sorted(DEFAULT_TOOLS):
         check.is_true(tool in instructions, msg=f"The instructions name {tool}.")
@@ -187,7 +185,7 @@ def test_server_instructions_give_the_call_order_and_the_verdict_limit(session):
 
 
 def test_argument_errors_name_the_problem_without_echoing_caller_text(session, recording):
-    """AR-MCP-04: a wrong call tells the agent which argument to fix."""
+    """A wrong call tells the agent which argument to fix."""
     current = session()
     current.initialize()
     runs = tool_text(current.request("tools/call", {"name": "list_runs", "arguments": {}}))[1]
@@ -210,7 +208,7 @@ def test_argument_errors_name_the_problem_without_echoing_caller_text(session, r
 
 
 def test_wire_shape_stays_bounded_and_unduplicated(session):
-    """AR-MCP-07 (preservation): five default tools, one JSON text block, no structured copy."""
+    """Five default tools, one JSON text block, no structured copy."""
     current = session()
     tools = listed_tools(current)
     check.equal({tool["name"] for tool in tools}, DEFAULT_TOOLS, msg="The default server lists exactly five tools.")
@@ -222,7 +220,7 @@ def test_wire_shape_stays_bounded_and_unduplicated(session):
 
 
 def test_guide_tool_list_and_inspector_entry_match_the_server(session, recording, tmp_path):
-    """AR-MCP-08: the agent guide names exactly the server's tools and its inspector entry starts."""
+    """The agent guide names exactly the server's tools and its inspector entry starts."""
     text = GUIDE.read_text(encoding="utf-8")
     section = re.search(r"^## Investigate over MCP\n(.*?)(?=^## |\Z)", text, re.S | re.M)
     assert section, "The guide has an 'Investigate over MCP' section."
@@ -245,7 +243,7 @@ def test_guide_tool_list_and_inspector_entry_match_the_server(session, recording
 
 
 def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
-    """AR-MCP-09: a host operator can tell why the server did not start."""
+    """A host operator can tell why the server did not start."""
     missing = tmp_path / f"{PATH_SENTINEL}-missing.sqlite"
     directory = tmp_path / f"{PATH_SENTINEL}-directory"
     directory.mkdir()

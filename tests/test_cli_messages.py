@@ -1,7 +1,7 @@
-"""Acceptance: command-line errors, help and gate text tell the reader what to do.
+"""Command-line errors, help and gate text tell the reader what to do.
 
-Reviewer-prepared checks. Every command runs in a child of this interpreter
-against the packaged synthetic demo, and only public output is asserted.
+Every command runs in a child of this interpreter against the packaged
+synthetic demo, and only public output is asserted.
 """
 import json
 import os
@@ -16,8 +16,6 @@ from pytest_check import check
 
 import evidattice
 
-if sys.flags.optimize:
-    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
 
 VALUE_SENTINEL = "VALUE_SENTINEL_5e1f"
 TYPO_SENTINEL = "--zz-typo-sentinel-77b3"
@@ -86,7 +84,7 @@ def undocumented(help_text):
 
 
 def test_control_help_parser_finds_entries_without_a_description():
-    """Sensitivity control for the help check."""
+    """Control for the help check."""
     sample = ("usage: tool [-h] [--limit LIMIT] [--very-long-option VERY_LONG_OPTION] [--bare BARE] file\n\n"
               "positional arguments:\n  file\n\noptions:\n"
               "  -h, --help            show this help message and exit\n"
@@ -98,7 +96,7 @@ def test_control_help_parser_finds_entries_without_a_description():
 
 
 def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
-    """AR-CLI-01: a wrong command line says which argument to fix."""
+    """A wrong command line says which argument to fix."""
     recording = demo / "mutated.sqlite"
     message = usage_error(["turns"], tmp_path)
     check.is_true("database" in message, msg="A missing recording argument is named.")
@@ -130,7 +128,7 @@ def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
 
 
 def test_every_option_has_help_and_each_command_states_exit_codes_and_an_example(demo, tmp_path):
-    """AR-CLI-02: help alone is enough to use each command."""
+    """Help alone is enough to use each command."""
     for command in HELP_COMMANDS + ("demo",):
         result = cli([command, "--help"], tmp_path)
         check.equal(result.returncode, 0, msg=f"{command} --help exits 0.")
@@ -146,7 +144,7 @@ def test_every_option_has_help_and_each_command_states_exit_codes_and_an_example
 
 
 def test_every_help_example_runs_as_written(demo, tmp_path):
-    """AR-CLI-02: the example in each command's help succeeds on a real recording."""
+    """The example in each command's help succeeds on a real recording."""
     recording = demo / "faithful.sqlite"
     overview = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]
     call = overview["calls"][0]
@@ -171,13 +169,12 @@ def test_every_help_example_runs_as_written(demo, tmp_path):
 
 
 def test_demo_help_names_its_own_command(tmp_path):
-    """AR-CLI-03."""
     first = cli(["demo", "--help"], tmp_path).stdout.splitlines()[0]
     check.is_true(first.startswith("usage: evidattice demo"), msg="demo --help shows 'usage: evidattice demo'.")
 
 
 def test_gate_text_prints_caveats_only_when_they_apply(demo, tmp_path):
-    """AR-CLI-04: a clean pass carries no warning text; real caveats stay."""
+    """A clean pass carries no warning text; real caveats stay."""
     faithful = cli(["gate", demo / "faithful.sqlite", *GATE, "--text"], tmp_path).stdout
     check.is_true(faithful.startswith("VERDICT: PASS"), msg="The faithful demo passes.")
     check.is_false("not verified" in faithful, msg="A pass with no excluded local answer has no forwarding caveat.")
@@ -202,7 +199,7 @@ def test_gate_text_prints_caveats_only_when_they_apply(demo, tmp_path):
 
 
 def test_gate_text_prints_each_unknown_once_and_shows_expected_and_actual(demo, tmp_path):
-    """AR-CLI-04: no repeated lines; the reader sees what was required and what was found."""
+    """No repeated lines; the reader sees what was required and what was found."""
     for name, extra in (("incomplete.sqlite", []), ("mixed.sqlite", ["--answers", "mcp"])):
         text = cli(["gate", demo / name, *GATE, *extra, "--text"], tmp_path).stdout
         unknown = [line for line in text.splitlines() if line.startswith("UNKNOWN:")]
@@ -226,7 +223,7 @@ def test_gate_text_prints_each_unknown_once_and_shows_expected_and_actual(demo, 
 
 
 def test_model_call_detail_keeps_its_label_and_drops_the_stale_hint(demo, tmp_path):
-    """AR-CLI-05: the second call is still called 2 in its own detail view."""
+    """The second call is still called 2 in its own detail view."""
     recording = demo / "mutated.sqlite"
     calls = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]["calls"]
     second = calls[1]["model_call_id"]

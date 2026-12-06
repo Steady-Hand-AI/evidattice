@@ -690,7 +690,7 @@ def test_strict_closed_conversation_reports_unavailable_conversation(tmp_path):
 
 
 def test_first_note_warning_is_claimed_once_under_threads(tmp_path, caplog, monkeypatch):
-    """AR-AUD-02: threads that hit the same new mistake together log it once."""
+    """Threads that hit the same new mistake together log it once."""
     import threading
 
     from evidattice import easy
@@ -728,4 +728,3 @@ def test_first_note_warning_is_claimed_once_under_threads(tmp_path, caplog, monk
     assert errors == [] and not any(thread.is_alive() for thread in threads)
     messages = [record.getMessage() for record in caplog.records if record.name == 'evidattice.easy']
     assert messages == ['integration_note reason=turn_required'], messages
-

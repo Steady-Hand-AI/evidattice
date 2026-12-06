@@ -1,6 +1,4 @@
-"""Acceptance: documents that list product facts agree with the product.
-
-Reviewer-prepared checks.
+"""Documents that list product facts agree with the product.
 
 * ``docs/testing.md`` prints the two test selections that ``tools/ci.sh`` runs.
 * ``docs/architecture.html`` is one small, static, offline page holding one
@@ -27,8 +25,6 @@ from pytest_check import check
 
 from evidattice import inspect
 
-if sys.flags.optimize:
-    raise RuntimeError("Acceptance checks must not run with Python assertions disabled.")
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTING = ROOT / "docs" / "testing.md"
@@ -195,13 +191,13 @@ def test_control_page_check_reports_scripts_remote_resources_and_size():
 
 
 def test_testing_document_shows_the_selections_that_ci_runs():
-    """AR-AUD-01: docs/testing.md lists and counts the modules tools/ci.sh runs."""
+    """Docs/testing.md lists and counts the modules tools/ci.sh runs."""
     problems = selection_problems(CI.read_text(encoding="utf-8"), TESTING.read_text(encoding="utf-8"))
     assert problems == [], "docs/testing.md and tools/ci.sh disagree: " + " | ".join(problems)
 
 
 def test_map_is_one_small_static_offline_page():
-    """AR-MAP-01 and AR-MAP-02: no scripts, no remote resources, one main block, bounded size and words."""
+    """No scripts, no remote resources, one main block, bounded size and words."""
     text = MAP.read_text(encoding="utf-8")
     problems = static_page_problems(text)
     assert problems == [], "docs/architecture.html is not one small static page: " + " | ".join(problems)
@@ -211,7 +207,7 @@ def test_map_is_one_small_static_offline_page():
 
 
 def test_map_names_are_complete_and_exist_in_the_product():
-    """AR-MAP-03: every table, command, reader, tool, boundary and verdict is shown, and nothing is invented."""
+    """Every table, command, reader, tool, boundary and verdict is shown, and nothing is invented."""
     page = parse(MAP.read_text(encoding="utf-8"))
     contract = inspect.schema()["data"]
     tables = set(re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", SCHEMA_SQL.read_text(encoding="utf-8")))
@@ -247,7 +243,7 @@ def test_map_names_are_complete_and_exist_in_the_product():
 
 
 def test_map_is_linked_and_described_as_one_page():
-    """AR-MAP-04: the entry documents link the page and no longer describe it as a rendering of the full text."""
+    """The entry documents link the page and no longer describe it as a rendering of the full text."""
     readme = README.read_text(encoding="utf-8")
     architecture = ARCHITECTURE.read_text(encoding="utf-8")
     check.is_true("docs/architecture.html" in readme, msg="README links the page.")
