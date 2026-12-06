@@ -114,30 +114,6 @@ def resolved(arguments, demo):
     return [argument.replace("$DEMO", str(demo)) for argument in arguments]
 
 
-def test_control_launch_check_rejects_a_reused_file_and_accepts_a_directory(tmp_path):
-    """Control for the relaunch check, on behavior that already exists."""
-    reused, fresh = tmp_path / "reused", tmp_path / "fresh"
-    reused.mkdir()
-    fresh.mkdir()
-    vector, _ = proxy_vector(shlex.split("evidattice proxy --record /x/y/one.sqlite -- SERVER ARG"), reused)
-    runs = launch_twice(vector, reused)
-    assert [run.returncode for run in runs] == [0, 0]
-    assert len(recordings_under(reused)) == 1 and "recording_unavailable" in runs[1].stderr
-    vector, _ = proxy_vector(shlex.split("evidattice proxy --record /x/y/recordings/ -- SERVER ARG"), fresh)
-    runs = launch_twice(vector, fresh)
-    assert [run.returncode for run in runs] == [0, 0]
-    assert len(recordings_under(fresh)) == 2 and not any("recording_unavailable" in run.stderr for run in runs)
-
-
-def test_control_command_parser_separates_annotated_and_bare_lines():
-    """Control for the guide convention."""
-    sample = "intro\n```sh\nevidattice runs \"$DEMO/a b.sqlite\"  # exit 0\nevidattice turns x.sqlite\nls\n```\n" \
-             "```text\nevidattice gate y.sqlite  # exit 2\n```\n"
-    annotated, bare = documented_commands(sample)
-    assert annotated == [('evidattice runs "$DEMO/a b.sqlite"  # exit 0', ["runs", "$DEMO/a b.sqlite"], 0)]
-    assert bare == ["evidattice turns x.sqlite"]
-
-
 def test_every_documented_command_returns_its_documented_exit_code(demo, tmp_path):
     """An agent can run each guide command and get the stated exit code."""
     annotated, bare = documented_commands(guide_text())

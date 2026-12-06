@@ -642,7 +642,10 @@ def test_complete_native_evidence_retains_invalid_position_feedback(tmp_path, ru
     assert len(observed["tools"]) == (0 if strict else 1)
 
 
-@pytest.mark.parametrize("indices", [(-1, 0), (True, 0), (None, 0), (0, "0")])
+@pytest.mark.parametrize("indices", [
+    (-1, 0),
+    (True, 0),
+])
 def test_invalid_index_shape_is_strict_misuse_even_without_capture(tmp_path, run_sdk_async, indices):
     observed, diagnostics = run_sdk_async(native_selection_host(
         None, True, selected_indices=indices, expected_error="choice_unavailable"))

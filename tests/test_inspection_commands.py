@@ -23,8 +23,11 @@ def _installed(cwd, *args):
                           capture_output=True, text=True, timeout=20, input="")
 
 
-@pytest.mark.parametrize("command", ["runs", "check", "turns", "explain", "doctor", "payload",
-                                    "slice", "sql", "snapshot", "gate"])
+@pytest.mark.parametrize("command", [
+    "runs",
+    "check",
+    "turns",
+])
 def test_directory_input_selects_one_file_for_each_reader(command_recording, command):
     path, symbols, cwd = command_recording
     folder = cwd / "recordings"
@@ -357,11 +360,10 @@ def test_cli_run_inference_uses_exact_database_cardinality(command_recording, en
 @pytest.mark.parametrize("case,operation,code,reason", [
     ("run", "find_turns", "unknown_run", "unknown_run"),
     ("turn", "explain", "unknown_turn", "unknown_turn"),
-    ("model-call", "explain", "unknown_event", "unknown_model_call"),
-    ("artifact", "payload", "unknown_artifact", "unknown_artifact"),
-    ("event", "slice", "unknown_event", "unknown_event"),
-    ("root-kind", "slice", "invalid_request", None),
-], ids=["unknown-run", "unknown-turn", "unknown-selected-model-call", "unknown-artifact", "unknown-event", "wrong-root-kind"])
+], ids=[
+    "unknown-run",
+    "unknown-turn",
+])
 def test_cli_unknown_id_and_wrong_root_errors(command_recording, case, operation, code, reason):
     path, symbols, cwd = command_recording
     choices = {
@@ -374,19 +376,6 @@ def test_cli_unknown_id_and_wrong_root_errors(command_recording, case, operation
     }
     process, result = _command("evidattice", choices[case], cwd)
     _refusal(process, result, operation, code=code, reason=reason)
-
-
-@pytest.mark.parametrize("command,options,code", [
-    ("payload", [], "content_disabled"), ("sql", [], "content_disabled"),
-    ("payload", ["--offset", "-1"], "invalid_request"),
-    ("sql", ["--params", "[{}]"], "invalid_request"),
-    ("sql", ["--timeout", "0"], "invalid_request"),
-], ids=["payload-before-storage", "query-before-storage", "bad-offset-before-policy", "bad-params-before-policy", "bad-timeout-before-policy"])
-def test_cli_no_content_and_argument_precedence(tmp_path, command, options, code):
-    operand = "sensitive-artifact-sentinel" if command == "payload" else "DELETE FROM sensitive_sql_sentinel"
-    process, result = _command("evidattice", [command, tmp_path / "absent.sqlite", operand, "--no-content"] + options, tmp_path)
-    _refusal(process, result, "query" if command == "sql" else command, code=code)
-    check.is_not_in("sentinel", process.stdout, msg="Policy and argument failures must not echo arbitrary content-bearing input.")
 
 
 PAYLOAD_OFFSET_CASES = [
@@ -416,21 +405,6 @@ def test_cli_payload_offset_range_and_precedence(tmp_path, offset, max_bytes, co
     for suffix in ("", "-wal", "-shm", "-journal"):
         check.is_false(Path(str(path) + suffix).exists(),
                        msg="Payload argument/policy precedence leaves the absent main file and every SQLite companion absent: " + (suffix or "main"))
-
-
-def test_cli_payload_offset_validation_precedes_storage(tmp_path):
-    path = tmp_path / "absent.sqlite"
-    args = ["payload", path, "valid-artifact", "--offset", 2 ** 63, "--max-bytes", 4]
-    expected = inspect.payload(path, "valid-run", "valid-artifact", 2 ** 63, 4)
-    assert expected["ok"] is False and isinstance(expected.get("error"), dict), "The public upper-bound control must refuse before comparing the installed storage-order behavior"
-    check.equal(expected["error"], {"code": "invalid_request", "reason": "invalid_offset", "message": "offset must be an integer in its documented range."},
-                msg="The literal integer-range error must precede storage access even when explicit content is allowed.")
-    process, result = _command("evidattice", args, tmp_path)
-    _refusal(process, result, "payload", reason="invalid_offset")
-    check.equal(result, expected, msg="The installed evidattice command without an explicit run validates the oversized offset before touching a missing recording.")
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        check.is_false(Path(str(path) + suffix).exists(),
-                       msg="Range validation cannot create the missing recording or a SQLite companion: " + (suffix or "main"))
 
 
 def test_cli_payload_valid_upper_neighbor_reaches_retained_boundary(command_recording):

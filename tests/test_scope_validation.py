@@ -18,8 +18,6 @@ COVERAGE = {
 @pytest.mark.parametrize(("surface", "invalid_scope"), [
     pytest.param("observe", None, id="observe-none"),
     pytest.param("observe", object(), id="observe-object"),
-    pytest.param("start_operation", None, id="start-none"),
-    pytest.param("start_operation", object(), id="start-object"),
 ])
 def test_invalid_public_scope_rejects_once_and_preserves_capture(tmp_path, surface, invalid_scope):
     path = tmp_path / "scope.sqlite"

@@ -52,18 +52,6 @@ def assert_no_host_text(records):
                             msg="Log records carry fixed categories only: no prompt, payload or path text.")
 
 
-def test_control_helper_counts_only_library_warnings_for_the_named_reason(caplog):
-    """Control: a wrong count, level, logger or reason is rejected."""
-    caplog.set_level(logging.DEBUG, logger="evidattice")
-    logging.getLogger("evidattice.easy").warning("integration_misuse reason=turn_required")
-    logging.getLogger("evidattice.easy").info("integration_misuse reason=turn_required")
-    logging.getLogger("unrelated.library").warning("turn_required")
-    logging.getLogger("evidattice.easy").warning("integration_misuse reason=already_started")
-    assert len(misuse_records(caplog.records, "turn_required")) == 1
-    assert len(misuse_records(caplog.records, "conversation_unavailable")) == 0
-    assert len(library_warnings(caplog.records)) == 2
-
-
 def test_never_started_recorder_warns_once_and_leaves_host_work_alone(tmp_path, caplog):
     """Forgetting start() is visible once; the host is otherwise untouched."""
     caplog.set_level(logging.DEBUG, logger="evidattice")

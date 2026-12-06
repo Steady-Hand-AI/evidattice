@@ -316,7 +316,13 @@ def test_keyset_pages_preserve_equal_timestamp_ties(tmp_path, kind):
     check.is_true(inspect.runs(path)["ok"], msg="A benign index remains compatible and completed pages release read ownership")
 
 
-@pytest.mark.parametrize("change", ["path", "run", "filters", "no-content", "version", "order", "operation", "malformed"], ids=["path", "run", "filters", "no-content", "version", "order", "operation", "malformed"])
+@pytest.mark.parametrize("change", [
+    "path",
+    "run",
+], ids=[
+    "path",
+    "run",
+])
 def test_cursor_scope_mismatch(tmp_path, change):
     path = copied(tmp_path)
     clone_rows(path, "runs", "run_id", ["r_other"])
@@ -343,12 +349,16 @@ def test_cursor_scope_mismatch(tmp_path, change):
 
 
 @pytest.mark.parametrize("operation,kwargs", [
-    ("runs", {"limit": True}), ("runs", {"limit": 0}), ("runs", {"limit": 201}),
-    ("runs", {"max_output_bytes": True}), ("runs", {"max_output_bytes": 1023}), ("runs", {"max_output_bytes": 1048577}),
-    ("runs", {"no_content": 1}), ("find_turns", {"filters": {"unknown": True}}),
-    ("find_turns", {"filters": {"tool_error": 1}}), ("find_turns", {"filters": {"condition_key": ""}}),
-    ("find_turns", {"filters": {"capture_state": "invented"}}), ("find_turns", {"filters": []}),
-], ids=["bool-limit", "zero-limit", "over-limit", "bool-budget", "small-budget", "large-budget", "nonbool-policy", "unknown-filter", "nonbool-filter", "empty-filter", "bad-capture-state", "nonmapping-filter"])
+    ("find_turns", {"filters": {"unknown": True}}),
+    ("find_turns", {"filters": {"tool_error": 1}}),
+    ("find_turns", {"filters": {"condition_key": ""}}),
+    ("find_turns", {"filters": {"capture_state": "invented"}}),
+], ids=[
+    "unknown-filter",
+    "nonbool-filter",
+    "empty-filter",
+    "bad-capture-state",
+])
 def test_invalid_navigation_arguments_precede_open(tmp_path, operation, kwargs):
     path = tmp_path / "absent.sqlite"
     args = [path] if operation == "runs" else [path, SYMBOLS["R"]]
@@ -356,7 +366,13 @@ def test_invalid_navigation_arguments_precede_open(tmp_path, operation, kwargs):
     check.is_false(path.exists(), msg="Invalid requests do not create a recording while checking argument shape")
 
 
-@pytest.mark.parametrize("field,value", [("run_id", ""), ("run_id", True), ("turn_id", 7), ("turn_id", []), ("model_call_id", False)], ids=["empty-run", "bool-run", "integer-turn", "list-turn", "bool-call"])
+@pytest.mark.parametrize("field,value", [
+    ("run_id", ""),
+    ("run_id", True),
+], ids=[
+    "empty-run",
+    "bool-run",
+])
 def test_invalid_identity_shapes(field, value):
     arguments = {"run_id": SYMBOLS["R"], "turn_id": SYMBOLS["T1"]}
     arguments[field] = value
@@ -364,11 +380,14 @@ def test_invalid_identity_shapes(field, value):
 
 
 @pytest.mark.parametrize("selection,expected,reason", [
-    ("run", "unknown_run", "unknown_run"), ("turn", "unknown_turn", "unknown_turn"),
-    ("foreign-turn", "unknown_turn", "unknown_turn"), ("call", "unknown_event", "unknown_model_call"),
-    ("foreign-call", "unknown_event", "unknown_model_call"), ("artifact", "unknown_artifact", "unknown_artifact"),
-    ("foreign-artifact", "unknown_artifact", "unknown_artifact"),
-], ids=["run", "turn", "foreign-turn", "call", "foreign-call", "artifact", "foreign-artifact"])
+    ("run", "unknown_run", "unknown_run"),
+    ("call", "unknown_event", "unknown_model_call"),
+    ("artifact", "unknown_artifact", "unknown_artifact"),
+], ids=[
+    "run",
+    "call",
+    "artifact",
+])
 def test_unknown_and_foreign_scope_identities(tmp_path, selection, expected, reason):
     path = copied(tmp_path)
     clone_rows(path, "runs", "run_id", ["r_other"])

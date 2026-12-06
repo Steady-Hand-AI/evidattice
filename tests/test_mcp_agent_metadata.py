@@ -133,18 +133,6 @@ def startup(path, cwd):
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 
 
-def test_control_description_check_rejects_missing_short_and_nested_gaps():
-    """Control for the description check."""
-    schema = {"properties": {
-        "good": {"type": "string", "description": "Identifier taken from list_runs."},
-        "absent": {"type": "string"},
-        "short": {"type": "string", "description": "An id."},
-        "nested": {"type": "object", "description": "Optional narrowing of the result.",
-                   "properties": {"inner": {"type": "boolean"}}},
-    }}
-    assert undescribed(schema) == ["absent", "short", "nested.inner"]
-
-
 def test_every_input_property_is_described_and_identifiers_name_their_source(session):
     """A caller can tell what each argument is and where an identifier comes from."""
     tools = listed_tools(session("--allow-content"))

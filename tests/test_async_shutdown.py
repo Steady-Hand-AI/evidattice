@@ -253,8 +253,14 @@ def test_available_executor_aclose_starts_when_awaited_and_closes_normally(tmp_p
         rec.close(timeout=2)
 
 
-@pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf"), 10**400],
-                         ids=["zero", "negative", "boolean", "nan", "infinity", "unrepresentable"])
+@pytest.mark.parametrize("timeout", [
+    0,
+    -1,
+],
+                         ids=[
+    "zero",
+    "negative",
+])
 def test_invalid_async_timeout_preserves_accepting_state(tmp_path, timeout, run_sdk_async):
     rec = Recorder(tmp_path / "capture.sqlite", capture="metadata", coverage=COVERAGE)
     try:

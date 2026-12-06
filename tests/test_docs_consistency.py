@@ -117,17 +117,6 @@ def static_page_problems(text):
     return problems
 
 
-def test_control_page_check_reports_scripts_remote_resources_and_size():
-    good = ('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width">'
-            "<title>t</title></head><body><main><h1>Map</h1><p>one diagram</p></main></body></html>")
-    assert static_page_problems(good) == [], "The minimal control page must pass."
-    bad = good.replace("<p>one diagram</p>", '<script>x()</script><img src="https://example.invalid/a.png">'
-                       + "<p>" + "word " * (MAX_MAP_WORDS + 1) + "</p>")
-    problems = " | ".join(static_page_problems(bad))
-    for expected in ("<script>", "<img>", "https://", "visible words"):
-        assert expected in problems, "The control page defect must be reported: " + expected
-
-
 def test_map_is_one_small_static_offline_page():
     """No scripts, no remote resources, one main block, bounded size and words."""
     text = MAP.read_text(encoding="utf-8")

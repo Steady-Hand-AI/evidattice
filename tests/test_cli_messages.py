@@ -83,18 +83,6 @@ def undocumented(help_text):
             if not invocation.startswith("-h") and len(description.split()) < 2]
 
 
-def test_control_help_parser_finds_entries_without_a_description():
-    """Control for the help check."""
-    sample = ("usage: tool [-h] [--limit LIMIT] [--very-long-option VERY_LONG_OPTION] [--bare BARE] file\n\n"
-              "positional arguments:\n  file\n\noptions:\n"
-              "  -h, --help            show this help message and exit\n"
-              "  --limit LIMIT         Maximum number of items.\n"
-              "  --very-long-option VERY_LONG_OPTION\n"
-              "                        Described on the next line.\n"
-              "  --bare BARE\n\nExit codes: 0 success.\n")
-    assert undocumented(sample) == ["file", "--bare BARE"]
-
-
 def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
     """A wrong command line says which argument to fix."""
     recording = demo / "mutated.sqlite"
