@@ -85,6 +85,7 @@ else
         tests/test_inspection_checks.py tests/test_inspection_commands.py
         tests/test_inspection_content.py tests/test_inspection_inputs.py
         tests/test_inspection_navigation.py tests/test_inspection_slice.py
+        tests/test_mcp_agent_metadata.py
     )
 fi
 "$test_python" -I -B -m pytest -n 4 -p no:cacheprovider --junitxml="$work/tests.xml" "${tests[@]}"

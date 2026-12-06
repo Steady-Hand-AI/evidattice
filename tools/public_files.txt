@@ -172,6 +172,7 @@ tests/test_integration_fixture.py
 tests/test_integration_history.py
 tests/test_lifecycle_ownership.py
 tests/test_logging.py
+tests/test_mcp_agent_metadata.py
 tests/test_mcp_client.py
 tests/test_mcp_inspection.py
 tests/test_openai_chat.py

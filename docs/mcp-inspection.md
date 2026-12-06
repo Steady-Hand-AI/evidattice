@@ -84,9 +84,13 @@ This command waits for MCP protocol traffic on stdin; launch it through the clie
 
 The one resource, **`mfr://schema/inspection`**, returns the installed static schema/inspection contract without opening the recording. There are no SQL, gate, snapshot, directory-listing, output-path or capture tools.
 
+Each tool carries a title, read-only annotations (`readOnlyHint`) and a description for every argument; an identifier argument says which tool's result supplies it. The server instructions give the call order (`list_runs`, `find_turns`, `explain_turn`, `trace_back`) and state that no tool returns a verdict: an empty `summarize_problems` result is not a pass, and the verdict comes from `evidattice gate` on the command line.
+
 Every tool accepts `timeout=10.0` (finite `0 < timeout <= 30`) and `max_output_bytes=65536` (1,024–1,048,576). The byte budget covers the compact encoded UTF-8 JSON in the single text content block, excluding MCP framing. Results are not duplicated in structured content. The static schema response is bounded too. These are cooperative per-call bounds, not process isolation or a total-memory guarantee. Each call owns and closes its read connection/transaction; pages are separate snapshots with existing cursors, `has_more`, unknowns and cutoffs. Check them before treating a view as complete.
 
-Invalid arguments, ambiguous run selection, unknown objects, unavailable content and expired reads use normal MCP tool errors. Correct the arguments, explicitly select a discovered run/object, continue a returned cursor, narrow a request or use a larger valid budget; a failed call does not require restarting the session. A missing SDK requires `pip install 'evidattice[mcp]==0.5.25'` in the environment that owns `evidattice`.
+Invalid arguments, ambiguous run selection, unknown objects, unavailable content and expired reads use normal MCP tool errors. Correct the arguments, explicitly select a discovered run/object, continue a returned cursor, narrow a request or use a larger valid budget; a failed call does not require restarting the session. An argument error names the missing required argument or lists the arguments the tool accepts; it does not echo caller-supplied names or values. A missing SDK requires `pip install 'evidattice[mcp]==0.5.25'` in the environment that owns `evidattice`.
+
+Startup refusals are written to stderr with exit 3 and say which case applies: the recording file does not exist, the path is a directory, the file is not a SQLite recording, or the recording is not portable. The last one names the `evidattice snapshot` command below. Paths are not echoed.
 
 ## Acquire a snapshot separately
 
