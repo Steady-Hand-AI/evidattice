@@ -4,10 +4,13 @@ The tests speak newline-delimited JSON-RPC to the installed server over
 stdio, so they assert the wire content a host sees rather than one client
 library's view of it. The server itself needs the optional MCP SDK.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -270,4 +273,30 @@ def test_gate_tool_gives_the_verdict_and_run_id_is_optional(session):
     turn_id = turns["data"]["items"][0]["turn"]["turn_id"]
     _, explained = tool_text(current.request("tools/call", {"name": "explain_turn", "arguments": {"turn_id": turn_id}}))
     assert explained["ok"] and explained["scope"]["turn_id"] == turn_id
+
+
+@pytest.mark.parametrize("population", [0, 2], ids=["zero-runs", "two-runs"])
+def test_run_is_never_guessed_unless_the_recording_holds_exactly_one(recording, tmp_path, population):
+    path = tmp_path / "runs.sqlite"
+    shutil.copyfile(recording, path)
+    with closing(sqlite3.connect(path)) as connection:
+        if population == 0:
+            connection.execute("DELETE FROM runs")
+        else:
+            connection.row_factory = sqlite3.Row
+            row = dict(connection.execute("SELECT * FROM runs").fetchone())
+            row["run_id"] = "second-run"
+            connection.execute("INSERT INTO runs (" + ",".join(row) + ") VALUES (" + ",".join("?" * len(row)) + ")", list(row.values()))
+        connection.commit()
+    before = path.read_bytes()
+    current = Session(["mcp", str(path), "--allow-content"], tmp_path)
+    try:
+        current.initialize()
+        for name, arguments in (("gate", {}), ("find_turns", {}), ("explain_turn", {"turn_id": "t_any"}),
+                                ("trace_back", {"request_event_id": "e_any"}), ("read_payload", {"artifact_id": "a_any"})):
+            _, envelope = tool_text(current.request("tools/call", {"name": name, "arguments": arguments}))
+            check.equal((envelope["ok"], envelope.get("error", {}).get("reason")), (False, "ambiguous_run"), msg=name)
+    finally:
+        current.close()
+    assert path.read_bytes() == before
 
