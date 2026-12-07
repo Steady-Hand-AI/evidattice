@@ -1,7 +1,15 @@
 """Immutable public receipts and internal ownership records."""
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
-from typing import Any
+from typing import Any, Literal, TypeAlias
+
+
+# The recorder validates plain JSON containers and their detached contents at entry.
+_JSONValue: TypeAlias = Mapping[str, object] | list[Any] | str | int | float | bool | None
+_CaptureMode: TypeAlias = Literal["content", "metadata"]
+_Retention: TypeAlias = Mapping[str, object]
+_RetentionPolicy: TypeAlias = Callable[[str, Any, dict[str, Any]], _Retention]
 
 
 class RecorderError(RuntimeError):
@@ -10,19 +18,23 @@ class RecorderError(RuntimeError):
 
 @dataclass(frozen=True)
 class CaptureResult:
-    status: str
+    """Capture admission status, with IDs, ticket and losses when available."""
+
+    status: Literal["accepted", "rejected", "closed"]
     reason: str | None = None
     event_id: str | None = None
     turn_id: str | None = None
     model_call_id: str | None = None
     decision_id: str | None = None
     operation_id: str | None = None
-    ticket: Any = None
+    ticket: "Ticket | None" = None
     losses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class CaptureScope:
+    """Recorder-issued run, turn and dispatch attribution for later observations."""
+
     run_id: str
     turn_id: str | None
     dispatch_event_id: str | None
@@ -32,6 +44,8 @@ class CaptureScope:
 
 @dataclass(frozen=True)
 class Capacity:
+    """Current and maximum bytes and slots in a recorder admission pool."""
+
     used_bytes: int
     max_bytes: int
     used_slots: int
@@ -40,10 +54,12 @@ class Capacity:
 
 @dataclass(frozen=True)
 class Health:
-    state: str
+    """Recorder state, capture losses, operation count and admission capacity."""
+
+    state: Literal["accepting", "stopped", "failed", "wrong_process"]
     dropped_events: int
     writer_errors: int
-    reason_counts: Any
+    reason_counts: Mapping[str, int]
     open_operations: int
     ordinary: Capacity
     completion: Capacity
@@ -51,8 +67,10 @@ class Health:
 
 @dataclass(frozen=True)
 class CloseResult:
+    """Shutdown progress and whether the recording can be read on its own."""
+
     writer_stopped: bool
-    run_close_state: str | None
+    run_close_state: Literal["open", "clean", "incomplete"] | None
     portable: bool
     reason: str | None
 
@@ -107,7 +125,7 @@ class Bundle:
 
 
 class Ticket:
-    """Only the recorder mutates reservation state, under its admission lock."""
+    """Pass this recorder-issued operation ticket to finish_operation once."""
     __slots__ = ("owner", "operation_id", "encoded", "phase", "reserved")
 
     def __init__(self, owner, operation_id, encoded):

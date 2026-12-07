@@ -3,10 +3,16 @@
 This boundary does not observe wire identities or emulate the SDK's request
 conversion. The host owns transport, iteration, retries and provider cleanup.
 """
+from __future__ import annotations
+
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Coroutine
 from functools import wraps
 import inspect
+from typing import Any, Generic, Literal, Protocol, Self, TYPE_CHECKING, TypeVar, overload
+
+from .. import Recorder
+from .._types import _RetentionPolicy
 
 try:
     # Require the named optional SDK at this integration boundary only.
@@ -17,6 +23,10 @@ except ImportError as error:
 
 from ._common import capture_scope, claim_evidence, copy_json, validate_label, validate_retention_policy
 from ._model_stream import StreamCapture, cleanup_stream, read_chunk
+from ._typing import _ModelAnnotations, _ModelInsertions
+
+if TYPE_CHECKING:
+    from any_llm.types.completion import ChatCompletionMessage
 
 
 __all__ = ["ModelEvidence", "ModelDecision", "wrap_model"]
@@ -27,6 +37,17 @@ _OLLAMA_OPTIONS = frozenset((
     "frequency_penalty", "stop", "num_ctx", "num_batch",
 ))
 _NON_BODY = frozenset(("timeout", "session_label"))
+
+_Chunk = TypeVar("_Chunk")
+_ChunkCo = TypeVar("_ChunkCo", covariant=True)
+_NativeResult = TypeVar("_NativeResult")
+_NativeResultCo = TypeVar("_NativeResultCo", covariant=True)
+
+
+class _CloseableIterator(Protocol[_ChunkCo]):
+    def __anext__(self) -> Awaitable[_ChunkCo]: ...
+
+    def aclose(self) -> Awaitable[None]: ...
 
 
 def _supplied_body(bound):
@@ -46,22 +67,25 @@ def _supplied_body(bound):
     return body
 
 
-class _ObservedIterator:
+class _ObservedIterator(Generic[_ChunkCo]):
     """The native AnyLLM iterator protocol, without OpenAI-only conveniences."""
-    def __init__(self, native, call):
+    def __init__(self, native: _CloseableIterator[_ChunkCo], call: ModelCall) -> None:
         self._native = native
         self._capture = StreamCapture(
             call, representation="anyllm_ollama_stream/1",
             tool_terminal_reasons=frozenset(("stop", "tool_calls")),
         )
 
-    def __aiter__(self):
+    def __aiter__(self) -> Self:
+        """Return the stream for caller-driven async iteration."""
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> _ChunkCo:
+        """Read and return the next native chunk."""
         return await read_chunk(self._native, self._capture)
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """Close the native iterator and record the terminal observation."""
         return await cleanup_stream(self._capture, self._native.aclose)
 
 
@@ -73,14 +97,48 @@ def _is_closeable_iterator(native):
         return False
 
 
-def wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=None):
-    """Decorate the bound provider call while preserving its supplied arguments."""
+class _NativeOllamaCreate(Protocol[_NativeResultCo, _ChunkCo]):
+    @overload
+    async def __call__(self, model: str, messages: list[dict[str, Any] | ChatCompletionMessage], *,
+                       stream: Literal[True]) -> AsyncIterator[_ChunkCo]: ...
+
+    @overload
+    async def __call__(self, model: str, messages: list[dict[str, Any] | ChatCompletionMessage], *,
+                       stream: Literal[False] | None = None) -> _NativeResultCo: ...
+
+
+class _RecordedOllamaCreate(Protocol[_NativeResultCo, _ChunkCo]):
+    @overload
+    def __call__(self, model: str, messages: list[dict[str, Any] | ChatCompletionMessage], *,
+                 stream: Literal[True], evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **native_kwargs: Any) -> Coroutine[Any, Any, _ObservedIterator[_ChunkCo]]: ...
+
+    @overload
+    def __call__(self, model: str, messages: list[dict[str, Any] | ChatCompletionMessage], *,
+                 stream: Literal[False] | None = None, evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **native_kwargs: Any) -> Coroutine[Any, Any, _NativeResultCo]: ...
+
+    @overload
+    def __call__(self, model: str, messages: list[dict[str, Any] | ChatCompletionMessage], *,
+                 stream: bool, evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **native_kwargs: Any) -> Coroutine[Any, Any, _NativeResultCo | _ObservedIterator[_ChunkCo]]: ...
+
+
+def wrap_model(recorder: Recorder, native_acompletion: _NativeOllamaCreate[_NativeResult, _Chunk], *,
+               instance_id: str, retention_policy: _RetentionPolicy | None = None
+               ) -> _RecordedOllamaCreate[_NativeResult, _Chunk]:
+    """Wrap a bound provider method, forwarding native values and closeable streams."""
     validate_label(instance_id, "instance_id")
     validate_retention_policy(retention_policy)
     signature = inspect.signature(native_acompletion)
 
     @wraps(native_acompletion)
-    def create(*native_args, evidence=None, annotations=None, insertions=(), **native_kwargs):
+    def create(*native_args: Any, evidence: ModelEvidence | None = None,
+               annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+               **native_kwargs: Any) -> Coroutine[Any, Any, Any]:
         bound = signature.bind(*native_args, **native_kwargs)
         evidence = claim_evidence(evidence, ModelEvidence)
         scope = capture_scope(evidence, recorder)
@@ -104,4 +162,8 @@ def wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=No
 
         return execute()
 
+    create.__doc__ = (
+        "Return lazy provider work with the supplied native arguments. "
+        "Optionally pass evidence, annotations and insertions for capture."
+    )
     return create

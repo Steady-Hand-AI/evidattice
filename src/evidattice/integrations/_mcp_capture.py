@@ -1,19 +1,20 @@
 """One SDK-independent operation workflow for the explicit MCP facades."""
 
 from .. import MISSING
+from .._types import CaptureResult
 from ._common import (
     EvidenceBase, capture_call, copy_json, policy_retention, validate_label,
 )
 
 
 class OperationEvidence(EvidenceBase):
-    """One invocation's admission receipts; no native inputs or results are kept."""
+    """Collect nullable start and terminal receipts and losses for one invocation."""
     __slots__ = ("start", "terminal")
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.start = None
-        self.terminal = None
+        self.start: CaptureResult | None = None
+        self.terminal: CaptureResult | None = None
 
 
 def _freeze_arguments(arguments, evidence):

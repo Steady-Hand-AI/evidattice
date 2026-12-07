@@ -3,9 +3,16 @@
 The host retains its native client, retry policy, results, and stream lifecycle.
 Only submitted ordinary JSON and actually consumed responses are observed.
 """
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from functools import wraps
 import inspect
+from typing import Any, Literal, Protocol, TYPE_CHECKING, TypeVar, overload
+
+from .. import Recorder
+from .._types import _RetentionPolicy
 
 try:
     from openai import AsyncStream
@@ -15,13 +22,76 @@ except ImportError as error:
 from ._common import capture_scope, claim_evidence, validate_label, validate_retention_policy
 from ._model_capture import ModelCall, ModelDecision, ModelEvidence
 from ._model_stream import ObservedStream
+from ._typing import _ModelAnnotations, _ModelInsertions
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessageParam
 
 
 __all__ = ["ModelEvidence", "ModelDecision", "wrap_model"]
 
 
-def wrap_model(recorder, native_create, *, instance_id, retention_policy=None, record_usage=False):
-    """Decorate one bound native method; invocation itself schedules no work.
+_NativeResult = TypeVar("_NativeResult")
+_NativeResultCo = TypeVar("_NativeResultCo", covariant=True)
+
+
+class _NativeChatCreate(Protocol):
+    @overload
+    async def __call__(self, *, messages: Iterable[ChatCompletionMessageParam], model: str,
+                       stream: Literal[False] = False) -> ChatCompletion: ...
+
+    @overload
+    async def __call__(self, *, messages: Iterable[ChatCompletionMessageParam], model: str,
+                       stream: Literal[True]) -> AsyncStream[ChatCompletionChunk]: ...
+
+
+class _RecordedChatCreate(Protocol):
+    @overload
+    def __call__(self, *, messages: Iterable[ChatCompletionMessageParam], model: str,
+                 stream: Literal[False] | None = None, evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **sdk_kwargs: Any) -> Coroutine[Any, Any, ChatCompletion]: ...
+
+    @overload
+    def __call__(self, *, messages: Iterable[ChatCompletionMessageParam], model: str,
+                 stream: Literal[True], evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **sdk_kwargs: Any) -> Coroutine[Any, Any, ObservedStream[ChatCompletionChunk]]: ...
+
+    @overload
+    def __call__(self, *, messages: Iterable[ChatCompletionMessageParam], model: str,
+                 stream: bool, evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **sdk_kwargs: Any) -> Coroutine[Any, Any, ChatCompletion | ObservedStream[ChatCompletionChunk]]: ...
+
+
+class _RecordedCreate(Protocol[_NativeResultCo]):
+    def __call__(self, *, evidence: ModelEvidence | None = None,
+                 annotations: _ModelAnnotations | None = None, insertions: _ModelInsertions = (),
+                 **sdk_kwargs: Any) -> Coroutine[Any, Any, _NativeResultCo]: ...
+
+
+# The SDK overload models stream decoration. A host-supplied callable can have
+# its own keyword and result types, which are forwarded by the generic arm.
+@overload
+def wrap_model(recorder: Recorder, native_create: _NativeChatCreate, *,  # type: ignore[overload-overlap]
+               instance_id: str, retention_policy: _RetentionPolicy | None = None,
+               record_usage: bool = False) -> _RecordedChatCreate: ...
+
+
+@overload
+def wrap_model(recorder: Recorder, native_create: Callable[..., Awaitable[_NativeResult]], *,
+               instance_id: str, retention_policy: _RetentionPolicy | None = None,
+               record_usage: bool = False) -> _RecordedCreate[_NativeResult]: ...
+
+
+def wrap_model(recorder: Recorder, native_create: Callable[..., Awaitable[Any]], *,
+               instance_id: str, retention_policy: _RetentionPolicy | None = None,
+               record_usage: bool = False) -> _RecordedChatCreate | _RecordedCreate[Any]:
+    """Wrap a host's asynchronous create method and return an awaitable callable.
+
+    Supply fresh evidence and request annotations as needed. Native keyword
+    arguments are forwarded, and streaming calls return an observed stream.
 
     ``record_usage=False`` omits normalized ``details_json.usage`` on terminal
     ``model.response`` events. Ordinary body capture and retention can still
@@ -48,7 +118,8 @@ def wrap_model(recorder, native_create, *, instance_id, retention_policy=None, r
     signature = inspect.signature(native_create)
 
     @wraps(native_create)
-    def create(*, evidence=None, annotations=None, insertions=(), **sdk_kwargs):
+    def create(*, evidence: ModelEvidence | None = None, annotations: _ModelAnnotations | None = None,
+               insertions: _ModelInsertions = (), **sdk_kwargs: Any) -> Coroutine[Any, Any, Any]:
         signature.bind(**sdk_kwargs)
         evidence = claim_evidence(evidence, ModelEvidence)
         scope = capture_scope(evidence, recorder)
@@ -72,4 +143,8 @@ def wrap_model(recorder, native_create, *, instance_id, retention_policy=None, r
 
         return execute()
 
+    create.__doc__ = (
+        "Return lazy Chat Completions work with the supplied SDK keywords. "
+        "Optionally pass evidence, annotations and insertions for capture."
+    )
     return create

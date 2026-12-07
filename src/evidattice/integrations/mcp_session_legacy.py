@@ -61,7 +61,7 @@ class _LegacySessionObserver(_OperationObserver):
     __slots__ = ()
 
     def list_tools(self, cursor=None, *, params=None, evidence=None):
-        """Keep native cursor/params precedence and warning timing untouched."""
+        """Return lazy discovery with the native cursor and parameter precedence."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         return self._execute(self._native_list, (cursor,), {"params": params}, scope, evidence,
@@ -70,7 +70,7 @@ class _LegacySessionObserver(_OperationObserver):
 
     def call_tool(self, name, arguments=None, read_timeout_seconds=None,
                   progress_callback=None, *, meta=None, evidence=None, decision=None):
-        """Forward native timedelta, callback and metadata without serialization."""
+        """Return lazy tool execution, forwarding the native timeout and options."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         return self._execute(self._native_call,
@@ -94,7 +94,7 @@ class _LegacySessionObserver(_OperationObserver):
 
 
 def wrap_session(recorder, native_session, *, client_id, server_key=None, retention_policy=None):
-    """Observe an SDK1 session's methods; the caller still owns its lifecycle."""
+    """Wrap a host-owned MCP 1 session without taking over its lifecycle."""
     retention_policy = validate_retention_policy(retention_policy)
     client_id = validate_label(client_id, "client_id")
     server_key = validate_label(server_key, "server_key", optional=True)

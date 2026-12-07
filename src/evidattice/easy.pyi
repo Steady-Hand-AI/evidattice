@@ -1,0 +1,269 @@
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from os import PathLike
+from types import TracebackType
+from typing import Any, Generic, Literal, Never, ParamSpec, Protocol, Required, Self, TypedDict, TypeVar, overload
+
+from ._types import CaptureResult, CaptureScope, CloseResult, Health, _CaptureMode, _RetentionPolicy
+from ._values import MISSING, _Missing
+
+__all__ = ("AgentRecorder", "IntegrationError")
+
+_Path = str | PathLike[str]
+_MessageKey = TypeVar("_MessageKey", bound=str | None)
+_Value = TypeVar("_Value")
+_ModelResult = TypeVar("_ModelResult", covariant=True)
+_Parameters = ParamSpec("_Parameters")
+_ListParameters = ParamSpec("_ListParameters")
+_CallParameters = ParamSpec("_CallParameters")
+_ListResult = TypeVar("_ListResult", covariant=True)
+_CallResult = TypeVar("_CallResult", covariant=True)
+_Chunk = TypeVar("_Chunk", covariant=True)
+
+class _Diagnostic(TypedDict):
+    reason: str
+    hint: str
+    count: int
+
+class _NativeMCP(Protocol[_ListParameters, _ListResult, _CallParameters, _CallResult]):
+    def list_tools(
+        self, *args: _ListParameters.args, **kwargs: _ListParameters.kwargs,
+    ) -> Awaitable[_ListResult]: ...
+    def call_tool(
+        self, *args: _CallParameters.args, **kwargs: _CallParameters.kwargs,
+    ) -> Awaitable[_CallResult]: ...
+
+# Recognize literal payloads while leaving arbitrary native options in the mapping overload.
+class _ChatPayload(TypedDict, total=False):
+    model: Required[str]
+    messages: Required[object]
+    extra_body: object
+    extra_headers: object
+    extra_query: object
+    frequency_penalty: object
+    max_completion_tokens: object
+    max_tokens: object
+    metadata: object
+    n: object
+    parallel_tool_calls: object
+    presence_penalty: object
+    response_format: object
+    seed: object
+    stop: object
+    stream_options: object
+    temperature: object
+    timeout: object
+    tools: object
+    tool_choice: object
+    top_p: object
+
+class _StreamingPayload(_ChatPayload):
+    stream: Literal[True]
+
+class _NonStreamingPayload(_ChatPayload, total=False):
+    stream: Literal[False] | None
+
+class _ChatStream(Protocol[_Chunk]):
+    def __aiter__(self) -> AsyncIterator[_Chunk]: ...
+    async def close(self) -> None: ...
+    async def __aenter__(self) -> Self: ...
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None, /,
+    ) -> None: ...
+
+class _StreamingCreate(Protocol[_Chunk]):
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[True],
+    ) -> Awaitable[_ChatStream[_Chunk]]: ...
+
+class _ChatCreate(Protocol[_ModelResult, _Chunk]):
+    @overload
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[False] = False,
+    ) -> Awaitable[_ModelResult]: ...
+    @overload
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[True],
+    ) -> Awaitable[_ChatStream[_Chunk]]: ...
+
+class IntegrationError(ValueError):
+    reason: str
+    hint: str
+    def __init__(self, reason: str, hint: str) -> None: ...
+
+class AgentRecorder:
+    path: _Path | None
+    strict: bool
+    binding_limit: int
+    prepared_byte_limit: int
+    key_byte_limit: int
+    def __init__(
+        self,
+        path: _Path | None = None,
+        *,
+        capture: _CaptureMode = "metadata",
+        comparisons: bool = True,
+        all_model_calls_recorded: bool = False,
+        strict: bool = False,
+        binding_limit: int = 1024,
+        prepared_byte_limit: int = 1048576,
+        key_byte_limit: int = 256,
+        limits: Mapping[str, int] | None = None,
+        environment: object = None,
+        retention_policy: _RetentionPolicy | None = None,
+    ) -> None: ...
+    @property
+    def diagnostics(self) -> tuple[_Diagnostic, ...]: ...
+    def start(self, path: _Path | None | _Missing = MISSING) -> Self: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]: ...
+    def conversation(
+        self,
+        name: str,
+        *,
+        is_tool_message: Callable[[Any], bool] | None = None,
+        key: Callable[[Any], str | None] | None = None,
+    ) -> Conversation: ...
+    def mcp(
+        self,
+        native: _NativeMCP[_ListParameters, _ListResult, _CallParameters, _CallResult],
+        *,
+        name: str = "tools",
+        kind: Literal["client", "session"] = "client",
+    ) -> _MCP[_ListParameters, _ListResult, _CallParameters, _CallResult]: ...
+    def close(self, timeout: float = 5.0) -> CloseResult | None: ...
+    async def aclose(self, timeout: float = 5.0) -> CloseResult | None: ...
+    def health(self) -> Health | None: ...
+    def finalize(self, timeout: float = 5.0) -> CloseResult | None: ...
+
+class Conversation:
+    name: str
+    @property
+    def binding_count(self) -> int: ...
+    @property
+    def prepared_bytes(self) -> int: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None, /,
+    ) -> Literal[False]: ...
+    def turn(
+        self, prompt: object, *, dataset_item_id: str | None = None, repeat_index: int | None = None,
+    ) -> _Turn: ...
+    @overload
+    def model_call(
+        self,
+        payload: Mapping[str, object],
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: None = None,
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[Never]: ...
+    @overload
+    def model_call(
+        self,
+        payload: _StreamingPayload,
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: _StreamingCreate[_Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ChatStream[_Chunk]]: ...
+    @overload
+    def model_call(
+        self,
+        payload: _NonStreamingPayload,
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: _ChatCreate[_ModelResult, _Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ModelResult]: ...
+    @overload
+    def model_call(
+        self,
+        payload: Mapping[str, object],
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: _ChatCreate[_ModelResult, _Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ModelResult | _ChatStream[_Chunk]]: ...
+    @overload
+    def model_call(
+        self,
+        payload: Mapping[str, object],
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: Callable[..., Awaitable[_ModelResult]] | None,
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ModelResult]: ...
+    def host_call(self, name: str, arguments: object) -> _Choice: ...
+
+class _Turn:
+    scope: CaptureScope | None
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None, /,
+    ) -> Literal[False]: ...
+
+class _Model(Generic[_ModelResult]):
+    scope: CaptureScope | None
+    request: CaptureResult | None
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]: ...
+    def done(self, response: _Value) -> _Value: ...
+    def create(self) -> Awaitable[_ModelResult]: ...
+    def choice(
+        self,
+        name: str,
+        arguments: object,
+        *,
+        raw: object = None,
+        choice_index: int | None = None,
+        tool_index: int | None = None,
+    ) -> _Choice: ...
+
+class _Choice:
+    receipt: CaptureResult | None
+    scope: CaptureScope | None
+    def run(self, *, local: bool = False) -> _Attempt: ...
+    def answer(
+        self, message: _Value, *, prepared: bool = False, key: str | None | _Missing = MISSING,
+    ) -> _Value: ...
+
+class _Attempt:
+    scope: CaptureScope | None
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None, /,
+    ) -> Literal[False]: ...
+    def call(
+        self, function: Callable[_Parameters, _Value], *args: _Parameters.args, **kwargs: _Parameters.kwargs,
+    ) -> _Value: ...
+    async def acall(
+        self, function: Callable[_Parameters, Awaitable[_Value]], *args: _Parameters.args,
+        **kwargs: _Parameters.kwargs,
+    ) -> _Value: ...
+    def answer(
+        self, message: _Value, *, prepared: bool = False, key: str | None | _Missing = MISSING,
+    ) -> _Value: ...
+
+class _MCP(Generic[_ListParameters, _ListResult, _CallParameters, _CallResult]):
+    def list_tools(
+        self, *args: _ListParameters.args, **kwargs: _ListParameters.kwargs,
+    ) -> Coroutine[Any, Any, _ListResult]: ...
+    def call_tool(
+        self, *args: _CallParameters.args, **kwargs: _CallParameters.kwargs,
+    ) -> Coroutine[Any, Any, _CallResult]: ...

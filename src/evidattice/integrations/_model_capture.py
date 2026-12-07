@@ -6,6 +6,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 from .. import MISSING
 from .._capture import _normalize_usage
+from .._types import CaptureResult
 from ._common import EvidenceBase, capture_call, copy_json, policy_retention
 
 
@@ -14,14 +15,14 @@ TRANSPORT_OPTIONS = frozenset(("extra_headers", "extra_query", "timeout"))
 
 
 class ModelEvidence(EvidenceBase):
-    """Call-local admitted receipts shared by the named model observers."""
+    """Collect request and response receipts, tool decisions, and losses for one call."""
     __slots__ = ("request", "response", "decisions")
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.request = None
-        self.response = None
-        self.decisions = ()
+        self.request: CaptureResult | None = None
+        self.response: CaptureResult | None = None
+        self.decisions: tuple[ModelDecision, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ class ModelDecision:
     choice_index: int
     tool_index: int
     provider_ref: str | None
-    receipt: object
+    receipt: CaptureResult
 
 
 def usable_string(value):

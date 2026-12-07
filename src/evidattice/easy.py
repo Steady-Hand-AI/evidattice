@@ -61,10 +61,11 @@ def _cleanup(context, variable, token, owner, exc):
 
 
 class AgentRecorder:
-    """An inert, process-local recorder configuration; call start in the worker.
+    """Configure a recording destination and start it in the host worker.
 
-    ``None`` disables recording. ``all_model_calls_recorded`` is a host promise,
-    never inferred. Ledger limits apply per caller-owned conversation.
+    Use an explicit file or a directory that gets a new file on every start.
+    ``None`` disables recording. Set ``all_model_calls_recorded`` only when the
+    host captures every call. A ``with`` block starts and closes the recorder.
     """
     def __init__(self, path=None, *, capture="metadata", comparisons=True,
                  all_model_calls_recorded=False, strict=False, binding_limit=1024,
@@ -98,7 +99,7 @@ class AgentRecorder:
 
     @property
     def diagnostics(self):
-        """Bounded local integration notes; these are not persisted run claims."""
+        """Return local integration notes with their reason, hint, and count."""
         return tuple(dict(reason=reason, **entry) for reason, entry in self._notes.items())
 
     def _note(self, reason, hint, *, misuse=False):
@@ -150,13 +151,17 @@ class AgentRecorder:
         return False
 
     def conversation(self, name, *, is_tool_message=None, key=None):
-        """Own a bounded history ledger. Overloaded roles require a host predicate."""
+        """Return a named history ledger with optional tool-message and stable-key callbacks."""
         conv = Conversation(self, name, is_tool_message, key)
         self._conversations.add(conv)
         return conv
 
     def mcp(self, native, *, name="tools", kind="client"):
-        """Decorate only list_tools/call_tool; the host owns the native lifecycle."""
+        """Return a handle that observes a host-owned MCP client's discovery and calls.
+
+        Set ``kind="session"`` for a native client session. The host keeps its
+        client lifecycle and receives the native results.
+        """
         if kind not in ("client", "session"):
             raise ValueError("kind must be client or session")
         validate_label(name, "name")
@@ -191,19 +196,24 @@ class AgentRecorder:
         self._generation += 1
 
     def close(self, *args, **kwargs):
-        """Invalidate history, then close only the recorder (never native clients)."""
+        """Release conversation history and close the recorder with an optional ``timeout``.
+
+        Return the close receipt, or ``None`` when no recorder was initialized.
+        """
         self._invalidate()
         return None if self._recorder is None else self._recorder.close(*args, **kwargs)
 
     async def aclose(self, *args, **kwargs):
+        """Await a close receipt with an optional ``timeout``, or return ``None``."""
         self._invalidate()
         return None if self._recorder is None else await self._recorder.aclose(*args, **kwargs)
 
     def health(self):
+        """Return recorder health and queue usage, or ``None`` if uninitialized."""
         return None if self._recorder is None else self._recorder.health()
 
     def finalize(self, timeout=5.0):
-        """Retry existing core finalization after its writer has stopped."""
+        """Retry finalization after the writer stops, or return ``None`` if uninitialized."""
         return None if self._recorder is None else self._recorder.finalize(timeout=timeout)
 
 
@@ -220,7 +230,11 @@ class _Binding:
 
 
 class Conversation:
-    """Caller-owned occurrence ledger; keys are local to this conversation/run."""
+    """Track submitted tool answers across a host conversation.
+
+    Get a handle from ``AgentRecorder.conversation()``. A ``with`` block closes
+    the ledger on exit.
+    """
     def __init__(self, owner, name, predicate, key):
         if type(name) is not str or not name or len(name.encode("utf-8")) > 256:
             raise ValueError("conversation name must be a nonempty string of at most 256 UTF-8 bytes")
@@ -235,10 +249,12 @@ class Conversation:
 
     @property
     def binding_count(self):
+        """Number of retained answer bindings in this conversation."""
         return len(self._bindings)
 
     @property
     def prepared_bytes(self):
+        """Bytes retained for tool answers declared as prepared."""
         return self._prepared_bytes
 
     def _valid(self, *, misuse=False):
@@ -251,6 +267,7 @@ class Conversation:
         return valid
 
     def close(self):
+        """Clear this conversation's bindings and close its handle."""
         self._bindings.clear()
         self._prepared_bytes = 0
         self._closed = True
@@ -263,18 +280,20 @@ class Conversation:
         return False
 
     def turn(self, prompt, *, dataset_item_id=None, repeat_index=None):
+        """Wrap a host turn with its JSON prompt and optional dataset and repeat metadata."""
         return _Turn(self, prompt, dataset_item_id, repeat_index)
 
     def model_call(self, payload, *, message_keys=None, create=None, name="model", record_usage=False):
-        """Observe manual JSON, or the named native OpenAI create method.
+        """Observe submitted arguments and optional stable keys for their messages.
 
-        With ``create=client.chat.completions.create``, await ``call.create()``;
-        the existing SDK adapter owns response projection and consumed streaming.
+        For manual JSON, submit the exposed response with ``call.done()``.
+        With ``create=client.chat.completions.create``, await ``call.create()``
+        to receive the native response or stream.
         """
         return _Model(self, payload, message_keys, create, name, record_usage)
 
     def host_call(self, name, arguments):
-        """An explicitly host-initiated operation, without a model decision."""
+        """Return a choice for a host-selected tool name and its JSON arguments."""
         return _Choice(self, name, arguments, None, self._current_scope())
 
     def _current_scope(self):
@@ -400,6 +419,8 @@ class Conversation:
 
 
 class _Turn:
+    """Synchronous context for a host application turn."""
+
     def __init__(self, conv, prompt, dataset_item_id, repeat_index):
         self.conv, self.prompt = conv, prompt
         self.dataset_item_id, self.repeat_index = dataset_item_id, repeat_index
@@ -435,6 +456,8 @@ class _Turn:
 
 
 class _Model:
+    """Synchronous context for a manual or native model call."""
+
     def __init__(self, conv, payload, keys, create, name, record_usage):
         validate_label(name, "name")
         if type(record_usage) is not bool:
@@ -479,7 +502,7 @@ class _Model:
                                  model_call_id=self.request.model_call_id if _accepted(self.request) else None)
 
     def done(self, response):
-        """Record an exposed manual JSON response, returning it unchanged."""
+        """Record the manual JSON response and return the same response."""
         if self._done or not self._entered or self.native is not None:
             self.conv.owner._note("model_completion_invalid", "Call done once inside a manual model_call context.", misuse=True)
             return response
@@ -487,7 +510,7 @@ class _Model:
         return response
 
     def create(self):
-        """Return the lazy native OpenAI call, preserving SDK response/stream ownership."""
+        """Return the awaitable native call with its SDK response or stream."""
         if self.native is None:
             raise IntegrationError("model_create_invalid", "Set create=the native method and call create once inside its context.")
         if self._created or not self._entered or self._closed:
@@ -516,7 +539,7 @@ class _Model:
         return execute()
 
     def choice(self, name, arguments, *, raw=None, choice_index=None, tool_index=None):
-        """Declare the host-selected executable decision; never parse model text."""
+        """Return the host-selected tool choice. Use the SDK positions for native calls."""
         receipt = None
         if self.native is not None:
             valid_indices = all(type(index) is int and index >= 0
@@ -544,12 +567,15 @@ class _Model:
 
 
 class _Choice:
+    """A host-selected tool choice with one attempt context per invocation."""
+
     def __init__(self, conv, name, arguments, receipt, scope, *, turn=MISSING):
         self.conv, self.name, self.arguments, self.receipt, self.scope = conv, name, arguments, receipt, scope
         self.turn = _TURN.get() if turn is MISSING else turn
         self._count, self._only = 0, None
 
     def run(self, *, local=False):
+        """Return an invocation context. Set ``local=True`` for local tools."""
         return _Attempt(self, local)
 
     def _invoked(self, attempt):
@@ -557,7 +583,7 @@ class _Choice:
         self._only = attempt if self._count == 1 else None
 
     def answer(self, message, *, prepared=False, key=MISSING):
-        """Shorthand for exactly one actual invocation, never the latest success."""
+        """Bind the message to the one unambiguous invocation and return it unchanged."""
         if self._count == 1 and self._only is not None:
             return self._only.answer(message, prepared=prepared, key=key)
         unknown = _Attempt(self, False)
@@ -565,6 +591,8 @@ class _Choice:
 
 
 class _Attempt:
+    """Synchronous context for one tool invocation and its answer binding."""
+
     def __init__(self, choice, local):
         self.choice, self.local, self.scope = choice, local, choice.scope
         self._count, self._single = 0, None
@@ -613,6 +641,7 @@ class _Attempt:
         return result
 
     async def acall(self, function, *args, **kwargs):
+        """Await one local async function and return its native result."""
         if not self.local or not self._active:
             self.choice.conv.owner._note("local_attempt_required", "Use choice.run(local=True) around call/acall.", misuse=True)
             self._invoked()
@@ -628,7 +657,7 @@ class _Attempt:
         self._finished(receipt)
 
     def answer(self, message, *, prepared=False, key=MISSING):
-        """Bind this attempt only; return the exact caller message without mutation."""
+        """Bind the host's tool message to this invocation and return the same message."""
         return self.choice.conv._bind(self, message, prepared, key)
 
 
@@ -645,6 +674,8 @@ class _Scoped:
 
 
 class _MCP:
+    """Forward discovery and calls to a host-owned MCP client or session."""
+
     def __init__(self, owner, native, name, kind):
         self.owner, self.native, self.name, self.kind = owner, native, name, kind
 
@@ -682,7 +713,9 @@ class _MCP:
         return execute()
 
     def call_tool(self, *args, **kwargs):
+        """Forward native tool arguments and return an awaitable native result."""
         return self._call("call_tool", args, kwargs)
 
     def list_tools(self, *args, **kwargs):
+        """Forward native discovery options and return an awaitable native result."""
         return self._call("list_tools", args, kwargs)

@@ -17,7 +17,7 @@ class _MCPObserver(_OperationObserver):
     __slots__ = ()
 
     def list_tools(self, *, evidence=None, cursor=None, meta=None, cache_mode="use"):
-        """Snapshot invocation scope; observe the original options when awaited."""
+        """Return lazy discovery with the native pagination and cache options."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         options = {"cursor": cursor, "meta": meta, "cache_mode": cache_mode}
@@ -27,7 +27,7 @@ class _MCPObserver(_OperationObserver):
     def call_tool(self, name, arguments=None, read_timeout_seconds=None,
                   progress_callback=None, *, evidence=None, decision=None,
                   input_responses=None, request_state=None, meta=None):
-        """Create lazy work without a native coroutine, event, or reservation."""
+        """Return lazy tool execution, optionally attributed to a decision receipt."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         options = {"input_responses": input_responses, "request_state": request_state, "meta": meta}
@@ -38,7 +38,7 @@ class _MCPObserver(_OperationObserver):
 
 
 def wrap_mcp(recorder, native_client, *, client_id, server_key=None, retention_policy=None):
-    """Observe the host-owned MCP client's list_tools and call_tool methods."""
+    """Wrap a host-owned MCP client and preserve its discovery and tool results."""
     retention_policy = validate_retention_policy(retention_policy)
     client_id = validate_label(client_id, "client_id")
     server_key = validate_label(server_key, "server_key", optional=True)

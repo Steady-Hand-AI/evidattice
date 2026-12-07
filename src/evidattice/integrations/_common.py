@@ -36,11 +36,12 @@ class EvidenceBase:
     """One invocation's bounded diagnostics and exclusive receipt ownership."""
     __slots__ = ("_claimed", "losses")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._claimed = False
-        self.losses = ()
+        self.losses: tuple[str, ...] = ()
 
-    def add_loss(self, reason):
+    def add_loss(self, reason: str) -> None:
+        """Add a known diagnostic reason once for this invocation."""
         if reason not in LOSS_CODES:
             raise ValueError("Unknown integration loss code")
         if reason not in self.losses:

@@ -1,9 +1,21 @@
 """Bounded observation of chunks actually requested by the host."""
+from __future__ import annotations
+
 import asyncio
 import json
+from types import TracebackType
+from typing import Generic, Self, TYPE_CHECKING, TypeVar
 
 from ._model_capture import MAX_DECISIONS, exposed_index, project_model, usable_string
 
+if TYPE_CHECKING:
+    from httpx2 import Response
+    from openai import AsyncStream
+
+    from ._model_capture import ModelCall
+
+
+_Chunk = TypeVar("_Chunk")
 
 MAX_BYTES = 1_048_576
 MAX_CHOICES = 64
@@ -262,29 +274,35 @@ async def cleanup_stream(capture, method, *args, state="partial"):
     return result
 
 
-class ObservedStream:
+class ObservedStream(Generic[_Chunk]):
     """Delegate native reads and cleanup; the recorder never drives the stream."""
-    def __init__(self, native, call):
+    def __init__(self, native: AsyncStream[_Chunk], call: ModelCall) -> None:
         self._native = native
         self._capture = StreamCapture(call)
 
     @property
-    def response(self):
+    def response(self) -> Response:
+        """The native transport response."""
         return self._native.response
 
-    def __aiter__(self):
+    def __aiter__(self) -> Self:
+        """Return the stream for caller-driven async iteration."""
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> _Chunk:
+        """Read and return the next native chunk."""
         return await read_chunk(self._native, self._capture)
 
-    async def close(self):
+    async def close(self) -> None:
+        """Close the native response and record the terminal observation."""
         return await cleanup_stream(self._capture, self._native.close)
 
-    async def aclose(self):
+    async def aclose(self) -> None:
+        """Close the native response asynchronously."""
         return await cleanup_stream(self._capture, self._native.aclose)
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
+        """Enter the native stream and return its observation wrapper."""
         try:
             await self._native.__aenter__()
         except asyncio.CancelledError:
@@ -295,6 +313,8 @@ class ObservedStream:
             raise
         return self
 
-    async def __aexit__(self, exc_type, exc, traceback):
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
+                        traceback: TracebackType | None) -> None:
+        """Delegate async context exit and record why observation ended."""
         state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "partial"
         return await cleanup_stream(self._capture, self._native.__aexit__, exc_type, exc, traceback, state=state)
