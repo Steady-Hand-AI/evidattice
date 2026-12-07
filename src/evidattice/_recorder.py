@@ -27,9 +27,9 @@ from ._logging import emit
 from ._types import (
     Capacity, CaptureRejected, CaptureResult, CaptureScope, CloseResult, Health,
     RecorderError, Ticket, _CacheServedFacts, _CaptureMode, _CoverageInput,
-    _HostToolResultFacts, _JSONObject, _JSONValue, _ModelRequestFacts,
-    _ModelResponseFacts, _ModelToolCallFacts,
-    _ObservationFactsInput, _OperationRetentionInput, _TerminalErrorInput,
+    _JSONObject, _JSONValue, _ModelResponseFacts, _ModelToolCallFacts,
+    _ObservationFactsInput, _OperationRetentionInput, _OptionalObservationFacts,
+    _TerminalErrorInput,
 )
 from ._values import InvalidInput, MISSING, _Missing, freeze, json_text, validate_control
 
@@ -322,9 +322,10 @@ class Recorder:
                 facts: _JSONObject | None = None) -> CaptureResult: ...
 
     @overload
-    def observe(self, kind: Literal["model.request"], *, scope: CaptureScope,
+    def observe(self, kind: Literal["model.request", "model.response", "host.tool_result"], *,
+                scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
-                facts: _ModelRequestFacts) -> CaptureResult: ...
+                facts: _OptionalObservationFacts) -> CaptureResult: ...
 
     @overload
     def observe(self, kind: Literal["model.tool_call"], *, scope: CaptureScope,
@@ -335,11 +336,6 @@ class Recorder:
     def observe(self, kind: Literal["model.response"], *, scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
                 facts: _ModelResponseFacts) -> CaptureResult: ...
-
-    @overload
-    def observe(self, kind: Literal["host.tool_result"], *, scope: CaptureScope,
-                payload: _JSONValue | _Missing = MISSING,
-                facts: _HostToolResultFacts) -> CaptureResult: ...
 
     @overload
     def observe(self, kind: Literal["cache.served"], *, scope: CaptureScope,

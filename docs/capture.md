@@ -32,9 +32,53 @@ rec.finalize(timeout=5.0) -> CloseResult
   {"producers": {"model": "provider-observer", "host": "host-observer", "mcp": "client-observer"}, "model_complete": false}
   ```
 
-  All three keys are required. `null` declares a boundary unavailable; captures for it are rejected. `model_complete` defaults to `false` and cannot be `true` without a model producer.
+  All three keys in `producers` are required. `null` declares a boundary unavailable; captures for it are rejected. `model_complete` defaults to `false` and cannot be `true` without a model producer.
 - **`path`.** A new file in an existing directory. An existing file, or a `-wal`, `-shm` or `-journal` sibling, raises `FileExistsError`. Nothing is overwritten, resumed or migrated. Configuration errors raise `ValueError`; storage failure raises `RecorderError`.
 - **Processes.** One recorder per process, each with its own path, created inside the worker. A recorder inherited through fork refuses every call with `wrong_process`.
+
+### Typed metadata
+
+Pass application-defined `TypedDict` records directly. This example leaves `model_complete` at its default and declares only `owner` for the cache observation.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal, TypedDict
+
+from evidattice import Recorder
+
+
+class Producers(TypedDict):
+    model: str | None
+    host: str | None
+    mcp: str | None
+
+
+class Coverage(TypedDict):
+    producers: Producers
+
+
+class CacheFacts(TypedDict):
+    owner: Literal["host"]
+
+
+coverage: Coverage = {"producers": {"model": None, "host": "app-cache", "mcp": None}}
+facts: CacheFacts = {"owner": "host"}
+
+with TemporaryDirectory() as directory:
+    recorder = Recorder(Path(directory) / "cache.sqlite", capture="metadata", coverage=coverage)
+    try:
+        receipt = recorder.observe("cache.served", scope=recorder.capture_scope(), facts=facts)
+        if receipt.status != "accepted":
+            raise RuntimeError(receipt.reason)
+    finally:
+        closed = recorder.close()
+    if not closed.portable:
+        raise RuntimeError(closed.reason)
+    print(receipt.status, closed.portable)
+```
+
+Mypy can accept a record with a wrongly typed optional field when the required fields match. The recorder validates supplied values at runtime. Invalid configuration, including malformed `coverage`, raises `ValueError` before creating the database. Check `status` and `reason` on each capture receipt. An observation or operation with malformed metadata returns `rejected` with reason `invalid_input`. [Capture receipts](#receipts)
 
 ## Limits
 
