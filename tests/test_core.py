@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from types import MappingProxyType
+from typing import TypedDict
 
 import pytest
 from packaging.requirements import Requirement
@@ -147,6 +149,76 @@ def test_plain_json_turn_and_rejected_inner_json_scope(tmp_path):
         ).fetchone()
         assert json.loads(body) == prompt
         assert db.execute('SELECT turn_id, kind FROM events').fetchall() == [(turn_id, 'cache.served')]
+
+
+def test_metadata_rejection_keeps_writer_scope_and_ticket_usable(tmp_path):
+    path = tmp_path / 'metadata.sqlite'
+    for coverage in (MappingProxyType(COVERAGE), {'producers': {**COVERAGE['producers'], 'host': object()}}):
+        with pytest.raises(ValueError):
+            Recorder(path, capture='metadata', coverage=coverage)
+        assert not path.exists()
+
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE, limits=MappingProxyType({'ordinary_items': 16}))
+    try:
+        assert rec.health().ordinary.max_slots == 16
+        with rec.turn('metadata') as turn:
+            for facts in (UserDict({'owner': 'host'}), {'owner': 'host', 'ttl_ms': object()}):
+                receipt = rec.observe('cache.served', scope=turn.scope, facts=facts)
+                assert (receipt.status, receipt.reason, receipt.event_id) == ('rejected', 'invalid_input', None)
+            observed = rec.observe('cache.served', scope=turn.scope, facts={'owner': 'host', 'ttl_ms': 4})
+            assert observed.status == 'accepted'
+            request = rec.observe('model.request', scope=turn.scope, payload={'messages': []})
+            response = rec.observe('model.response', scope=turn.scope, payload={'content': 'response'}, facts={
+                'model_call_id': request.model_call_id, 'usage': {'prompt_tokens': 4, 'cached_tokens': object()},
+            })
+            assert response.status == 'accepted'
+
+            started = rec.start_operation(scope=turn.scope, client_id='peer', method='tools/call', arguments={})
+            assert started.status == 'accepted' and started.ticket is not None
+            error = {'origin': 'peer', 'type': 'failure', 'code': -32001}
+            for invalid in (MappingProxyType(error), {**error, 'code': object()}):
+                receipt = rec.finish_operation(started.ticket, status='protocol_error', error=invalid)
+                assert (receipt.status, receipt.reason, receipt.event_id) == ('rejected', 'invalid_input', None)
+            completed = rec.finish_operation(started.ticket, status='protocol_error', error=error)
+            assert completed.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute("SELECT event_id FROM events WHERE kind = 'cache.served'").fetchall() == [
+            (observed.event_id,)]
+        usage, = db.execute('SELECT details_json FROM events WHERE event_id = ?', (response.event_id,)).fetchone()
+        assert json.loads(usage)['usage'] == {'prompt_tokens': 4, 'cached_tokens': None, 'cache_write_tokens': None}
+        assert db.execute('SELECT operation_id, status, error_code FROM operations').fetchall() == [
+            (started.operation_id, 'protocol_error', -32001)]
+        terminal, = db.execute("SELECT details_json FROM events WHERE kind = 'mcp.response'").fetchone()
+        assert json.loads(terminal)['error'] == error
+
+
+def test_application_typed_dict_prompts_persist_directly_and_in_lists(tmp_path):
+    class Sample(TypedDict):
+        label: str
+        count: int
+
+    path = tmp_path / 'application-json.sqlite'
+    sample: Sample = {'label': 'fixture', 'count': 3}
+    samples: list[Sample] = [sample]
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with rec.turn(sample) as single:
+            assert single.receipt.status == 'accepted'
+        with rec.turn(samples) as group:
+            assert group.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        bodies = {turn_id: json.loads(body) for turn_id, body in db.execute(
+            'SELECT turns.turn_id, body_text FROM turns JOIN artifacts ON prompt_ref = artifact_id'
+        )}
+    assert bodies == {single.receipt.turn_id: sample, group.receipt.turn_id: samples}
+    assert type(bodies[single.receipt.turn_id]['count']) is int
+    assert type(bodies[group.receipt.turn_id][0]['count']) is int
 
 
 @pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'], ids=['main', 'wal', 'shm', 'journal'])

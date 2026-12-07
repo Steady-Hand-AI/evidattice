@@ -2,7 +2,7 @@
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 import json
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias
 
 if TYPE_CHECKING:
     from _collections_abc import dict_items
@@ -17,12 +17,21 @@ class _JSONArrayView(Protocol):
     def __iter__(self) -> Iterator["_JSONValue"]: ...
 
 
+# Mypy models user-defined TypedDict records with these declaration attributes.
+# Its items view exposes object values, so freeze still validates their contents.
+class _JSONTypedDictView(Protocol):
+    __required_keys__: ClassVar[frozenset[str]]
+    __optional_keys__: ClassVar[frozenset[str]]
+
+    def items(self) -> "dict_items[str, object]": ...
+
+
 # The concrete builtin views allow covariant reads from typed containers such
 # as dict[str, str] and list[str]. The nominal arms give literals a recursive
 # context. The recorder still validates exact builtin types and value bounds.
 _JSONObject: TypeAlias = dict[str, "_JSONValue"] | _JSONObjectView
 _JSONValue: TypeAlias = (
-    _JSONObject | list["_JSONValue"] | _JSONArrayView | str | int | float | bool | None
+    _JSONObject | _JSONTypedDictView | list["_JSONValue"] | _JSONArrayView | str | int | float | bool | None
 )
 _CaptureMode: TypeAlias = Literal["content", "metadata"]
 _Retention: TypeAlias = Mapping[str, object]
