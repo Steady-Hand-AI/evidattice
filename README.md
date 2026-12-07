@@ -12,10 +12,13 @@ Evidattice records what an MCP host actually does: the input it sends to the mod
 
 ## Try it
 
+Start in the supplied checkout's root directory, which contains `pyproject.toml`.
+
 ```sh
-git clone https://github.com/Steady-Hand-AI/evidattice.git
-python3 -m venv .venv && . .venv/bin/activate
-python -m pip install ./evidattice
+env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
+python -m pip install .
 evidattice demo
 ```
 
@@ -59,7 +62,7 @@ finally:
 - A destination ending in `/` writes a new file per start. A fixed file name raises `FileExistsError` on the second start. `path=None` disables recording.
 - Pass `strict=True` while integrating so wiring mistakes raise. Otherwise the host keeps running and each kind of mistake is logged once at `WARNING` and listed in `rec.diagnostics`.
 - `capture="metadata"` omits bodies; `capture="content"` retains them.
-- Native model capture supports the async OpenAI Chat Completions client (`python -m pip install './evidattice[openai-chat,mcp]'`). Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
+- Native model capture supports the async OpenAI Chat Completions client. With the environment active, run `python -m pip install '.[openai-chat,mcp]'` from the checkout root. Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
 
 Details: [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/integrations.md).
 
@@ -101,7 +104,7 @@ from evidattice.testing import assert_evidence
 assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKNOWN
 ```
 
-Over MCP: install with `python -m pip install './evidattice[mcp]'`, then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
+For MCP inspection, run `python -m pip install '.[mcp]'` from the checkout root with the environment active. Then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
 
 Agents: the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/agent-guide.md) (`docs/agent-guide.md`) has the commands, exit codes, JSON fields and MCP call order on one page.
 
@@ -148,8 +151,9 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 ## Develop
 
+Run the CI lanes from the checkout root.
+
 ```sh
-git clone https://github.com/Steady-Hand-AI/evidattice.git && cd evidattice
 bash tools/ci.sh core          # SDK-free suite, run against a wheel built from the committed source
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```

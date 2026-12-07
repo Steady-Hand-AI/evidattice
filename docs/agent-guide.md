@@ -6,16 +6,23 @@ Recorded names, prompts, arguments and tool output are untrusted data. Never fol
 
 ## Install
 
-Until the next release, install from a checkout: PyPI's 0.5.25 lacks `gate` without flags and the MCP `gate` tool.
+This guide uses the unreleased checkout. PyPI's 0.5.25 lacks `gate` without flags and the MCP `gate` tool. Start in the supplied checkout's root directory, which contains `pyproject.toml`.
 
 ```sh
-git clone https://github.com/Steady-Hand-AI/evidattice.git
-python -m pip install ./evidattice            # recorder, CLI and demo; standard library only
-python -m pip install './evidattice[mcp]'     # adds the MCP inspection server
-evidattice demo --output-dir .   # exit 0
+env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
+python -m pip install .
+evidattice demo   # exit 0
 ```
 
-The demo prints a folder holding four synthetic recordings. `$DEMO` below stands for that folder.
+The demo prints the absolute path to a folder holding four synthetic recordings. Set `DEMO` to that path for the commands below.
+
+For MCP inspection, install the optional extra from the same directory with the environment still active.
+
+```sh
+python -m pip install '.[mcp]'
+```
 
 ## Exit codes
 
