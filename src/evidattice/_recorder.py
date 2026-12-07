@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from types import MappingProxyType, TracebackType
-from typing import Literal, Protocol, TypedDict, cast, overload
+from typing import Literal, Protocol, cast, overload
 import uuid
 
 from . import _storage
@@ -26,23 +26,16 @@ from ._config import RESERVATION_BYTES, constructor_config, timeout_seconds
 from ._logging import emit
 from ._types import (
     Capacity, CaptureRejected, CaptureResult, CaptureScope, CloseResult, Health,
-    RecorderError, Ticket, _CaptureMode, _JSONObject, _JSONValue,
+    RecorderError, Ticket, _CacheServedFacts, _CaptureMode, _CoverageInput,
+    _HostToolResultFacts, _JSONObject, _JSONValue, _ModelRequestFacts,
+    _ModelResponseFacts, _ModelToolCallFacts,
+    _ObservationFactsInput, _OperationRetentionInput, _TerminalErrorInput,
 )
 from ._values import InvalidInput, MISSING, _Missing, freeze, json_text, validate_control
 
 
 _ObservationKind = Literal["model.request", "model.tool_call", "model.response",
                            "host.tool_result", "cache.served"]
-
-
-class _ModelResponseFacts(TypedDict, total=False):
-    complete: bool
-    retention: _JSONObject | None
-    instance_id: str | None
-    model_call_id: str | None
-    state: Literal["complete", "partial", "error", "cancelled"]
-    # The recorder normalizes provider usage before freezing the other facts.
-    usage: object
 
 
 REASONS = frozenset(("invalid_input", "invalid_scope", "unavailable_boundary", "capacity",
@@ -183,7 +176,7 @@ class Recorder:
     report queue admission, and the close result reports file portability.
     """
     def __init__(self, path: str | os.PathLike[str], *, capture: _CaptureMode,
-                 coverage: _JSONObject, comparisons: bool = True,
+                 coverage: _CoverageInput, comparisons: bool = True,
                  environment: _JSONValue = None, limits: Mapping[str, int] | None = None) -> None:
         self._creator_pid = os.getpid()
         self._coverage, self._environment, self._limits = constructor_config(
@@ -329,13 +322,33 @@ class Recorder:
                 facts: _JSONObject | None = None) -> CaptureResult: ...
 
     @overload
+    def observe(self, kind: Literal["model.request"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _ModelRequestFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["model.tool_call"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _ModelToolCallFacts) -> CaptureResult: ...
+
+    @overload
     def observe(self, kind: Literal["model.response"], *, scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
                 facts: _ModelResponseFacts) -> CaptureResult: ...
 
+    @overload
+    def observe(self, kind: Literal["host.tool_result"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _HostToolResultFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["cache.served"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _CacheServedFacts) -> CaptureResult: ...
+
     def observe(self, kind: _ObservationKind, *, scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
-                facts: _JSONObject | _ModelResponseFacts | None = None) -> CaptureResult:
+                facts: _ObservationFactsInput | None = None) -> CaptureResult:
         """Admit one observation with its scope, exposed JSON and kind-specific facts."""
         return self._capture(lambda preparation: preparation.observe(kind, scope, payload, facts), scope=scope)
 
@@ -344,7 +357,7 @@ class Recorder:
                         name: str | None = None, decision_id: str | None = None,
                         dispatch_event_id: str | None = None,
                         link_basis: Literal["none", "host_hook", "propagated"] = "none",
-                        complete: bool = True, retention: _JSONObject | None = None) -> CaptureResult:
+                        complete: bool = True, retention: _OperationRetentionInput | None = None) -> CaptureResult:
         """Record an MCP request and return its completion ticket when admitted."""
         return self._capture(lambda preparation: preparation.start(
             scope, client_id=client_id, method=method, arguments=arguments, server_key=server_key,
@@ -357,9 +370,9 @@ class Recorder:
                          result: _JSONValue | _Missing = MISSING,
                          resolution: Literal["remote", "client_cache", "host_cache", "local",
                                              "mixed", "unknown"] = "unknown",
-                         input_rounds: int | None = None, error: _JSONObject | None = None,
+                         input_rounds: int | None = None, error: _TerminalErrorInput | None = None,
                          text_paths: list[str] | None = None,
-                         complete: bool = True, retention: _JSONObject | None = None) -> CaptureResult:
+                         complete: bool = True, retention: _OperationRetentionInput | None = None) -> CaptureResult:
         """Complete a reserved MCP operation with its terminal outcome and result."""
         if not self._in_creator_process():
             return CaptureResult("rejected", "wrong_process")
