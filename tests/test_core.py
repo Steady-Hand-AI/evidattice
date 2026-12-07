@@ -1,4 +1,5 @@
 """Installed foundation checks: construction, turns, immutable receipts and scope."""
+from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 from importlib import metadata, resources
 import hashlib
@@ -10,7 +11,7 @@ import pytest
 from packaging.requirements import Requirement
 from pytest_check import check
 
-from evidattice import Recorder, RecorderError
+from evidattice import Recorder, RecorderError, inspect
 
 
 COVERAGE = {'producers': {'model': 'test.model', 'host': 'test.host', 'mcp': 'test.mcp'},
@@ -62,6 +63,60 @@ def test_installed_foundation_turn_prompt_conditions_and_schema(tmp_path):
                  health.completion.used_slots, health.completion.used_bytes), ('stopped', 0, 0, 0, 0),
                 msg='Orderly drained close releases both capacity pools while preserving stopped admission')
 
+
+@pytest.mark.parametrize(('fields', 'expected'), [
+    ({}, (None, None)),
+    ({'dataset_item_id': None, 'repeat_index': None}, (None, None)),
+    ({'dataset_item_id': 'entrée-雪'}, ('entrée-雪', None)),
+    ({'repeat_index': 0}, (None, 0)),
+    ({'dataset_item_id': 'fixture-2', 'repeat_index': 2**63 - 1}, ('fixture-2', 2**63 - 1)),
+], ids=['omitted', 'null', 'unicode-item', 'zero-repeat', 'both-with-max-repeat'])
+def test_turn_writes_optional_dataset_fields(tmp_path, fields, expected):
+    path = tmp_path / 'dataset.sqlite'
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE)
+    try:
+        with rec.turn('prompt', **fields) as turn:
+            assert turn.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    identifiers = (rec.capture_scope().run_id, turn.receipt.turn_id)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        row, = db.execute('SELECT run_id, turn_id, dataset_item_id, repeat_index FROM turns')
+    result = inspect.explain(path, *identifiers)
+    assert result['ok'] is True
+    observed = result['data']['turn']
+    assert row[:2] == (observed['run_id'], observed['turn_id']) == identifiers
+    for pair in (row[2:], (observed['dataset_item_id'], observed['repeat_index'])):
+        assert pair == expected
+        assert tuple(map(type, pair)) == tuple(map(type, expected))
+
+
+@pytest.mark.parametrize('fields', [
+    {'dataset_item_id': 19},
+    {'dataset_item_id': '\ud800'},
+    {'dataset_item_id': 'é' * 129},
+    {'repeat_index': True},
+    {'repeat_index': -1},
+    {'repeat_index': '1'},
+    {'repeat_index': 2**63},
+], ids=['nonstring-item', 'unencodable-item', 'oversized-item', 'boolean-repeat',
+        'negative-repeat', 'noninteger-repeat', 'unrepresentable-repeat'])
+def test_invalid_dataset_fields_reject_before_admission(tmp_path, fields):
+    path = tmp_path / 'invalid-dataset.sqlite'
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE)
+    try:
+        with rec.turn('invalid', **fields) as invalid:
+            assert (invalid.receipt.status, invalid.receipt.reason, invalid.receipt.turn_id) == (
+                'rejected', 'invalid_input', None)
+        with rec.turn('neighbor', dataset_item_id='valid', repeat_index=0) as valid:
+            assert valid.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT turn_id, dataset_item_id, repeat_index FROM turns').fetchall() == [
+            (valid.receipt.turn_id, 'valid', 0)]
 
 @pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'], ids=['main', 'wal', 'shm', 'journal'])
 def test_existing_file_or_sidecar_is_never_overwritten(tmp_path, suffix):

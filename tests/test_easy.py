@@ -62,6 +62,33 @@ def test_inert_core_import_and_disabled_host(tmp_path):
     assert disabled.finalize() is None
 
 
+def test_conversation_turn_forwards_dataset_fields(tmp_path):
+    path = tmp_path / 'conversation-dataset.sqlite'
+    with AgentRecorder(path) as agent:
+        with agent.conversation('chat') as conv:
+            with conv.turn('prompt', dataset_item_id='entrée-雪', repeat_index=0):
+                replay(conv, [])
+    row, = rows(path, 'turns')
+    assert (row['conversation_id'], row['dataset_item_id'], row['repeat_index']) == ('chat', 'entrée-雪', 0)
+    assert type(row['repeat_index']) is int
+    request, = [event for event in rows(path) if event['kind'] == 'model.request']
+    assert (request['run_id'], request['turn_id']) == (row['run_id'], row['turn_id'])
+
+
+@pytest.mark.parametrize('fields', [{'dataset_item_id': 19}, {'repeat_index': True}],
+                         ids=['nonstring-item', 'boolean-repeat'])
+def test_invalid_conversation_turn_leaves_only_valid_neighbor(tmp_path, fields):
+    path = tmp_path / 'invalid-conversation-dataset.sqlite'
+    with AgentRecorder(path) as agent:
+        with agent.conversation('invalid') as conv:
+            with conv.turn('invalid', **fields):
+                pass
+        with agent.conversation('neighbor') as conv:
+            with conv.turn('valid', dataset_item_id='valid', repeat_index=0):
+                pass
+    row, = rows(path, 'turns')
+    assert (row['conversation_id'], row['dataset_item_id'], row['repeat_index']) == ('neighbor', 'valid', 0)
+
 def test_manual_local_native_identity_and_cross_turn_replay(tmp_path):
     path = tmp_path / 'local.sqlite'
     native = {'value': ['alpha']}

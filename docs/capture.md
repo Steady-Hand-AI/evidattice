@@ -6,7 +6,8 @@ The core, SDK-free recording API (schema 6). Most hosts should use [`AgentRecord
 from evidattice import Recorder, RecorderError, MISSING
 
 Recorder(path, *, capture, coverage, comparisons=True, environment=None, limits=None)
-rec.turn(prompt, *, conversation_id=None, conditions=None)
+rec.turn(prompt, *, conversation_id=None, conditions=None,
+         dataset_item_id=None, repeat_index=None)
 rec.dispatch(*, action, name, arguments, decision_event_ids=(), complete=True)
 rec.capture_scope() -> CaptureScope
 rec.observe(kind, *, scope, payload=MISSING, facts=None) -> CaptureResult
@@ -70,6 +71,79 @@ Every capture call returns a `CaptureResult`: `status` (`accepted`, `rejected`, 
 - A rejected turn yields a disabled scope: captures in it return `invalid_scope` and are not attributed to an outer turn.
 - Turn exit records `host_outcome`: `returned`, `error` or `cancelled`. `capture_state` stays `unknown` until an orderly close, then becomes `complete` (turn ended, no loss, nothing unfinished) or `partial`.
 - `conditions` are stored with the turn; `condition_key` is the SHA-256 of their sorted compact JSON.
+
+`dataset_item_id` accepts a built-in string of up to 256 UTF-8 bytes, including the empty string. `repeat_index` accepts a built-in integer from `0` through `2**63 - 1`. Boolean values are invalid. For either field, omission and explicit `None` are stored as SQLite `NULL`. Invalid inputs return an `invalid_input` receipt on turn entry and create no turn row.
+
+## Build metadata and logical attempts
+
+Pass comparable inputs, such as a fixture version and a feature variant, in `turn(..., conditions=...)`. Put declared build identity, commit SHA, branch, parent, sequence, and date in the recorder's `environment` under a host-defined `build` key. The condition key hashes only `conditions`. For a known date, record its kind (for example, `build_utc` or `release_utc`) and its UTC value. Leave the date absent or use `{"type": "unknown", "value": null}` when the date is missing, conflicting, or ambiguous. Use only supplied date evidence.
+
+Put the host-issued attempt token under `environment["companion"]` when a recorder run belongs to one logical attempt. Give the token a project, suite, suite run, logical execution, attempt, authorized source slots, and lifetime. The host issues a fresh attempt ID on retry. In this convention the token is valid for the named attempt from its start through its end, and only for its listed slots. Associate each participating slot with its actual recorder-issued `run_id` and `turn_id` from an accepted turn. The token is declared metadata. Use a verified mapping for each cross-source association, even when labels match.
+
+With Evidattice installed in the active Python environment, run this SDK-free example. It creates temporary recordings and reads back the observed IDs, dates, and condition keys.
+
+```sh
+python -I -B - <<'PY'
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from evidattice import Recorder, inspect
+
+
+def record(root, attempt, build, variants):
+    path = root / f"{attempt}.sqlite"
+    token = {"project": "demo", "suite": "response-format", "suite_run": "local-sweep",
+             "logical_execution": "sample-17", "attempt": attempt,
+             "source_slots": ["host-recorder"], "lifetime": "one attempt"}
+    environment = {"build": build, "companion": token}
+    recorder = Recorder(path, capture="metadata", environment=environment,
+                        coverage={"producers": {"host": "example", "model": None, "mcp": None}})
+    observed = {}
+    try:
+        for variant in variants:
+            with recorder.turn("Example input", conditions={"fixture": "sample-v1", "variant": variant}) as turn:
+                assert turn.receipt.status == "accepted", turn.receipt.reason
+                observed[turn.scope.turn_id] = (turn.scope.run_id, variant)
+    finally:
+        closed = recorder.close()
+    assert closed.portable, closed.reason
+
+    result = inspect.query(path, """
+        SELECT run_id, turn_id, environment_json, condition_key
+        FROM runs JOIN turns USING (run_id)
+    """)
+    assert result["ok"], result["error"]
+    rows = result["data"]["rows"]
+    assert {row[1] for row in rows} == observed.keys()
+    keys = {}
+    for run_id, turn_id, metadata, key in rows:
+        captured_run, variant = observed[turn_id]
+        retained = json.loads(metadata)
+        assert run_id == captured_run and retained == environment
+        date = retained["build"].get("date", {"type": "unknown", "value": None})
+        print(token["attempt"], run_id, turn_id, variant, key, date)
+        keys[variant] = key
+    return keys
+
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    a = record(root, "attempt-1",
+               {"identity": "A", "date": {"type": "build_utc", "value": "2025-07-01T07:00:00Z"}},
+               ["brief"])
+    b = record(root, "attempt-2", {"identity": "B"}, ["brief", "detailed"])
+    c = record(root, "attempt-3",
+               {"identity": "C", "date": {"type": "unknown", "value": None,
+                                          "local_time": "2025-11-02T01:30:00",
+                                          "timezone": "America/New_York"}},
+               ["brief"])
+    assert a["brief"] == b["brief"] == c["brief"]
+    assert b["brief"] != b["detailed"]
+PY
+```
+
+The three `brief` turns share a condition key across builds. The `detailed` turn has a different key on build B. The printed dates show one declared UTC value and two unknowns. Each line carries its attempt label and the recorded run and turn IDs.
 
 ## Observations
 

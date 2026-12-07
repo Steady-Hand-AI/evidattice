@@ -262,8 +262,8 @@ class Conversation:
         self.close()
         return False
 
-    def turn(self, prompt):
-        return _Turn(self, prompt)
+    def turn(self, prompt, *, dataset_item_id=None, repeat_index=None):
+        return _Turn(self, prompt, dataset_item_id, repeat_index)
 
     def model_call(self, payload, *, message_keys=None, create=None, name="model", record_usage=False):
         """Observe manual JSON, or the named native OpenAI create method.
@@ -400,8 +400,9 @@ class Conversation:
 
 
 class _Turn:
-    def __init__(self, conv, prompt):
+    def __init__(self, conv, prompt, dataset_item_id, repeat_index):
         self.conv, self.prompt = conv, prompt
+        self.dataset_item_id, self.repeat_index = dataset_item_id, repeat_index
         self.scope = self.context = self.token = None
         self.closed = False
 
@@ -417,7 +418,8 @@ class _Turn:
         conv._turn = self
         rec = conv.owner._recorder
         if rec is not None:
-            self.context = rec.turn(self.prompt, conversation_id=conv.name)
+            self.context = rec.turn(self.prompt, conversation_id=conv.name,
+                                    dataset_item_id=self.dataset_item_id, repeat_index=self.repeat_index)
             self.context.__enter__()
             self.scope = rec.capture_scope()
         return self

@@ -8,7 +8,7 @@
 |---|---|
 | `AgentRecorder(path, ...)` | Where and how to record. Construction does nothing; `path=None` disables recording. |
 | `rec.conversation(name)` | One history across successive turns. Use separate conversations for concurrent turns. |
-| `conversation.turn(prompt)` | The lifetime of one application turn. |
+| `conversation.turn(prompt)` | The lifetime of one application turn. Optional `dataset_item_id` and `repeat_index` keyword arguments follow the [capture API](capture.md#scopes). |
 | `conversation.model_call(payload)` | The JSON the host submits. `call.done(response)` records the response. |
 | `call.choice(name, arguments)` | The tool call the host selected from the response. |
 | `choice.run()` → `attempt` | One actual invocation, even if its capture is rejected. |

@@ -265,8 +265,11 @@ class Recorder:
         if self._coverage["producers"][boundary] is None:
             raise CaptureRejected("unavailable_boundary")
 
-    def turn(self, prompt, *, conversation_id=None, conditions=None):
-        return _ScopeContext(self, "turn", {"prompt": prompt, "conversation_id": conversation_id, "conditions": conditions})
+    def turn(self, prompt, *, conversation_id=None, conditions=None, dataset_item_id=None, repeat_index=None):
+        return _ScopeContext(self, "turn", {
+            "prompt": prompt, "conversation_id": conversation_id, "conditions": conditions,
+            "dataset_item_id": dataset_item_id, "repeat_index": repeat_index,
+        })
 
     def dispatch(self, *, action, name, arguments, decision_event_ids=(), complete=True):
         return _ScopeContext(self, "dispatch", {"action": action, "name": name, "arguments": arguments,
@@ -296,9 +299,12 @@ class Recorder:
             turn_id = json.loads(ticket.encoded)["turn_id"]
         return self._capture(prepare, turn_id=turn_id)
 
-    def _turn_preparation(self, prompt, conversation_id, conditions):
+    def _turn_preparation(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
         self._require_boundary("host")
         validate_control(conversation_id, "conversation_id", nullable=True)
+        validate_control(dataset_item_id, "dataset_item_id", nullable=True)
+        if repeat_index is not None and (type(repeat_index) is not int or not 0 <= repeat_index < 2**63):
+            raise InvalidInput("repeat_index must be a nonnegative SQLite integer")
         prompt, conditions = freeze(prompt), freeze({} if conditions is None else conditions)
         if conditions is MISSING:
             raise InvalidInput("conditions must be declared JSON")
@@ -311,11 +317,16 @@ class Recorder:
                "started_at": self._utc_now(), "prompt_ref": artifact["artifact_id"],
                "conditions_json": json_text(conditions), "condition_key": condition_key,
                "coverage_json": json_text(self._coverage)}
+        if dataset_item_id is not None:
+            row["dataset_item_id"] = dataset_item_id
+        if repeat_index is not None:
+            row["repeat_index"] = repeat_index
         return Prepared(self, "turn.start", {"run_id": self._run_id, "turn": row, "artifacts": [artifact]},
                         CaptureResult("accepted", turn_id=turn_id))
 
-    def _enter_turn(self, prompt, conversation_id, conditions):
-        return self._capture(lambda preparation: self._turn_preparation(prompt, conversation_id, conditions), is_event=False)
+    def _enter_turn(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
+        return self._capture(lambda preparation: self._turn_preparation(
+            prompt, conversation_id, conditions, dataset_item_id, repeat_index), is_event=False)
 
     def _exit_turn(self, scope, outcome):
         def prepare(preparation):
