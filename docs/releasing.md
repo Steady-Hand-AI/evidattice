@@ -2,7 +2,7 @@
 
 **Version and tag `0.5.25` · Python 3.11+ · SQLite schema 6.**
 
-The manual [publish workflow](https://github.com/Steady-Hand-AI/evidattice/blob/main/.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Source installation remains documented in the [README](../README.md). Between releases the README and docs install from a checkout (`./evidattice`) and link to `blob/main`; at release, switch them to `evidattice==VERSION` and `blob/VERSION`. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
+The manual [publish workflow](https://github.com/Steady-Hand-AI/evidattice/blob/main/.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Between releases, start in the supplied checkout's root directory containing `pyproject.toml`, activate a fresh virtual environment and run `python -m pip install .` as shown in the [README](../README.md). Documentation links use `blob/main` between releases. At release, switch install commands to `evidattice==VERSION` and links to `blob/VERSION`. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
 
 ## Modes and identity
 

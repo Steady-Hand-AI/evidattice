@@ -2,10 +2,14 @@
 
 The examples are in `examples/` in the source tree and the source distribution, not in the wheel. They use deterministic local peers: no credentials, no network service.
 
+Start in the supplied checkout's root directory, which contains `pyproject.toml`.
+
 ```sh
-git clone --depth 1 https://github.com/Steady-Hand-AI/evidattice.git
-python -m pip install './evidattice[openai-chat,mcp]' 'httpx2>=2.15.1' 'mcp-types>=2.3.0'
-python evidattice/examples/tool_roundtrip.py --output run.sqlite
+env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
+python -m pip install '.[openai-chat,mcp]' 'httpx2>=2.15.1' 'mcp-types>=2.3.0'
+python examples/tool_roundtrip.py --output run.sqlite
 ```
 
 Every `--output` or recording argument must be a new file.
