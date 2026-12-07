@@ -193,7 +193,7 @@ class Frames(httpx2.AsyncByteStream):
         self.closes += 1
 
 
-async def stream_host(path, early):
+async def stream_host(path, early, *, single_step=False):
     frames, requests = Frames(), []
 
     async def provider(request):
@@ -212,12 +212,16 @@ async def stream_host(path, early):
                     stream = await call.create()
                     assert frames.reads == 0, "Recording must not pre-consume the host's stream."
                     try:
-                        async for chunk in stream:
+                        if single_step:
+                            chunk = await anext(stream)
                             chunks.append(chunk.to_dict(mode="json", use_api_names=True, exclude_unset=True))
-                            if early:
-                                break
+                        else:
+                            async for chunk in stream:
+                                chunks.append(chunk.to_dict(mode="json", use_api_names=True, exclude_unset=True))
+                                if early:
+                                    break
                     finally:
-                        await stream.close()
+                        await (stream.aclose() if single_step else stream.close())
     finally:
         conversation.close()
         closed = await recorder.aclose()
@@ -237,6 +241,17 @@ def test_sdk_stream_consumption_and_host_close_are_unchanged(tmp_path, run_sdk_a
     terminal = [row for row in events if row["kind"] == "model.response"]
     assert len(terminal) == 1
     assert terminal[0]["state"] == ("partial" if early else "complete")
+
+
+def test_sdk_stream_single_step_and_aclose_with_or_without_recording(tmp_path, run_sdk_async):
+    disabled = run_sdk_async(stream_host(None, True, single_step=True))
+    path = tmp_path / "single-step.sqlite"
+    assert run_sdk_async(stream_host(path, True, single_step=True)) == disabled
+    requests, chunks, reads, closes = disabled
+    assert len(requests) == len(chunks) == reads == closes == 1
+    assert chunks[0]["choices"][0]["delta"]["content"] == "one"
+    events, _ = persisted(path)
+    assert [row["state"] for row in events if row["kind"] == "model.response"] == ["partial"]
 
 
 @pytest.mark.parametrize("failure", ["http_error", "cancel"])

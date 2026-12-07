@@ -26,7 +26,7 @@ from ._config import RESERVATION_BYTES, constructor_config, timeout_seconds
 from ._logging import emit
 from ._types import (
     Capacity, CaptureRejected, CaptureResult, CaptureScope, CloseResult, Health,
-    RecorderError, Ticket, _CaptureMode, _JSONValue, _Retention,
+    RecorderError, Ticket, _CaptureMode, _JSONObject, _JSONValue,
 )
 from ._values import InvalidInput, MISSING, _Missing, freeze, json_text, validate_control
 
@@ -321,7 +321,7 @@ class Recorder:
                         name: str | None = None, decision_id: str | None = None,
                         dispatch_event_id: str | None = None,
                         link_basis: Literal["none", "host_hook", "propagated"] = "none",
-                        complete: bool = True, retention: _Retention | None = None) -> CaptureResult:
+                        complete: bool = True, retention: _JSONObject | None = None) -> CaptureResult:
         """Record an MCP request and return its completion ticket when admitted."""
         return self._capture(lambda preparation: preparation.start(
             scope, client_id=client_id, method=method, arguments=arguments, server_key=server_key,
@@ -336,7 +336,7 @@ class Recorder:
                                              "mixed", "unknown"] = "unknown",
                          input_rounds: int | None = None, error: Mapping[str, object] | None = None,
                          text_paths: list[str] | None = None,
-                         complete: bool = True, retention: _Retention | None = None) -> CaptureResult:
+                         complete: bool = True, retention: _JSONObject | None = None) -> CaptureResult:
         """Complete a reserved MCP operation with its terminal outcome and result."""
         if not self._in_creator_process():
             return CaptureResult("rejected", "wrong_process")

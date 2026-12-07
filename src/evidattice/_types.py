@@ -1,12 +1,29 @@
 """Immutable public receipts and internal ownership records."""
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 import json
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    from _collections_abc import dict_items
 
 
-# The recorder validates plain JSON containers and their detached contents at entry.
-_JSONValue: TypeAlias = Mapping[str, object] | list[Any] | str | int | float | bool | None
+class _JSONObjectView(Protocol):
+    def items(self) -> "dict_items[str, _JSONValue]": ...
+
+
+class _JSONArrayView(Protocol):
+    def copy(self) -> list[Any]: ...
+    def __iter__(self) -> Iterator["_JSONValue"]: ...
+
+
+# The concrete builtin views allow covariant reads from typed containers such
+# as dict[str, str] and list[str]. The nominal arms give literals a recursive
+# context. The recorder still validates exact builtin types and value bounds.
+_JSONObject: TypeAlias = dict[str, "_JSONValue"] | _JSONObjectView
+_JSONValue: TypeAlias = (
+    _JSONObject | list["_JSONValue"] | _JSONArrayView | str | int | float | bool | None
+)
 _CaptureMode: TypeAlias = Literal["content", "metadata"]
 _Retention: TypeAlias = Mapping[str, object]
 _RetentionPolicy: TypeAlias = Callable[[str, Any, dict[str, Any]], _Retention]

@@ -1,4 +1,5 @@
 """Installed foundation checks: construction, turns, immutable receipts and scope."""
+from collections import UserDict
 from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 from importlib import metadata, resources
@@ -117,6 +118,36 @@ def test_invalid_dataset_fields_reject_before_admission(tmp_path, fields):
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT turn_id, dataset_item_id, repeat_index FROM turns').fetchall() == [
             (valid.receipt.turn_id, 'valid', 0)]
+
+
+def test_plain_json_turn_and_rejected_inner_json_scope(tmp_path):
+    path = tmp_path / 'json-scope.sqlite'
+    labels = {'group': 'fixture'}
+    messages = ['one', 'two']
+    prompt = {'messages': messages, 'labels': labels}
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with rec.turn(prompt, conditions=labels) as outer:
+            assert outer.receipt.status == 'accepted'
+            for value in (UserDict(labels), {'messages': [object()]}):
+                with rec.turn(value) as rejected:
+                    assert (rejected.receipt.status, rejected.receipt.reason, rejected.scope.turn_id) == (
+                        'rejected', 'invalid_input', None)
+                    event = rec.observe('model.request', scope=rec.capture_scope(), payload={'messages': []})
+                    assert (event.status, event.reason) == ('rejected', 'invalid_scope')
+                assert rec.capture_scope() == outer.scope
+            event = rec.observe('cache.served', scope=outer.scope, facts={'owner': 'host'})
+            assert event.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        turn_id, body = db.execute(
+            'SELECT turns.turn_id, body_text FROM turns JOIN artifacts ON prompt_ref = artifact_id'
+        ).fetchone()
+        assert json.loads(body) == prompt
+        assert db.execute('SELECT turn_id, kind FROM events').fetchall() == [(turn_id, 'cache.served')]
+
 
 @pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'], ids=['main', 'wal', 'shm', 'journal'])
 def test_existing_file_or_sidecar_is_never_overwritten(tmp_path, suffix):
