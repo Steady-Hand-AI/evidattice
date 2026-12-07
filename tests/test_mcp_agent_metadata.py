@@ -20,9 +20,8 @@ from pytest_check import check
 
 import evidattice
 
+from .test_agent_guide import fenced, guide_linked_section
 
-ROOT = Path(__file__).resolve().parents[1]
-GUIDE = ROOT / "docs" / "agent-guide.md"
 DEFAULT_TOOLS = {"gate", "summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
 # An identifier argument must say which tool's result supplies it.
 ID_SOURCES = {
@@ -210,16 +209,16 @@ def test_wire_shape_stays_bounded_and_unduplicated(session):
 
 
 def test_guide_tool_list_and_inspector_entry_match_the_server(session, recording, tmp_path):
-    """The agent guide names exactly the server's tools and its inspector entry starts."""
-    text = GUIDE.read_text(encoding="utf-8")
-    section = re.search(r"^## Investigate over MCP\n(.*?)(?=^## |\Z)", text, re.S | re.M)
-    assert section, "The guide has an 'Investigate over MCP' section."
-    documented = set(re.findall(r"^\d+\. `([a-z_]+)`", section.group(1), re.M))
+    """The linked procedure names the server's tools and its inspector entry starts."""
+    procedure = guide_linked_section("mcp-inspection.md", "investigate-over-mcp")
+    documented = re.findall(r"^\d+\. `([a-z_]+)`", procedure, re.M)
     served = {tool["name"] for tool in listed_tools(session("--allow-content"))}
-    check.equal(documented, served, msg="The guide's numbered MCP steps name exactly the tools the server lists.")
+    check.equal(set(documented), served, msg="The linked MCP steps name exactly the tools the server lists.")
+    check.equal(documented[:4], ["gate", "find_turns", "explain_turn", "trace_back"],
+                msg="The linked procedure starts with the verdict and follows its witnesses.")
 
-    block = next(json.loads(body) for body in re.findall(r"^```json\n(.*?)^```", text, re.S | re.M)
-                 if "mcpServers" in body)
+    config = guide_linked_section("mcp-inspection.md", "configure-a-host")
+    block = next(json.loads(body) for body in fenced(config, "json") if "mcpServers" in body)
     vectors = [[entry["command"], *entry["args"]] for entry in block["mcpServers"].values()]
     inspector = next(vector for vector in vectors if "mcp" in vector and "proxy" not in vector)
     arguments = inspector[inspector.index("mcp"):]

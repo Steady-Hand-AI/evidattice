@@ -2,6 +2,8 @@
 
 `evidattice mcp FILE` serves one closed recording to an MCP client over stdio, read-only, with the same bounded readers as the CLI. Server name: `evidattice-inspection`.
 
+## Configure a host
+
 To install the `mcp` extra, start in the supplied checkout's root directory, which contains `pyproject.toml`.
 
 ```sh
@@ -11,9 +13,30 @@ python3 -m venv "$env_dir"
 python -m pip install '.[mcp]'
 ```
 
+Many MCP hosts read a `mcpServers` object. Check your host's documentation for the file and exact keys. Use just the inspection entry to read an existing file, or include the proxy entry to record a server before investigating its recordings.
+
 ```json
-{"mcpServers": {"evidattice-inspection": {"command": "evidattice", "args": ["mcp", "/absolute/path/to/recording.sqlite"]}}}
+{
+  "mcpServers": {
+    "my-server-recorded": {
+      "command": "evidattice",
+      "args": ["proxy", "--record", "/absolute/path/recordings/", "--require-recording",
+               "--", "ORIGINAL_SERVER_COMMAND", "ORIGINAL_ARGUMENT"]
+    },
+    "evidattice-inspection": {
+      "command": "evidattice",
+      "args": ["mcp", "/absolute/path/recordings/one-recording.sqlite"]
+    }
+  }
+}
 ```
+
+- The proxy destination ends with `/`. The host starts the command again on every launch. A directory gives each launch a fresh file. An explicit file records the first launch only. Later launches keep forwarding and write nothing.
+- `--require-recording` refuses to start the server when recording is unavailable. Leave it out if the tools must work without a recording.
+- The proxy records MCP metadata by default. Add `--capture content` to retain arguments and results. Run `evidattice check FILE --expect mcp` to check a proxy recording. It lacks the boundaries required for a passing `gate`.
+- The proxy needs POSIX pipes. Its recordings hold operations, displayed by `evidattice turns FILE --text`. See [proxy behavior and troubleshooting](proxy.md) for more.
+
+## Serve a recording
 
 - Launch it from the client; stdout is protocol only, startup errors go to stderr.
 - The operator chooses the file at startup. No tool can select another file, run SQL, write, snapshot or record.
@@ -33,14 +56,22 @@ python -m pip install '.[mcp]'
 | `summarize_problems` | `diagnose` | `run_id`, `turn_id`, `limit=50` |
 | `read_payload` | `payload` | `run_id`, `artifact_id`, `offset=0`, `max_bytes=4096`. Only with `--allow-content` |
 
-- **Start with `gate`.** `data.status` is the verdict: `pass`, `fail` or `unknown`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer; `data.expectations` states the policy applied.
-- Then `find_turns` → `explain_turn` → `trace_back` to see why. Every argument has a description that says which tool supplies each identifier.
-- `run_id` is optional when the recording holds one run. With several, take it from `list_runs`.
-- An empty `summarize_problems` is not a pass.
 - Every tool also takes `timeout=10.0` (at most 30 s) and `max_output_bytes=65536` (1,024 to 1,048,576).
 - A result is one text block holding the reader's JSON object. There is no structured copy. Check `has_more`, `unknowns` and `cutoffs` before treating a page as complete.
 - All tools are annotated read-only.
 - Resource `mfr://schema/inspection` returns the installed inspection contract.
+
+## Investigate over MCP
+
+Each argument names the tool that supplies its identifier. Leave out `run_id` when the recording holds one run.
+
+1. `gate` gives the verdict in `data.status`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer. `data.expectations` states the policy applied.
+2. `find_turns` shows `flags` and `turn.turn_id`. Use `filters` to narrow the list, for example `{"text_mismatch": true}`. `last: true` returns the newest turn.
+3. `explain_turn` takes `turn_id` and returns `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for details.
+4. `trace_back` takes `request_event_id` and returns the events, artifacts and links behind one model request.
+5. `summarize_problems` lists capture gaps, the same view as `doctor`. An empty result establishes only that this view has no items.
+6. `list_runs` supplies `data.items[].run_id` when the recording holds several runs. Pass the selected ID to the other tools.
+7. `read_payload` takes `artifact_id` and returns retained text. Start the server with `--allow-content` to enable it.
 
 ## Content
 

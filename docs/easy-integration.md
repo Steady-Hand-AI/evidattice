@@ -38,6 +38,7 @@ finally:
 - **Close result.** Check `closed.writer_stopped`, `closed.portable`, `closed.run_close_state` and `closed.reason`. A portable file is not proof of complete capture. Disabled recording returns `None`.
 - **Not portable after close.** Release whatever blocks the file (for example an external reader), then call `rec.finalize(timeout=5.0)`.
 - **Processes.** Do not use a recorder inherited through fork. Start one recorder per worker, each with its own path.
+- **Wiring.** Call `rec.start()` and wrap each model call in `conversation.turn(...)` to enable capture. The host can still run when either step is missing. Use `strict=True` while integrating and consult [limits and diagnostics](#limits-and-diagnostics) for capture failures.
 - `with AgentRecorder(...) as rec` starts and closes too. The recorder never closes your native clients.
 
 ## Model calls and MCP tools

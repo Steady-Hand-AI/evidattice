@@ -1,9 +1,8 @@
 """The agent guide and README examples behave exactly as written.
 
-Documented commands run against the packaged synthetic demo with this
-interpreter and the installed package. Guide convention under test: inside ``sh`` fences, every line that starts with
-``evidattice `` ends with ``# exit N`` and may use ``$DEMO`` for the folder that
-``evidattice demo`` prints.
+Documented commands use this interpreter's installed package against the
+first-use recording or the packaged synthetic demo. Guide examples and the
+linked investigation examples state their exit codes as ``# exit N``.
 """
 import json
 import os
@@ -27,6 +26,7 @@ README = ROOT / "README.md"
 SPECIFIED_TOOLS = ("gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
 ANNOTATED = re.compile(r"^(evidattice\s.+?)\s+#\s*exit\s+(\d+)\s*$")
 FENCE = re.compile(r"^```([A-Za-z0-9_-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
+LINK = re.compile(r"\[[^\]\n]+\]\(([^)\s]+)\)")
 TRIVIAL_CHILD = [sys.executable, "-I", "-c", "pass"]
 
 
@@ -37,6 +37,27 @@ def fenced(text, language):
 def guide_text():
     assert GUIDE.is_file(), "docs/agent-guide.md does not exist."
     return GUIDE.read_text(encoding="utf-8")
+
+
+def section(text, anchor):
+    headings_and_bodies = re.split(r"^## ([^\n]+)\n", text, flags=re.M)
+    for heading, body in zip(headings_and_bodies[1::2], headings_and_bodies[2::2]):
+        slug = re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+        if slug == anchor:
+            return body
+    pytest.fail(f"Markdown section #{anchor} does not exist.")
+
+
+def guide_linked_section(filename, anchor):
+    expected = f"{filename}#{anchor}"
+    link = next((target for target in LINK.findall(guide_text()) if target == expected), None)
+    assert link is not None, f"The agent guide links to {expected}."
+    path, fragment = link.split("#", 1)
+    return section((GUIDE.parent / path).read_text(encoding="utf-8"), fragment)
+
+
+def investigation_examples():
+    return guide_linked_section("inspection.md", "investigate-a-demo-recording")
 
 
 def documented_commands(text):
@@ -114,19 +135,57 @@ def resolved(arguments, demo):
     return [argument.replace("$DEMO", str(demo)) for argument in arguments]
 
 
-def test_every_documented_command_returns_its_documented_exit_code(demo, tmp_path):
-    """An agent can run each guide command and get the stated exit code."""
-    annotated, bare = documented_commands(guide_text())
-    check.equal(bare, [], msg="Every evidattice command in a guide sh block states its exit code as '# exit N'.")
-    assert annotated, "The guide documents no runnable evidattice command."
+@pytest.fixture(scope="module")
+def first_use(tmp_path_factory):
+    root = tmp_path_factory.mktemp("agent-guide-first-use")
+    blocks = fenced(section(guide_text(), "record-and-inspect-your-code"), "sh")
+    assert blocks, "The guide supplies a runnable first-use shell block."
+    python_bin = Path(sys.executable).parent
+    assert (python_bin / "evidattice").is_file(), "The active environment has an installed CLI."
+    env = os.environ.copy()
+    for name in ("PYTHONHOME", "PYTHONPATH", "PYTHONOPTIMIZE"):
+        env.pop(name, None)
+    env.update(PATH=f"{python_bin}{os.pathsep}{env.get('PATH', '')}", TMPDIR=str(root), PYTHONNOUSERSITE="1")
+    result = subprocess.run(["sh", "-e"], cwd=root, env=env, input="\n".join(blocks), capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    recordings = recordings_under(root)
+    assert len(recordings) == 1, "The first-use block leaves one new recording."
+    return recordings[0], result.stdout
+
+
+def test_first_use_preserves_the_result_and_reopens_the_new_recording(first_use, tmp_path):
+    recording, output = first_use
+    assert "subtotal: 5" in output.splitlines(), "The documented host result is visible."
+    runs = next(json.loads(line) for line in output.splitlines() if line.startswith("{"))
+    assert runs["ok"] and runs["operation"] == "runs", "The documented CLI command read the new file."
+    run, = runs["data"]["items"]
+    assert run["close_state"] == "clean"
+    assert not Path(str(recording) + "-wal").exists() and not Path(str(recording) + "-shm").exists()
+
+    turns = cli(["turns", str(recording), "--run", run["run_id"]], tmp_path)
+    assert turns.returncode == 0, turns.stderr
+    item, = json.loads(turns.stdout)["data"]["items"]
+    assert item["turn"]["host_outcome"] == "returned"
+    assert item["turn"]["capture_state"] == "complete"
+
+
+def test_every_documented_command_returns_its_documented_exit_code(demo, first_use, tmp_path):
+    """An agent gets the stated exit code from guide and linked investigation commands."""
+    annotated, bare = documented_commands(guide_text() + "\n" + investigation_examples())
+    check.equal(bare, [], msg="Every evidattice command in the example sh blocks states its exit code as '# exit N'.")
+    assert annotated, "The guide and linked investigation document runnable evidattice commands."
+    recording, _ = first_use
+    variables = {"$RECORDING": str(recording), "$demo_parent": str(tmp_path)}
     for line, arguments, expected in annotated:
-        result = cli(resolved(arguments, demo), tmp_path)
+        bound = [variables.get(argument, argument) for argument in resolved(arguments, demo)]
+        result = cli(bound, tmp_path)
         check.equal(result.returncode, expected, msg=f"Documented exit code is wrong for: {line}")
 
 
-def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands(demo):
+def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands():
     """The guide shows PASS, FAIL and UNKNOWN, and that check/doctor are not verdicts."""
-    annotated, _ = documented_commands(guide_text())
+    annotated, _ = documented_commands(guide_text() + "\n" + investigation_examples())
 
     def recording(arguments):
         return next((argument for argument in arguments if argument.startswith("$DEMO/")), None)
@@ -169,7 +228,7 @@ def test_exit_code_table_matches_the_installed_contract(tmp_path):
 
 def test_mcp_procedure_names_every_specified_tool():
     """The MCP procedure names each tool an agent will be offered."""
-    text = guide_text()
+    text = guide_linked_section("mcp-inspection.md", "investigate-over-mcp")
     for tool in SPECIFIED_TOOLS:
         check.is_true(f"`{tool}`" in text, msg=f"The guide names the MCP tool {tool}.")
     check.is_true("`read_payload`" in text, msg="The guide names the opt-in payload tool.")
@@ -178,8 +237,9 @@ def test_mcp_procedure_names_every_specified_tool():
 
 def test_host_configuration_block_records_every_launch(tmp_path):
     """The copy-paste host configuration is valid and keeps recording across launches."""
-    blocks = [json.loads(body) for body in fenced(guide_text(), "json") if "mcpServers" in body]
-    assert len(blocks) == 1, "The guide has exactly one mcpServers configuration block."
+    text = guide_linked_section("mcp-inspection.md", "configure-a-host")
+    blocks = [json.loads(body) for body in fenced(text, "json") if "mcpServers" in body]
+    assert len(blocks) == 1, "The linked section has exactly one mcpServers configuration block."
     vectors = [[entry["command"], *entry["args"]] for entry in blocks[0]["mcpServers"].values()]
     proxies = [vector for vector in vectors if "proxy" in vector]
     inspectors = [vector for vector in vectors if "mcp" in vector and "proxy" not in vector]
@@ -225,7 +285,9 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
 
 
 def test_guide_is_reachable_from_the_readme():
-    assert "agent-guide.md" in README.read_text(encoding="utf-8"), "README links to the agent guide."
+    links = LINK.findall(README.read_text(encoding="utf-8"))
+    assert [link for link in links if "agent-guide.md" in link] == ["docs/agent-guide.md"] * 2
+    assert (README.parent / "docs/agent-guide.md").resolve() == GUIDE.resolve() and GUIDE.is_file()
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):

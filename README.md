@@ -106,7 +106,7 @@ assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKN
 
 For MCP inspection, run `python -m pip install '.[mcp]'` from the checkout root with the environment active. Then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
 
-Agents: the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/agent-guide.md) (`docs/agent-guide.md`) has the commands, exit codes, JSON fields and MCP call order on one page.
+Follow the [agent guide](docs/agent-guide.md) to install this revision, record a turn in a Python function or test, and inspect the resulting file.
 
 ## Logging
 
@@ -137,7 +137,7 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 | Document | Content |
 |---|---|
-| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/agent-guide.md) | Commands, exit codes, JSON fields, MCP call order, host configuration |
+| [Agent guide](docs/agent-guide.md) | Same-revision install and SDK-free recording walkthrough |
 | [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
 | [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/proxy.md) | Record one stdio MCP server |
 | [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/inspection.md) | Readers, CLI, gate, snapshot |

@@ -201,7 +201,63 @@ All commands print one JSON object; options follow the subcommand. Common: `--ma
 - `--last` selects the latest turn by `started_at`.
 - A usage error is `invalid_request` / `invalid_cli` with exit 1; the message names the argument to fix and does not echo values. Every subcommand's `--help` lists its arguments, exit codes and one example.
 - On a recording with no turns, `turns --text` lists the MCP operations.
+- `turns`, `explain` and `gate` accept `--text` for a short human view. `doctor` prints text unless given `--json`.
 - `python -m evidattice` is the same CLI. With no arguments it prints where to start.
+
+## Investigate a demo recording
+
+Use the `DEMO` directory from the [agent guide's failing verdict example](agent-guide.md#read-a-failing-verdict). The default gate requires model, host and MCP evidence and at least one submitted tool answer. FAIL takes precedence over UNKNOWN. Keep the gate flags, capture settings and preparation declarations fixed when investigating an unexpected result.
+
+```sh
+evidattice gate "$DEMO/faithful.sqlite" --text   # exit 0
+evidattice gate "$DEMO/incomplete.sqlite" --text   # exit 4
+```
+
+On the same mutated recording whose gate fails, both of these commands succeed.
+
+```sh
+evidattice check "$DEMO/mutated.sqlite" --expect model,host,mcp   # exit 0
+evidattice doctor "$DEMO/mutated.sqlite"   # exit 0
+```
+
+`check` tests recording integrity and counts the mismatch in `data.stats.text_mismatch`. `doctor` lists recorded gaps. Here it prints the following line.
+
+```text
+No diagnostic items in this bounded view; this does not establish complete capture.
+```
+
+A host whose tools are all local cannot reach a pass. With the default scope, a local answer makes the gate unknown. `--answers mcp` excludes validated local answers and requires at least one MCP answer.
+
+```sh
+evidattice gate "$DEMO/mixed.sqlite"   # exit 4
+evidattice gate "$DEMO/mixed.sqlite" --answers mcp   # exit 0
+```
+
+Pass an explicit file so subsequent reads inspect the same recording. The Python readers and `evidattice mcp` require a file.
+
+```sh
+evidattice runs "$DEMO/mutated.sqlite"   # exit 0
+evidattice turns "$DEMO/mutated.sqlite" --last --text   # exit 0
+evidattice explain "$DEMO/mutated.sqlite" --last --text   # exit 0
+evidattice explain "$DEMO/mutated.sqlite"   # exit 1
+evidattice runs "$DEMO/missing.sqlite"   # exit 3
+```
+
+1. `runs FILE` lists run IDs in `data.items[].run_id`.
+2. `gate FILE --run RUN` reports the verdict in `data.status`.
+3. `turns FILE --run RUN` lists `data.items[].flags` and `data.items[].turn.turn_id`.
+4. `explain FILE --run RUN --turn TURN` lists `data.calls[].model_call_id`. Supply `--turn` or `--last` to select a turn.
+5. Add `--model-call CALL` to read `data.detail.input_answers[]` and the event payload references in `data.detail.events[]`.
+6. `payload FILE ARTIFACT --run RUN` reads retained text from a recording made with content capture.
+
+To read both sides of a mismatch, take `message_artifact_id` from the later call's input answer and `payload_ref` from the earlier call's `mcp.response` event. Use each ID in the payload command.
+
+```text
+evidattice explain FILE --run RUN --turn TURN --model-call CALL
+evidattice payload FILE ARTIFACT --run RUN
+```
+
+Report the file, run, gate flags, verdict and exit code, event IDs, and any `unknowns` or `cutoffs`. Cite IDs from the output. Leave missing links unresolved.
 
 ## `snapshot`
 
