@@ -249,8 +249,10 @@ class BehaviorRecorder:
                         (self._run_id,),
                     ).rowcount
                     unfinished = writer.execute(
-                        "SELECT 1 FROM scenario_executions WHERE run_id=? AND ended_at IS NULL LIMIT 1",
-                        (self._run_id,),
+                        "SELECT 1 FROM scenario_executions WHERE run_id=? AND ended_at IS NULL "
+                        "UNION ALL SELECT 1 FROM operations "
+                        "WHERE run_id=? AND status='timeout' AND native_outcome IS NULL LIMIT 1",
+                        (self._run_id, self._run_id),
                     ).fetchone()
                     close_state = "incomplete" if self._capture_failed or running or unfinished else "clean"
                     writer.execute(
@@ -313,17 +315,20 @@ class _Scenario:
         version: int = 1,
         unit: str = "1",
         scale: MetricScale | None = None,
+        duration: bool = False,
     ) -> None:
         """Record an application-reported value using its declared type.
 
         Pass None explicitly for a present null. For an unavailable value,
         omit the value and supply a reason. Invalid input raises ValueError.
+        Use duration=True for exact or unavailable samples of a duration
+        metric shared with measure_censored. Its default scale is ratio.
         """
         with self._write() as connection:
             record_measurement(
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
                 key=key, value=value, value_type=value_type, status=status, reason=reason,
-                namespace=namespace, version=version, unit=unit, scale=scale,
+                namespace=namespace, version=version, unit=unit, scale=scale, duration=duration,
             )
 
     def measure_censored(
@@ -341,12 +346,12 @@ class _Scenario:
         scale: MetricScale = "ratio",
     ) -> None:
         """Record a time-to-completion lower bound from this scenario's witnessed cutoff."""
-        if type(cutoff) is not _Wait or cutoff._scenario is not self or cutoff._witness is None:
+        if type(cutoff) is not _Wait or cutoff._scenario is not self or cutoff._cutoff_event_id is None:
             raise ValueError("a censored duration requires a witnessed cutoff from this scenario")
         with self._write() as connection:
             record_censored_duration(
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
-                cutoff_event_id=cutoff._witness[0], key=key, bound=bound, value_type=value_type,
+                cutoff_event_id=cutoff._cutoff_event_id, key=key, bound=bound, value_type=value_type,
                 unit=unit, inclusive=inclusive, reason=reason, namespace=namespace, version=version, scale=scale,
             )
 
@@ -391,7 +396,7 @@ class _Scenario:
                 "started_at": started_at,
             })
 
-        wait = _Wait(self, operation_id, name)
+        wait = _Wait(self, operation_id, name, started_ns)
         native_error: BaseException | None = None
         try:
             yield wait
@@ -401,7 +406,7 @@ class _Scenario:
         finally:
             wait._active = False
             try:
-                self._finish_operation(operation_id, name, started_ns, native_error, wait._witness)
+                self._finish_operation(operation_id, name, started_ns, native_error, wait._cutoff_event_id)
             except Exception:
                 self._recorder._capture_failed = True
                 if native_error is None:
@@ -409,7 +414,7 @@ class _Scenario:
 
     def _finish_operation(
         self, operation_id: str, name: str, started_ns: int,
-        native_error: BaseException | None, cutoff: tuple[str, int, str] | None,
+        native_error: BaseException | None, cutoff_event_id: str | None,
     ) -> None:
         outcome = "exception" if native_error is not None else "returned"
         exception_type = None
@@ -420,39 +425,43 @@ class _Scenario:
             except ValueError:
                 pass
         ended_ns, ended_at = time.monotonic_ns(), _now()
+        scope = (self._recorder._run_id, self._execution_id, operation_id)
         with self._write() as connection:
-            if cutoff is None:
-                status = outcome
+            if cutoff_event_id is None:
                 terminal = self._event(connection, f"function.{outcome}", operation_id, name, ended_at, ended_ns)
+                updated = connection.execute(
+                    "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status=?, "
+                    "native_outcome=?, exception_type=? WHERE run_id=? AND execution_id=? AND operation_id=? "
+                    "AND status='running'",
+                    (terminal, ended_at, ended_ns - started_ns, outcome, outcome, exception_type, *scope),
+                ).rowcount
             else:
-                status = "timeout"
-                terminal, ended_ns, ended_at = cutoff
-            updated = connection.execute(
-                "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status=?, "
-                "native_outcome=?, exception_type=? WHERE run_id=? AND execution_id=? AND operation_id=? "
-                "AND status='running'",
-                (terminal, ended_at, ended_ns - started_ns, status, outcome, exception_type,
-                 self._recorder._run_id, self._execution_id, operation_id),
-            ).rowcount
+                updated = connection.execute(
+                    "UPDATE operations SET native_outcome=?, exception_type=? "
+                    "WHERE run_id=? AND execution_id=? AND operation_id=? AND status='timeout' "
+                    "AND end_event_id=? AND native_outcome IS NULL",
+                    (outcome, exception_type, *scope, cutoff_event_id),
+                ).rowcount
             if updated != 1:
-                raise RuntimeError("The recorded operation is no longer running.")
+                raise RuntimeError("The recorded operation no longer has a pending outcome.")
 
 
 class _Wait:
     """One wait scope that can witness one cutoff while it is active."""
 
-    def __init__(self, scenario: _Scenario, operation_id: str, name: str) -> None:
+    def __init__(self, scenario: _Scenario, operation_id: str, name: str, started_ns: int) -> None:
         self._scenario = scenario
         self._operation_id = operation_id
         self._name = name
+        self._started_ns = started_ns
         self._active = True
-        self._witness: tuple[str, int, str] | None = None
+        self._cutoff_event_id: str | None = None
 
     def cutoff(self, kind: CutoffKind, *, unfinished: bool) -> None:
         """Report a timeout or deadline at which the application witnessed unfinished work."""
         if type(kind) is not str or kind not in CUTOFF_EVENT_KINDS or unfinished is not True:
             raise ValueError("a cutoff requires a timeout or deadline with witnessed unfinished work")
-        if not self._active or self._witness is not None:
+        if not self._active or self._cutoff_event_id is not None:
             raise ValueError("report a cutoff once, while this wait is active")
         observed_ns, observed_at = time.monotonic_ns(), _now()
         with self._scenario._write() as connection:
@@ -460,4 +469,14 @@ class _Wait:
                 connection, CUTOFF_EVENT_KINDS[kind], self._operation_id,
                 self._name, observed_at, observed_ns, unfinished=True,
             )
-        self._witness = event_id, observed_ns, observed_at
+            # Publish the observed wait endpoint before a measurement can reference it.
+            updated = connection.execute(
+                "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status='timeout' "
+                "WHERE run_id=? AND execution_id=? AND operation_id=? AND status='running' "
+                "AND native_outcome IS NULL",
+                (event_id, observed_at, observed_ns - self._started_ns, self._scenario._recorder._run_id,
+                 self._scenario._execution_id, self._operation_id),
+            ).rowcount
+            if updated != 1:
+                raise RuntimeError("The recorded wait is no longer running.")
+        self._cutoff_event_id = event_id

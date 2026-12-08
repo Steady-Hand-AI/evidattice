@@ -685,3 +685,189 @@ def test_external_behavior_refuses_malformed_witnessed_duration(tmp_path, witnes
     assert result["error"]["code"] == "recording_unreadable"
     assert damaged.read_bytes() == original
     assert list(tmp_path.iterdir()) == [damaged]
+
+
+@pytest.mark.parametrize("exact_first", [True, False], ids=["exact-first", "censored-first"])
+@pytest.mark.parametrize(("value_type", "unit", "exact", "bound", "exact_columns", "bound_columns"), [
+    pytest.param("int", "as", 2**53 + 3, 2**53 + 1, (2**53 + 3, None, None),
+                 (2**53 + 1, None, None), id="int"),
+    pytest.param("real", "s", 0.0078125, 0.015625, (None, 0.0078125, None),
+                 (None, 0.015625, None), id="real"),
+    pytest.param("decimal", "s", Decimal("0.008000000000000001"), Decimal("0.015624999999999999"),
+                 (None, None, "0.008000000000000001"), (None, None, "0.015624999999999999"), id="decimal"),
+])
+def test_duration_statuses_share_one_typed_definition(
+    tmp_path, exact_first, value_type, unit, exact, bound, exact_columns, bound_columns,
+):
+    recording = tmp_path / "duration.sqlite"
+    definition = {"namespace": "worker", "version": 7, "value_type": value_type, "unit": unit, "scale": "ratio"}
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        if exact_first:
+            with recorder.scenario("completed request") as execution:
+                execution.measure("completion", exact, duration=True, **definition)
+        with recorder.scenario("timed-out request") as execution:
+            with execution.wait("pending request") as wait:
+                assert completed.wait(0.015625) is False and future.running()
+                wait.cutoff("timeout", unfinished=True)
+                execution.measure_censored("completion", bound, inclusive=False, reason="worker still running",
+                                           cutoff=wait, **definition)
+        if not exact_first:
+            with recorder.scenario("completed request") as execution:
+                execution.measure("completion", exact, duration=True, **definition)
+        with recorder.scenario("missing telemetry") as execution:
+            execution.measure("completion", duration=True, status="missing", reason="telemetry unavailable",
+                              **definition)
+            with pytest.raises(ValueError):
+                execution.measure("completion", exact, duration=True, **(definition | {"unit": "ms"}))
+            execution.measure("ordinary", True, value_type="bool")
+
+    portable = tmp_path / "portable"
+    portable.mkdir()
+    copy = portable / recording.name
+    assert not any(tmp_path.glob("duration.sqlite-*"))
+    shutil.copyfile(recording, copy)
+    assert inspect.runs(copy)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute(
+            "SELECT namespace, metric_key, metric_version, value_type, scale, unit, is_duration "
+            "FROM metric_definitions ORDER BY metric_key"
+        ).fetchall() == [
+            ("worker", "completion", 7, value_type, "ratio", unit, 1),
+            ("app", "ordinary", 1, "bool", "nominal", "1", 0),
+        ]
+        rows = reader.execute(
+            "SELECT m.status, m.value_type, m.is_duration, m.value_int, m.value_real, m.value_text, "
+            "m.censor_lower_int, m.censor_lower_real, m.censor_lower_text, m.censor_inclusive, m.reason "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+            "WHERE d.metric_key = 'completion' ORDER BY m.rowid"
+        ).fetchall()
+        present = ("present", value_type, 1, *exact_columns, None, None, None, None, None)
+        censored = ("censored", value_type, 1, None, None, None, *bound_columns, 0, "worker still running")
+        missing = ("missing", value_type, 1, None, None, None, None, None, None, None, "telemetry unavailable")
+        assert rows == ([present, censored, missing] if exact_first else [censored, present, missing])
+        assert reader.execute(
+            "SELECT count(DISTINCT m.definition_id), count(DISTINCT m.execution_id) FROM measurements m "
+            "JOIN metric_definitions d USING (definition_id) WHERE d.metric_key = 'completion'"
+        ).fetchone() == (1, 3)
+        assert reader.execute(
+            "SELECT m.status, m.is_duration, m.value_int FROM measurements m "
+            "JOIN metric_definitions d USING (definition_id) WHERE d.metric_key = 'ordinary'"
+        ).fetchall() == [("present", 0, 1)]
+    assert list(portable.iterdir()) == [copy]
+
+
+@pytest.mark.parametrize("native_outcome", ["returned", "exception"])
+def test_live_cutoff_preserves_pending_outcome_in_retained_backup(tmp_path, native_outcome):
+    recording = tmp_path / "live.sqlite"
+    backup = tmp_path / "retained.sqlite"
+
+    def observed_wait(path):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+            (wait,) = reader.execute(
+                "SELECT o.status, o.native_outcome, o.exception_type, o.elapsed_ns, "
+                "cutoff.monotonic_ns - started.monotonic_ns, m.status, m.censor_lower_real, m.value_real "
+                "FROM measurements m JOIN operations o ON (o.run_id, o.execution_id, o.end_event_id) = "
+                "(m.run_id, m.execution_id, m.censor_event_id) "
+                "JOIN events cutoff ON (cutoff.run_id, cutoff.execution_id, cutoff.event_id) = "
+                "(o.run_id, o.execution_id, o.end_event_id) "
+                "JOIN events started ON (started.run_id, started.execution_id, started.event_id) = "
+                "(o.run_id, o.execution_id, o.start_event_id)"
+            ).fetchall()
+            assert type(wait[3]) is int and wait[3] == wait[4] >= 15_625_000
+            assert wait[5:] == ("censored", 0.015625, None)
+            assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+            return wait
+
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("request") as execution:
+            def capture_pending(wait):
+                assert future.running() and not future.done()
+                wait.cutoff("timeout", unfinished=True)
+                execution.measure_censored("completion", 0.015625, value_type="real", unit="s", inclusive=True,
+                                           reason="worker still running", cutoff=wait)
+                # Read and retain this committed view while the native wait outcome is still pending.
+                assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+                pending = observed_wait(recording)
+                assert pending[:3] == ("timeout", None, None)
+                with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as live:
+                    assert live.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                    with closing(sqlite3.connect(backup)) as retained:
+                        live.backup(retained)
+                        assert retained.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+                        assert retained.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+                assert inspect.runs(backup)["error"]["code"] == "incompatible_profile"
+                assert observed_wait(backup) == pending
+                return pending, backup.read_bytes()
+
+            if native_outcome == "returned":
+                with execution.wait("bounded wait") as wait:
+                    native_result = completed.wait(0.015625)
+                    assert native_result is False
+                    pending, retained_bytes = capture_pending(wait)
+                assert native_result is False
+            else:
+                with pytest.raises(TimeoutError) as raised:
+                    with execution.wait("bounded wait") as wait:
+                        try:
+                            future.result(timeout=0.015625)
+                        except TimeoutError as error:
+                            native_error = error
+                            pending, retained_bytes = capture_pending(wait)
+                            raise
+                assert raised.value is native_error
+
+            completed_wait = observed_wait(recording)
+            assert completed_wait[:3] == (
+                "timeout", native_outcome, "TimeoutError" if native_outcome == "exception" else None,
+            )
+            assert completed_wait[3:] == pending[3:]
+            assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+
+    assert observed_wait(recording) == completed_wait
+    assert observed_wait(backup) == pending
+    assert backup.read_bytes() == retained_bytes
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    assert inspect.runs(backup)["error"]["code"] == "incompatible_profile"
+
+    damaged = tmp_path / "unrelated-cutoff.sqlite"
+    shutil.copyfile(backup, damaged)
+    with closing(sqlite3.connect(damaged)) as editor:
+        assert editor.execute("UPDATE events SET kind = 'function.returned' WHERE kind = 'function.timeout'").rowcount == 1
+        editor.commit()
+        assert editor.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+    malformed = damaged.read_bytes()
+    result = inspect.runs(damaged)
+    assert result["error"]["code"] == "recording_unreadable" and result["data"] is None
+    assert damaged.read_bytes() == malformed
+
+
+def test_unfinished_native_wait_leaves_recording_incomplete(tmp_path):
+    recording = tmp_path / "abandoned-wait.sqlite"
+    manual_wait = None
+    try:
+        with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+            with recorder.scenario("request") as execution:
+                wait_context = execution.wait("abandoned wait scope")
+                wait = wait_context.__enter__()
+                manual_wait = wait_context
+                assert completed.wait(0.015625) is False and future.running()
+                wait.cutoff("timeout", unfinished=True)
+                execution.measure_censored("completion", 0.015625, value_type="real", unit="s", inclusive=True,
+                                           reason="worker still running", cutoff=wait)
+            # The native outcome is still pending because the wait context was left open.
+    finally:
+        if manual_wait is not None:
+            with pytest.raises(RuntimeError, match="inside its scenario context"):
+                manual_wait.__exit__(None, None, None)
+
+    assert not any(tmp_path.glob("abandoned-wait.sqlite-*"))
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT close_state FROM runs").fetchall() == [("incomplete",)]
+        (status, outcome, elapsed), = reader.execute("SELECT status, native_outcome, elapsed_ns FROM operations")
+        assert (status, outcome) == ("timeout", None) and type(elapsed) is int and elapsed >= 15_625_000
+        assert reader.execute("SELECT status, censor_lower_real FROM measurements").fetchall() == [
+            ("censored", 0.015625),
+        ]

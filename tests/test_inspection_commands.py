@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 import pytest_check as check
@@ -430,6 +430,159 @@ def test_directory_refuses_invalid_censored_duration(tmp_path, live_wal, mutatio
             assert not list(cwd.glob(f"{output.name}*"))
             assert not list(cwd.glob(".evidattice-snapshot-*"))
         assert [path.read_bytes() for path in source_files] == before
+
+
+def _legacy_next_to_live_wait(cwd, directory):
+    demo = _installed(cwd, "demo", "--output-dir", cwd)
+    assert demo.returncode == 0, demo
+    (passing,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    legacy = directory / "older-legacy.sqlite"
+    shutil.copyfile(passing, legacy)
+    os.utime(legacy, (200, 200))
+    return legacy
+
+
+@pytest.fixture
+def unfinished_worker():
+    started, release, completed = Event(), Event(), Event()
+
+    def work():
+        started.set()
+        release.wait()
+        completed.set()
+
+    worker = Thread(target=work)
+    worker.start()
+    try:
+        assert started.wait(5)
+        yield completed
+    finally:
+        release.set()
+        worker.join()
+
+
+def test_live_censored_directory_selects_legacy_and_retained_backup_stays_healthy(tmp_path, unfinished_worker):
+    cwd = tmp_path.resolve()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(cwd, directory)
+    behavior = directory / "newer-behavior.sqlite"
+    retained = cwd / "retained-pending.sqlite"
+    pending_output = cwd / "pending-selected.sqlite"
+    finished_output = cwd / "finished-selected.sqlite"
+    value_query = (
+        "SELECT value_int,value_real,value_text,censor_lower_text,censor_inclusive,reason "
+        "FROM measurements WHERE status='censored'"
+    )
+    outcome_query = "SELECT native_outcome, elapsed_ns FROM operations"
+
+    with BehaviorRecorder(behavior) as recorder, recorder.scenario("live readback") as scenario:
+        with scenario.wait("pending work") as wait:
+            completed = unfinished_worker.wait(0.01)
+            assert completed is False
+            wait.cutoff("timeout", unfinished=True)
+            scenario.measure_censored("completion", Decimal("0.01"), value_type="decimal",
+                                      unit="s", inclusive=True, reason="still pending", cutoff=wait)
+
+            wal = behavior.with_name(behavior.name + "-wal")
+            assert wal.stat().st_mtime_ns > legacy.stat().st_mtime_ns and wal.stat().st_size > 0
+            with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro", uri=True)) as observer:
+                pending_bound = observer.execute(value_query).fetchall()
+                pending_outcome, = observer.execute(outcome_query).fetchall()
+                with closing(sqlite3.connect(retained)) as backup:
+                    observer.backup(backup)
+            pending_profile = inspect.runs(behavior)
+            pending_gate = _installed(cwd, "gate", directory)
+            pending_snapshot = _installed(cwd, "snapshot", directory, pending_output)
+
+        with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro", uri=True)) as observer:
+            finished_bound = observer.execute(value_query).fetchall()
+            finished_outcome, = observer.execute(outcome_query).fetchall()
+        finished_profile = inspect.runs(behavior)
+        finished_gate = _installed(cwd, "gate", directory)
+        finished_snapshot = _installed(cwd, "snapshot", directory, finished_output)
+
+    with closing(sqlite3.connect(retained.as_uri() + "?mode=ro", uri=True)) as observer:
+        backed_up_bound = observer.execute(value_query).fetchall()
+        backed_up_outcomes = observer.execute(outcome_query).fetchall()
+        assert observer.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert pending_bound == finished_bound == backed_up_bound == [(None, None, None, "0.01", 1, "still pending")]
+    assert pending_outcome[0] is None and backed_up_outcomes == [pending_outcome]
+    assert finished_outcome[0] == "returned" and type(finished_outcome[1]) is int and finished_outcome[1] >= 10_000_000
+    assert completed is False
+
+    selected = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    expected_runs = inspect.runs(legacy)["data"]
+    check.equal(pending_outcome[1], finished_outcome[1], msg="elapsed already recorded at cutoff")
+    for label, profile in (("pending", pending_profile), ("finished", finished_profile),
+                           ("retained", inspect.runs(retained))):
+        check.equal((profile["error"]["code"], profile["data"]), ("incompatible_profile", None), msg=label)
+    for label, gate, snapshot, output in (
+        ("pending", pending_gate, pending_snapshot, pending_output),
+        ("finished", finished_gate, finished_snapshot, finished_output),
+    ):
+        check.equal((gate.returncode, gate.stderr), (0, selected), msg=f"{label} gate: {gate}")
+        check.equal((snapshot.returncode, snapshot.stderr), (0, selected), msg=f"{label} snapshot: {snapshot}")
+        envelope = json.loads(gate.stdout)
+        check.equal((envelope.get("data") or {}).get("status"), "pass", msg=f"{label} gate verdict")
+        check.is_true(output.is_file(), msg=f"{label} legacy snapshot")
+        if output.is_file():
+            check.equal(inspect.runs(output)["data"], expected_runs, msg=f"{label} snapshotted run")
+
+
+@pytest.mark.parametrize("mutation", [
+    pytest.param(
+        "UPDATE measurements SET (censor_event_id,witness_event_id)="
+        "(SELECT end_event_id,end_event_id FROM operations WHERE status='returned') "
+        "WHERE status='censored'", id="unrelated-event",
+    ),
+    pytest.param(
+        "UPDATE events SET details_json=json_remove(details_json, '$.unfinished') WHERE kind='function.timeout'",
+        id="unknown-progress",
+    ),
+    pytest.param("UPDATE measurements SET censor_lower_text='0.010' WHERE status='censored'", id="noncanonical-bound"),
+])
+def test_live_censored_directory_refuses_malformed_pending_witness_or_bound(tmp_path, unfinished_worker, mutation):
+    cwd = tmp_path.resolve()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(cwd, directory)
+    behavior = directory / "newer-behavior.sqlite"
+    output = cwd / "refused.sqlite"
+
+    with BehaviorRecorder(behavior) as recorder, recorder.scenario("live damaged control") as scenario:
+        with scenario.operation("unrelated completed work"):
+            pass
+        with scenario.wait("pending work") as wait:
+            assert unfinished_worker.wait(0.01) is False
+            wait.cutoff("timeout", unfinished=True)
+            scenario.measure_censored("completion", Decimal("0.01"), value_type="decimal",
+                                      unit="s", inclusive=True, reason="still pending", cutoff=wait)
+            check.equal(inspect.runs(behavior)["error"]["code"], "incompatible_profile", msg="healthy live neighbor")
+
+            with closing(sqlite3.connect(behavior)) as editor:
+                editor.execute("PRAGMA foreign_keys=ON")
+                assert editor.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                editor.execute("PRAGMA wal_autocheckpoint=0")
+                assert editor.execute(mutation).rowcount == 1
+                editor.commit()
+                assert editor.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+                assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+                wal = behavior.with_name(behavior.name + "-wal")
+                assert wal.stat().st_mtime_ns > legacy.stat().st_mtime_ns and wal.stat().st_size > 0
+                before = {path: path.read_bytes() for path in (behavior, wal, legacy)}
+                failure = inspect.runs(behavior)
+                selected = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+                assert (failure["ok"], failure["data"], failure["error"]["code"]) == (
+                    False, None, "recording_unreadable",
+                )
+                for args in (("gate", directory), ("snapshot", directory, output)):
+                    process = _installed(cwd, *args)
+                    assert (process.returncode, process.stderr) == (3, selected), process
+                    envelope = json.loads(process.stdout)
+                    assert (envelope["ok"], envelope["data"], envelope["error"]) == (False, None, failure["error"])
+                assert not list(cwd.glob("refused.sqlite*")) and not list(cwd.glob(".evidattice-snapshot-*"))
+                assert {path: path.read_bytes() for path in before} == before
 
 
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):

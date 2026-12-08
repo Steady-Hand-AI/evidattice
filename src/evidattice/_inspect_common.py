@@ -353,6 +353,7 @@ def _verify_measurement_cutoff(connection, measurement):
             or measurement["subject_id"] != measurement["execution_id"]):
         raise ValueError("the measurement must reference its scoped cutoff witness")
 
+    # The timeout endpoint is already committed when the native outcome is pending.
     with closing(connection.execute("""
         SELECT cutoff.kind, cutoff.details_json AS cutoff_details, cutoff.monotonic_ns AS cutoff_ns,
                started.details_json AS start_details, started.monotonic_ns AS start_ns,
@@ -371,7 +372,8 @@ def _verify_measurement_cutoff(connection, measurement):
           AND started.component = cutoff.component AND started.provenance = cutoff.provenance
           AND started.witness_class = cutoff.witness_class
           AND operation.kind = 'function' AND operation.status = 'timeout'
-          AND operation.native_outcome IN ('returned', 'exception')
+          AND (operation.native_outcome IN ('returned', 'exception')
+               OR (operation.native_outcome IS NULL AND operation.exception_type IS NULL))
           AND operation.started_at = started.observed_at AND operation.ended_at = cutoff.observed_at
         """, (measurement["run_id"], measurement["execution_id"], event_id, source_id))) as witnesses:
         witness = witnesses.fetchone()

@@ -92,9 +92,11 @@ def _validate_definition_fields(namespace, key, version, value_type, unit):
         raise ValueError("unsupported measurement value type")
 
 
-def _validate_scale(value_type, scale):
+def _validate_scale(value_type, scale, *, duration=False):
     if type(scale) is not str or scale not in get_args(MetricScale):
         raise ValueError("unsupported metric scale")
+    if duration and (value_type not in _NUMERIC_TYPES or scale not in ("interval", "ratio")):
+        raise ValueError("a duration requires a numeric type and an interval or ratio scale")
     if scale in ("interval", "ratio") and value_type not in _NUMERIC_TYPES:
         raise ValueError("interval and ratio measurements require a numeric type")
     if scale == "count" and value_type != "int":
@@ -109,7 +111,7 @@ def validate_stored_definition(row: Row, *, censored: bool) -> MetricScale:
     """Verify the semantic definition used by a stored measurement."""
     _validate_definition_fields(row["namespace"], row["metric_key"], row["metric_version"],
                                 row["value_type"], row["unit"])
-    _validate_scale(row["value_type"], row["scale"])
+    _validate_scale(row["value_type"], row["scale"], duration=row["is_duration"] == 1)
     definition = {name: row[name] for name in _DEFINITION_FIELDS}
     metadata = {name: parse_original_arguments(row[f"{name}_json"]) for name in _DEFINITION_METADATA}
     if _definition_digest(definition, metadata) != row["definition_hash"]:
@@ -153,12 +155,10 @@ def _stored_value(value_type, columns):
     return None
 
 
-def _censored_columns(value_type, bound, scale):
-    if value_type not in _NUMERIC_TYPES or scale not in ("interval", "ratio"):
-        raise ValueError("a censored duration requires a numeric type and an interval or ratio scale")
-    columns = _present_columns(value_type, bound, scale)
-    if bound < 0:
-        raise ValueError("a duration bound cannot be negative")
+def _duration_columns(value_type, value, scale):
+    columns = _present_columns(value_type, value, scale)
+    if value < 0:
+        raise ValueError("a duration cannot be negative")
     return columns
 
 
@@ -177,7 +177,7 @@ def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
     if status == "censored":
         if row["is_duration"] != 1 or type(inclusive) is not int or inclusive not in (0, 1):
             raise ValueError("a censored measurement requires a duration and an inclusivity flag")
-        if lower != _censored_columns(value_type, _stored_value(value_type, lower), scale):
+        if lower != _duration_columns(value_type, _stored_value(value_type, lower), scale):
             raise ValueError("stored duration bound columns do not match the declared type")
         return
     if any(value is not None for value in (*lower, inclusive, row["censor_event_id"], row["censor_source_id"])):
@@ -186,7 +186,8 @@ def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
         return
 
     value = _stored_value(value_type, columns)
-    if columns != _present_columns(value_type, value, scale):
+    value_columns = _duration_columns if row["is_duration"] == 1 else _present_columns
+    if columns != value_columns(value_type, value, scale):
         raise ValueError("stored measurement columns do not match the declared type")
 
 
@@ -266,11 +267,11 @@ def record_censored_duration(
     scale: MetricScale,
 ) -> None:
     _validate_definition_fields(namespace, key, version, value_type, unit)
-    _validate_scale(value_type, scale)
+    _validate_scale(value_type, scale, duration=True)
     if type(inclusive) is not bool:
         raise ValueError("duration inclusivity must be a boolean")
     validate_control(reason, "measurement reason", nonempty=True)
-    lower_int, lower_real, lower_text = _censored_columns(value_type, bound, scale)
+    lower_int, lower_real, lower_text = _duration_columns(value_type, bound, scale)
     definition_id = _definition_id(connection, namespace, key, version, value_type, scale, unit, is_duration=True)
     scope = {"run_id": run_id, "execution_id": execution_id, "source_id": _SOURCE_ID}
     insert_row(connection, "measurements", {
@@ -299,23 +300,30 @@ def record_measurement(
     version: int = 1,
     unit: str = "1",
     scale: MetricScale | None = None,
+    duration: bool = False,
 ) -> None:
     """Validate before writing a definition, witness and fact in the caller's transaction."""
     _validate_definition_fields(namespace, key, version, value_type, unit)
     if type(status) is not str or status not in get_args(MeasurementStatus):
         raise ValueError("unsupported measurement status")
-    resolved_scale: MetricScale = "nominal" if scale is None else scale
-    _validate_scale(value_type, resolved_scale)
+    if type(duration) is not bool:
+        raise ValueError("duration must be a boolean")
+    default_scale: MetricScale = "ratio" if duration else "nominal"
+    resolved_scale = default_scale if scale is None else scale
+    _validate_scale(value_type, resolved_scale, duration=duration)
 
     validate_control(reason, "measurement reason", nullable=status == "present", nonempty=True)
     if status == "present":
-        value_int, value_real, value_text = _present_columns(value_type, value, resolved_scale)
+        value_columns = _duration_columns if duration else _present_columns
+        value_int, value_real, value_text = value_columns(value_type, value, resolved_scale)
     else:
         if value is not MISSING and value is not None:
             raise ValueError("an unavailable measurement cannot carry a value")
         value_int = value_real = value_text = None
 
-    definition_id = _definition_id(connection, namespace, key, version, value_type, resolved_scale, unit)
+    definition_id = _definition_id(
+        connection, namespace, key, version, value_type, resolved_scale, unit, is_duration=duration,
+    )
     event_id = uuid4().hex
     scope = {"run_id": run_id, "execution_id": execution_id, "source_id": _SOURCE_ID}
     insert_row(connection, "events", {
@@ -333,6 +341,7 @@ def record_measurement(
     })
     insert_row(connection, "measurements", {
         **_measurement_fields(scope, definition_id, event_id, value_type, status, reason),
+        "is_duration": int(duration),
         "value_int": value_int,
         "value_real": value_real,
         "value_text": value_text,
