@@ -14,6 +14,7 @@ import pytest
 import pytest_check as check
 
 from evidattice import Recorder, inspect
+from evidattice.behavior import BehaviorRecorder
 
 from .recordings import behavior_recording, integration_recording
 
@@ -224,6 +225,104 @@ def test_directory_refuses_damaged_behavior_recording(tmp_path, live_wal):
             "recording_unreadable", "storage_failure",
         )
         assert [path.read_bytes() for path in source_files] == original
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize(("mutation", "changed_fact"), [
+    pytest.param("UPDATE measurements SET value_int = -1", (-1, "items"), id="negative-count"),
+    pytest.param("UPDATE metric_definitions SET unit = 'seconds'", (2**53 + 1, "seconds"), id="stale-definition"),
+])
+def test_directory_refuses_invalid_typed_behavior(tmp_path, live_wal, mutation, changed_fact):
+    cwd = tmp_path.resolve()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    original = cwd / "producer.sqlite"
+    with BehaviorRecorder(original, project_id="project", suite_id="suite", build_id="build") as recorder:
+        with recorder.scenario("inventory", version="1") as execution:
+            execution.measure("packages", 2**53 + 1, value_type="int", scale="count", unit="items")
+
+    behavior = directory / "newer-behavior.sqlite"
+    shutil.copyfile(original, behavior)
+    os.utime(behavior, (300, 300))
+    assert inspect.runs(original)["error"]["code"] == "incompatible_profile"
+
+    pure_output = cwd / "behavior-copy.sqlite"
+    for args in (("gate", directory), ("snapshot", directory, pure_output)):
+        result = _installed(cwd, *args)
+        assert result.returncode == 3 and result.stderr == "", result
+        assert json.loads(result.stdout)["error"]["reason"] == "no_legacy_recordings"
+    assert not pure_output.exists()
+
+    demo = _installed(cwd, "demo", "--output-dir", cwd)
+    assert demo.returncode == 0, demo
+    (faithful,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    legacy = directory / "older-legacy.sqlite"
+    shutil.copyfile(faithful, legacy)
+    os.utime(legacy, (200, 200))
+    selected_legacy = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    healthy_gate = _installed(cwd, "gate", directory)
+    assert healthy_gate.returncode == 0 and healthy_gate.stderr == selected_legacy, healthy_gate
+    assert json.loads(healthy_gate.stdout)["data"]["status"] == "pass"
+    healthy_copy = cwd / "healthy-copy.sqlite"
+    healthy_snapshot = _installed(cwd, "snapshot", directory, healthy_copy)
+    assert healthy_snapshot.returncode == 0 and healthy_snapshot.stderr == selected_legacy, healthy_snapshot
+    assert inspect.runs(healthy_copy)["data"] == inspect.runs(legacy)["data"]
+
+    read_fact = (
+        "SELECT m.value_int, d.unit FROM measurements AS m "
+        "JOIN metric_definitions AS d USING (definition_id)"
+    )
+    with closing(sqlite3.connect(behavior)) as writer:
+        writer.execute("PRAGMA foreign_keys = ON")
+        assert writer.execute(read_fact).fetchall() == [(2**53 + 1, "items")]
+        if live_wal:
+            assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+        assert writer.execute(mutation).rowcount == 1
+        writer.commit()
+        assert writer.execute(read_fact).fetchall() == [changed_fact]
+        assert writer.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        assert writer.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        source_files = [behavior]
+        if live_wal:
+            wal = behavior.with_name(behavior.name + "-wal")
+            assert wal.is_file() and wal.stat().st_size > 0
+            source_files.append(wal)
+            os.utime(behavior, (100, 100))
+            os.utime(wal, (300, 300))
+            # The older main file remains healthy. The committed WAL both ranks
+            # this recording ahead of the v6 file and exposes the bad fact.
+            with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro&immutable=1", uri=True)) as main:
+                assert main.execute(read_fact).fetchall() == [(2**53 + 1, "items")]
+        else:
+            os.utime(behavior, (300, 300))
+        recorded_bytes = [path.read_bytes() for path in source_files]
+        legacy_bytes = legacy.read_bytes()
+        failure = inspect.runs(behavior)
+        selected_behavior = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+        for label, source, selected in (
+            ("explicit", behavior, ""),
+            ("mixed", directory, selected_behavior),
+            ("only", directory, selected_behavior),
+        ):
+            if label == "only":
+                assert legacy.read_bytes() == legacy_bytes
+                legacy.unlink()
+            destination = cwd / f"refused-{label}.sqlite"
+            for args in (("gate", source), ("snapshot", source, destination)):
+                process = _installed(cwd, *args)
+                result = json.loads(process.stdout)
+                diagnostic = f"{label} {args[0]}: exit={process.returncode}, stderr={process.stderr!r}"
+                check.equal(process.returncode, 3, msg=diagnostic)
+                check.equal(process.stderr, selected, msg=diagnostic)
+                check.equal((result["ok"], result["scope"], result["data"]), (False, {}, None), msg=diagnostic)
+                check.equal(result["error"], failure["error"], msg=diagnostic)
+            check.is_false(any(cwd.glob(f"{destination.name}*")), msg=f"{label} published a destination or sidecar")
+            check.is_false(any(cwd.glob(".evidattice-snapshot-*")), msg=f"{label} left a staging directory")
+        assert failure["ok"] is False and failure["data"] is None
+        assert (failure["error"]["code"], failure["error"]["reason"]) == ("recording_unreadable", "storage_failure")
+        assert [path.read_bytes() for path in source_files] == recorded_bytes
 
 
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):

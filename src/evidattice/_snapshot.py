@@ -66,7 +66,7 @@ def _verified_states(destination, ctx):
         target.execute("BEGIN")
         if str(target.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
             raise InspectionError("recording_unreadable", "destination_verification", "The snapshot did not reopen as a portable DELETE database.")
-        verify_schema(target)
+        verify_schema(target, ctx.check_deadline)
         states = []
         for row in target.execute("SELECT run_id,close_state FROM runs ORDER BY started_at,run_id"):
             ctx.check_deadline()

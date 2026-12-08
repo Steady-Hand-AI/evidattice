@@ -1,16 +1,16 @@
 """Validate and store typed, application-reported behavior measurements."""
 
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from math import isfinite
-from sqlite3 import Connection
+from sqlite3 import Connection, Row
 from time import monotonic_ns
 from typing import Literal, TypeAlias, get_args
 from uuid import uuid4
 
 from ._storage import insert_row
-from ._values import MISSING, _Missing, canonical_bytes, validate_control
+from ._values import MISSING, _Missing, canonical_bytes, parse_original_arguments, validate_control
 
 
 MeasurementType: TypeAlias = Literal["int", "bool", "real", "decimal", "text", "null"]
@@ -28,6 +28,10 @@ _SOURCE_ID = "application"
 _WITNESS = "app_reported"
 _GRAIN = "execution"
 _NUMERIC_TYPES = ("int", "real", "decimal")
+_DEFINITION_FIELDS = (
+    "namespace", "metric_key", "metric_version", "value_type", "scale", "unit", "grain",
+    "cardinality", "is_duration",
+)
 _DEFINITION_METADATA = {
     "aggregation": {"kind": "none"},
     "population": {"scope": "execution", "coverage": "unknown"},
@@ -54,9 +58,11 @@ def _canonical_decimal(value: Decimal) -> str:
 
 
 def _present_columns(
-    value_type: MeasurementType, value: MeasurementValue
+    value_type: MeasurementType, value: MeasurementValue, scale: MetricScale
 ) -> tuple[int | None, float | None, str | None]:
     if value_type == "int" and type(value) is int and _INT_MIN <= value <= _INT_MAX:
+        if scale == "count" and value < 0:
+            raise ValueError("count measurements cannot be negative")
         return value, None, None
     if value_type == "bool" and type(value) is bool:
         return int(value), None, None
@@ -70,6 +76,85 @@ def _present_columns(
     if value_type == "null" and value is None:
         return None, None, None
     raise ValueError(f"invalid value for a present {value_type} measurement")
+
+
+def _validate_definition_fields(namespace, key, version, value_type, unit):
+    validate_control(key, "metric key", nonempty=True)
+    validate_control(namespace, "metric namespace", nonempty=True)
+    validate_control(unit, "metric unit", nonempty=True)
+    if type(version) is not int or not 1 <= version <= _INT_MAX:
+        raise ValueError("metric version must be a positive signed 64-bit integer")
+    if type(value_type) is not str or value_type not in get_args(MeasurementType):
+        raise ValueError("unsupported measurement value type")
+
+
+def _validate_scale(value_type, scale):
+    if type(scale) is not str or scale not in get_args(MetricScale):
+        raise ValueError("unsupported metric scale")
+    if scale in ("interval", "ratio") and value_type not in _NUMERIC_TYPES:
+        raise ValueError("interval and ratio measurements require a numeric type")
+    if scale == "count" and value_type != "int":
+        raise ValueError("count measurements require the int type")
+
+
+def _definition_digest(definition, metadata):
+    return sha256(canonical_bytes({**definition, **metadata})).hexdigest()
+
+
+def validate_stored_definition(row: Row) -> MetricScale:
+    """Verify the semantic definition used by a stored measurement."""
+    _validate_definition_fields(row["namespace"], row["metric_key"], row["metric_version"],
+                                row["value_type"], row["unit"])
+    _validate_scale(row["value_type"], row["scale"])
+    definition = {name: row[name] for name in _DEFINITION_FIELDS}
+    metadata = {name: parse_original_arguments(row[f"{name}_json"]) for name in _DEFINITION_METADATA}
+    if _definition_digest(definition, metadata) != row["definition_hash"]:
+        raise ValueError("metric definition digest does not match its fields")
+    return row["scale"]
+
+
+def _stored_decimal(text):
+    if type(text) is not str or len(text) > 2 * _DECIMAL_BOUND + 1:
+        raise ValueError("invalid stored decimal length or type")
+    if "." not in text:
+        # Canonical fixed-point output may include zeros from a positive exponent.
+        exponent = len(text.removeprefix("-")) - _DECIMAL_BOUND
+        if exponent > 0:
+            if exponent > _DECIMAL_BOUND or not text.endswith("0" * exponent):
+                raise ValueError("stored decimal exceeds its coefficient or exponent bound")
+            text = f"{text[:-exponent]}e{exponent}"
+    try:
+        return Decimal(text)
+    except InvalidOperation as error:
+        raise ValueError("invalid stored decimal") from error
+
+
+def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
+    """Require the exact columns the writer can produce for this type and status."""
+    status, value_type = row["status"], row["value_type"]
+    if status not in get_args(MeasurementStatus):
+        raise ValueError("unsupported measurement status")
+    validate_control(row["reason"], "measurement reason", nullable=status == "present", nonempty=True)
+    value_int, value_real, value_text = columns = row["value_int"], row["value_real"], row["value_text"]
+    if status != "present":
+        if columns != (None, None, None):
+            raise ValueError("an unavailable measurement cannot carry a value")
+        return
+
+    if value_type == "bool" and type(value_int) is int and value_int in (0, 1):
+        value = bool(value_int)
+    elif value_type == "int":
+        value = value_int
+    elif value_type == "real":
+        value = value_real
+    elif value_type == "decimal":
+        value = _stored_decimal(value_text)
+    elif value_type == "text":
+        value = value_text
+    else:
+        value = None
+    if columns != _present_columns(value_type, value, scale):
+        raise ValueError("stored measurement columns do not match the declared type")
 
 
 def _definition_id(
@@ -92,7 +177,7 @@ def _definition_id(
         "cardinality": "occurrences",
         "is_duration": 0,
     }
-    digest = sha256(canonical_bytes({**definition, **_DEFINITION_METADATA})).hexdigest()
+    digest = _definition_digest(definition, _DEFINITION_METADATA)
     existing = connection.execute(
         "SELECT definition_id, value_type, scale, unit, definition_hash FROM metric_definitions "
         "WHERE namespace = ? AND metric_key = ? AND metric_version = ?",
@@ -130,28 +215,15 @@ def record_measurement(
     scale: MetricScale | None = None,
 ) -> None:
     """Validate before writing a definition, witness and fact in the caller's transaction."""
-    validate_control(key, "metric key", nonempty=True)
-    validate_control(namespace, "metric namespace", nonempty=True)
-    validate_control(unit, "metric unit", nonempty=True)
-    if type(version) is not int or not 1 <= version <= _INT_MAX:
-        raise ValueError("metric version must be a positive signed 64-bit integer")
-    if type(value_type) is not str or value_type not in get_args(MeasurementType):
-        raise ValueError("unsupported measurement value type")
+    _validate_definition_fields(namespace, key, version, value_type, unit)
     if type(status) is not str or status not in get_args(MeasurementStatus):
         raise ValueError("unsupported measurement status")
     resolved_scale: MetricScale = "nominal" if scale is None else scale
-    if type(resolved_scale) is not str or resolved_scale not in get_args(MetricScale):
-        raise ValueError("unsupported metric scale")
-    if resolved_scale in ("interval", "ratio") and value_type not in _NUMERIC_TYPES:
-        raise ValueError("interval and ratio measurements require a numeric type")
-    if resolved_scale == "count" and value_type != "int":
-        raise ValueError("count measurements require the int type")
+    _validate_scale(value_type, resolved_scale)
 
     validate_control(reason, "measurement reason", nullable=status == "present", nonempty=True)
     if status == "present":
-        value_int, value_real, value_text = _present_columns(value_type, value)
-        if resolved_scale == "count" and value_int is not None and value_int < 0:
-            raise ValueError("count measurements cannot be negative")
+        value_int, value_real, value_text = _present_columns(value_type, value, resolved_scale)
     else:
         if value is not MISSING and value is not None:
             raise ValueError("an unavailable measurement cannot carry a value")

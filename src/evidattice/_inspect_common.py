@@ -1,7 +1,7 @@
 """Owned read snapshots, bounded diagnostics and the inspection JSON envelope."""
 from collections import OrderedDict
 from contextlib import closing
-from functools import cache
+from functools import cache, lru_cache
 import json
 import logging
 import math
@@ -11,8 +11,10 @@ import sqlite3
 import sys
 import time
 
+from ._behavior_values import validate_stored_definition, validate_stored_measurement
 from ._logging import emit
 from ._storage import read_schema
+from ._values import PROJECTION_LIMIT
 
 
 _logger = logging.getLogger(__name__)
@@ -344,7 +346,37 @@ def _behavior_schema_objects():
                               "The installed behavior recording schema could not be verified.") from error
 
 
-def _verify_behavior_schema(connection):
+def _verify_behavior_measurements(connection, check_deadline):
+    # Reuse definitions within this snapshot without retaining the whole inventory.
+    @lru_cache(maxsize=16)
+    def definition_scale(definition_id):
+        with closing(connection.execute(
+            "SELECT * FROM metric_definitions WHERE definition_id = ?", (definition_id,)
+        )) as definitions:
+            definition = definitions.fetchone()
+        if definition is None:
+            raise ValueError("measurement definition is unavailable")
+        return validate_stored_definition(definition)
+
+    previous_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, PROJECTION_LIMIT)
+    try:
+        check_deadline()
+        with closing(connection.execute(
+            "SELECT definition_id, value_type, status, value_int, value_real, value_text, reason "
+            "FROM measurements WHERE status IS NOT 'censored'"
+        )) as measurements:
+            for row in measurements:
+                check_deadline()
+                validate_stored_measurement(row, definition_scale(row["definition_id"]))
+    except (ValueError, RecursionError) as error:
+        check_deadline()
+        raise InspectionError("recording_unreadable", "storage_failure",
+                              "The behavior recording contains an invalid measurement or metric definition.") from error
+    finally:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
+
+
+def _verify_behavior_schema(connection, check_deadline):
     expected = _behavior_schema_objects()
     names = tuple(name for _, name in expected)
     parameters = ",".join("?" for _ in names)
@@ -365,9 +397,10 @@ def _verify_behavior_schema(connection):
         if violations.fetchone() is not None:
             raise InspectionError("recording_unreadable", "storage_failure",
                                   "The behavior recording contains broken references.")
+    _verify_behavior_measurements(connection, check_deadline)
 
 
-def _verify_profile(connection):
+def _verify_profile(connection, check_deadline):
     application_id = connection.execute("PRAGMA application_id").fetchone()[0]
     user_version = connection.execute("PRAGMA user_version").fetchone()[0]
     header = application_id, user_version
@@ -375,7 +408,7 @@ def _verify_profile(connection):
         _verify_legacy_schema(connection)
         return "legacy"
     if header == _BEHAVIOR_HEADER:
-        _verify_behavior_schema(connection)
+        _verify_behavior_schema(connection, check_deadline)
         return "behavior"
     if application_id == _LEGACY_HEADER[0]:
         raise InspectionError("incompatible_schema", "schema_version",
@@ -393,8 +426,8 @@ def require_legacy_profile(profile):
                               "This is a behavior recording. Supply a legacy recording with schema version 6.")
 
 
-def verify_schema(connection):
-    require_legacy_profile(_verify_profile(connection))
+def verify_schema(connection, check_deadline):
+    require_legacy_profile(_verify_profile(connection, check_deadline))
 
 
 def _connect_read(ctx, path):
@@ -412,7 +445,7 @@ def _connect_read(ctx, path):
 
 def open_read(ctx, path):
     connection = _connect_read(ctx, path)
-    verify_schema(connection)
+    verify_schema(connection, ctx.check_deadline)
     ctx.check_deadline()
 
 
@@ -433,7 +466,7 @@ def recording_profile(path, *, timeout=10.0):
     ctx = Context("recording_profile", {}, timeout=validate_timeout(timeout))
     try:
         connection = _connect_read(ctx, validate_path(path))
-        profile = _verify_profile(connection)
+        profile = _verify_profile(connection, ctx.check_deadline)
         ctx.check_deadline()
         return profile
     except sqlite3.Error as error:
