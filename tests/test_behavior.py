@@ -1,5 +1,5 @@
 """Exercise the installed behavior recorder against disposable SQLite files."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 from decimal import Decimal
 import json
 import shutil
@@ -7,14 +7,22 @@ import sqlite3
 
 import pytest
 
+from evidattice import Recorder
 from evidattice.behavior import BehaviorRecorder
 
 
-def test_behavior_facts_reopen_from_main_file_only(tmp_path):
+@pytest.mark.parametrize("stable_link", [False, True], ids=["ordinary-path", "stable-directory-link"])
+def test_behavior_facts_reopen_from_main_file_only(tmp_path, stable_link):
     class SyntheticFailure(Exception):
         pass
 
-    recording = tmp_path / "behavior.sqlite"
+    parent = tmp_path
+    if stable_link:
+        target = tmp_path / "destination"
+        target.mkdir()
+        parent = tmp_path / "current"
+        parent.symlink_to(target, target_is_directory=True)
+    recording = parent / "behavior.sqlite"
     error = SyntheticFailure("synthetic exception text")
     integer_values = (-(2**63), 2**63 - 1, 2**53 - 1, 2**53, 2**53 + 1)
     decimal_values = (Decimal("9.00"), Decimal("10.00"), Decimal("9.000000000000000001"))
@@ -39,8 +47,10 @@ def test_behavior_facts_reopen_from_main_file_only(tmp_path):
                 with execution.operation("read"):
                     raise error
         assert raised.value is error
+        with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as connection:
+            expected_run_id, = connection.execute("SELECT run_id FROM runs").fetchone()
 
-    assert not any(tmp_path.glob("behavior.sqlite-*"))
+    assert not any(parent.glob("behavior.sqlite-*"))
     folder = tmp_path / "main-only"
     folder.mkdir()
     copy = folder / recording.name
@@ -55,6 +65,7 @@ def test_behavior_facts_reopen_from_main_file_only(tmp_path):
         run_id, project, suite, build, close_state, ended_at = connection.execute(
             "SELECT run_id, project_id, suite_id, build_id, close_state, ended_at FROM runs"
         ).fetchone()
+        assert run_id == expected_run_id
         assert (project, suite, build, close_state) == ("project", "suite", "build", "clean")
         assert ended_at
         executions = connection.execute(
@@ -136,6 +147,91 @@ def test_behavior_facts_reopen_from_main_file_only(tmp_path):
         for key in ("flag", "reference", "label"):
             assert measurement(1, key)[-1] == measurement(2, key)[-1]
     assert str(error).encode() not in copy.read_bytes()
+
+
+@pytest.mark.parametrize("replacement_kind, with_sidecars", [
+    pytest.param("v7", False, id="previous-v7"),
+    pytest.param("v6", False, id="previous-v6"),
+    pytest.param("v7", True, id="v7-with-sidecars"),
+    pytest.param("v6", True, id="v6-with-sidecars"),
+    pytest.param("copy", False, id="other-inode-same-run"),
+])
+def test_behavior_close_rejects_retargeted_destination(tmp_path, replacement_kind, with_sidecars):
+    owned = tmp_path / "owned"
+    owned.mkdir()
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    link = tmp_path / "current"
+    link.symlink_to(owned, target_is_directory=True)
+    requested = link / "recording.sqlite"
+    replacement = unrelated / requested.name
+
+    if replacement_kind == "v6":
+        old = Recorder(replacement, capture="metadata", coverage={
+            "producers": {"model": None, "host": "test", "mcp": None}, "model_complete": False,
+        })
+        try:
+            with old.turn({"input": "earlier"}):
+                pass
+        finally:
+            assert old.close().portable
+    elif replacement_kind == "v7":
+        with BehaviorRecorder(replacement, build_id="earlier") as earlier:
+            with earlier.scenario("earlier") as scenario:
+                scenario.measure("amount", -1, value_type="int")
+
+    recorder = BehaviorRecorder(requested, build_id="current")
+    with recorder.scenario("current") as scenario:
+        scenario.measure("amount", 42, value_type="int")
+    if replacement_kind == "copy":
+        with (
+            closing(sqlite3.connect(requested.as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(replacement)) as destination,
+        ):
+            source.backup(destination)
+            assert destination.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+            destination.execute("UPDATE runs SET close_state = 'clean', ended_at = '2026-01-01T00:00:00+00:00'")
+            destination.commit()
+    assert not requested.samefile(replacement)
+
+    replacement_context = closing(sqlite3.connect(replacement)) if with_sidecars else nullcontext()
+    with replacement_context as other:
+        if other is not None:
+            assert other.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            assert other.execute("PRAGMA wal_autocheckpoint=0").fetchone() == (0,)
+            other.execute("UPDATE runs SET ended_at = '2026-01-01T00:00:00+00:00'")
+            other.commit()
+            assert {path.name for path in unrelated.iterdir()} == {
+                "recording.sqlite", "recording.sqlite-shm", "recording.sqlite-wal",
+            }
+        before = {path.name: path.read_bytes() for path in unrelated.iterdir()}
+        next_link = tmp_path / "next"
+        next_link.symlink_to(unrelated, target_is_directory=True)
+        next_link.replace(link)
+        assert requested.samefile(replacement)
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                recorder.close()
+            assert {path.name: path.read_bytes() for path in unrelated.iterdir()} == before
+
+
+@pytest.mark.parametrize("statement", [
+    pytest.param("PRAGMA application_id = 0", id="unexpected-application-id"),
+    pytest.param("PRAGMA user_version = 6", id="unexpected-version"),
+    pytest.param(
+        "UPDATE runs SET run_id = 'different-run', close_state = 'clean', ended_at = '2026-01-01T00:00:00+00:00'",
+        id="unexpected-run",
+    ),
+])
+def test_behavior_close_rejects_unexpected_saved_identity_on_owned_file(tmp_path, statement):
+    recording = tmp_path / "behavior.sqlite"
+    recorder = BehaviorRecorder(recording)
+    with closing(sqlite3.connect(recording)) as modifier:
+        modifier.execute(statement)
+        modifier.commit()
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            recorder.close()
 
 
 def test_behavior_rejects_invalid_values_and_commits_the_valid_neighbor(tmp_path):

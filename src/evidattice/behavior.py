@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from threading import current_thread
 import time
 from types import TracebackType
@@ -40,6 +41,14 @@ def _recording_file(path: str | os.PathLike[str]) -> Path:
 
 def _sidecars_exist(path: Path) -> bool:
     return any(os.path.lexists(str(path) + suffix) for suffix in _SIDECARS)
+
+
+def _matches_reservation(path: Path, reserved: os.stat_result) -> bool:
+    try:
+        current = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(current.st_mode) and os.path.samestat(reserved, current)
 
 
 def _discard_empty_reservation(path: Path, reserved: os.stat_result) -> None:
@@ -89,9 +98,11 @@ class BehaviorRecorder:
         self._connection: sqlite3.Connection | None = self._initialize(project_id, suite_id, build_id)
 
     def _initialize(self, project_id: str, suite_id: str, build_id: str) -> sqlite3.Connection:
-        if _sidecars_exist(self._path):
+        # Keep SQLite's main and sidecar paths independent of a directory alias.
+        storage_path = self._path.parent.resolve(strict=True) / self._path.name
+        if _sidecars_exist(storage_path):
             raise FileExistsError("The behavior recording has a pre-existing SQLite sidecar.")
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(storage_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             reserved = os.fstat(fd)
         finally:
@@ -99,10 +110,11 @@ class BehaviorRecorder:
 
         connection = None
         try:
-            current = self._path.lstat()
-            if not os.path.samestat(reserved, current) or _sidecars_exist(self._path):
+            if (not _matches_reservation(storage_path, reserved)
+                    or not _matches_reservation(self._path, reserved)
+                    or _sidecars_exist(storage_path)):
                 raise FileExistsError("The behavior recording reservation changed during initialization.")
-            connection = connect(self._path, timeout=1.0)
+            connection = connect(storage_path, timeout=1.0)
             if connection.execute("SELECT json_valid('{}')").fetchone() != (1,):
                 raise RecorderError(_PROFILE_REQUIREMENTS)
             if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
@@ -117,10 +129,12 @@ class BehaviorRecorder:
             })
         except BaseException as error:
             if connection is None or _close_connection(connection) is None:
-                _discard_empty_reservation(self._path, reserved)
+                _discard_empty_reservation(storage_path, reserved)
             if isinstance(error, sqlite3.OperationalError) and "no such function: json_valid" in str(error):
                 raise RecorderError(_PROFILE_REQUIREMENTS) from error
             raise
+        self._storage_path = storage_path
+        self._reservation = reserved
         return connection
 
     def __enter__(self) -> "BehaviorRecorder":
@@ -203,6 +217,14 @@ class BehaviorRecorder:
                 if outcome == "returned":
                     raise
 
+    def _destination_error(self) -> str | None:
+        paths = (self._path, self._storage_path)
+        if not all(_matches_reservation(path, self._reservation) for path in paths):
+            return "destination_changed"
+        if any(_sidecars_exist(path) for path in paths):
+            return "sidecars_remaining"
+        return None
+
     def close(self) -> None:
         """Close and verify a single-file recording after all scopes have exited."""
         self._require_owner()
@@ -211,6 +233,9 @@ class BehaviorRecorder:
         if self._connection is not None:
             connection = self._connection
             try:
+                if not _matches_reservation(self._storage_path, self._reservation):
+                    self._close_error = "destination_changed"
+                    raise RuntimeError("The behavior recording destination changed before close.")
                 with self._write() as writer:
                     running = writer.execute(
                         "UPDATE operations SET status='incomplete' WHERE run_id=? AND status='running'",
@@ -228,7 +253,8 @@ class BehaviorRecorder:
                 deadline = time.monotonic() + 5.0
                 self._close_error = finalize_connection(connection, deadline=deadline, busy_timeout_ms=1000)
             except BaseException:
-                self._close_error = "storage_error"
+                if self._close_error is None:
+                    self._close_error = "storage_error"
                 raise
             finally:
                 self._connection = None
@@ -236,9 +262,14 @@ class BehaviorRecorder:
                 if self._close_error is None:
                     self._close_error = close_error
             if self._close_error is None:
-                self._close_error = verify_portable(self._path, deadline=deadline)
-                if self._close_error is None and _sidecars_exist(self._path):
-                    self._close_error = "sidecars_remaining"
+                self._close_error = (
+                    self._destination_error()
+                    or verify_portable(
+                        self._storage_path, deadline=deadline,
+                        expected_header=(0x46524248, 7), expected_run_id=self._run_id,
+                    )
+                    or self._destination_error()
+                )
         if self._close_error is not None:
             raise RuntimeError(f"The behavior recording could not be closed portably ({self._close_error}).")
 

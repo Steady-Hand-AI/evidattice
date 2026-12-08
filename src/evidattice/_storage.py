@@ -146,19 +146,33 @@ def finalize_connection(connection, *, deadline, busy_timeout_ms):
         return _sqlite_reason(error)
 
 
-def verify_portable(path, *, deadline):
-    """A separate connection proves the closed DELETE database actually reads."""
+def verify_portable(path, *, deadline, expected_header=None, expected_run_id=None):
+    """Read the closed DELETE database, optionally checking its header and run."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return "timeout"
+    verify_identity = expected_header is not None or expected_run_id is not None
     try:
         with closing(connect(path, readonly=True, timeout=min(remaining, 1.0))) as reader:
+            if verify_identity:
+                reader.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                reader.execute("BEGIN")
             if reader.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
                 return "unexpected_mode"
-            reader.execute("SELECT run_id, close_state FROM runs").fetchall()
+            if expected_header is not None:
+                application_id = reader.execute("PRAGMA application_id").fetchone()[0]
+                version = reader.execute("PRAGMA user_version").fetchone()[0]
+                if (application_id, version) != expected_header:
+                    return "unexpected_profile"
+            if expected_run_id is None:
+                reader.execute("SELECT run_id, close_state FROM runs").fetchall()
+            elif reader.execute("SELECT run_id FROM runs LIMIT 2").fetchall() != [(expected_run_id,)]:
+                return "unexpected_run"
             reader.execute("SELECT name FROM sqlite_schema").fetchall()
-        return None
+        return "timeout" if verify_identity and time.monotonic() >= deadline else None
     except sqlite3.Error as error:
+        if verify_identity and time.monotonic() >= deadline:
+            return "timeout"
         return _sqlite_reason(error)
     except OSError:
         return "storage_error"
