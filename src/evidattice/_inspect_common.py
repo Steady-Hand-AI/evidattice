@@ -1,5 +1,7 @@
 """Owned read snapshots, bounded diagnostics and the inspection JSON envelope."""
 from collections import OrderedDict
+from contextlib import closing
+from functools import cache
 import json
 import logging
 import math
@@ -10,6 +12,7 @@ import sys
 import time
 
 from ._logging import emit
+from ._storage import read_schema
 
 
 _logger = logging.getLogger(__name__)
@@ -19,6 +22,11 @@ DEFAULT_OUTPUT_BYTES = 65_536
 MAX_OUTPUT_BYTES = 1_048_576
 DISPLAY_BYTES = 512
 DIAGNOSTIC_LIMIT = 20
+RECORDING_ERROR_CODES = ("incompatible_schema", "recording_unreadable", "recording_open_wal",
+                         "incompatible_profile")
+
+_LEGACY_HEADER = (0, 6)
+_BEHAVIOR_HEADER = (0x46524248, 7)
 
 TABLE_COLUMNS = {
     "runs": "run_id started_at ended_at environment_json policy_json coverage_json dropped_events writer_errors close_state".split(),
@@ -310,9 +318,7 @@ def finish_envelope(ctx, data, shrink=None):
         raise InspectionError("limit_exceeded", "required_output", "The required intact output cannot fit its byte budget.")
 
 
-def verify_schema(connection):
-    if connection.execute("PRAGMA user_version").fetchone()[0] != 6:
-        raise InspectionError("incompatible_schema", "schema_version", "This reader requires database schema version 6.")
+def _verify_legacy_schema(connection):
     names = {row["name"]: row["type"] for row in connection.execute("SELECT name,type FROM sqlite_master WHERE type IN ('table','view')")}
     for expected_type, definitions in (("table", TABLE_COLUMNS), ("view", VIEW_COLUMNS)):
         for name, required in definitions.items():
@@ -323,7 +329,70 @@ def verify_schema(connection):
                 raise InspectionError("incompatible_schema", "missing_schema_column", "A required database column is unavailable.")
 
 
-def open_read(ctx, path):
+@cache
+def _behavior_schema_objects():
+    """Read the expected on-disk definitions from a trusted canonical schema."""
+    try:
+        source = read_schema("schema_behavior.sql")
+        with closing(sqlite3.connect(":memory:")) as canonical:
+            canonical.executescript(source)
+            return {(kind, name): sql for kind, name, sql in canonical.execute(
+                "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL"
+            )}
+    except (OSError, UnicodeError, sqlite3.Error) as error:
+        raise InspectionError("incompatible_schema", "profile_schema_unavailable",
+                              "The installed behavior recording schema could not be verified.") from error
+
+
+def _verify_behavior_schema(connection):
+    expected = _behavior_schema_objects()
+    names = tuple(name for _, name in expected)
+    parameters = ",".join("?" for _ in names)
+    observed = {(kind, name): sql for kind, name, sql in connection.execute(
+        "SELECT type,name,sql FROM sqlite_master WHERE name IN (" + parameters + ")", names
+    )}
+    if not expected.keys() <= observed.keys():
+        raise InspectionError("incompatible_schema", "missing_schema_object",
+                              "A required behavior recording schema object is unavailable.")
+    if any(observed[key] != definition for key, definition in expected.items()):
+        raise InspectionError("incompatible_schema", "schema_definition",
+                              "The behavior recording has an incompatible schema definition.")
+    if connection.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+        raise InspectionError("recording_unreadable", "storage_failure",
+                              "The behavior recording is not an intact SQLite file.")
+
+
+def _verify_profile(connection):
+    application_id = connection.execute("PRAGMA application_id").fetchone()[0]
+    user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    header = application_id, user_version
+    if header == _LEGACY_HEADER:
+        _verify_legacy_schema(connection)
+        return "legacy"
+    if header == _BEHAVIOR_HEADER:
+        _verify_behavior_schema(connection)
+        return "behavior"
+    if application_id == _LEGACY_HEADER[0]:
+        raise InspectionError("incompatible_schema", "schema_version",
+                              "This reader requires database schema version 6.")
+    if application_id == _BEHAVIOR_HEADER[0]:
+        raise InspectionError("incompatible_schema", "schema_version",
+                              "The behavior recording application ID requires database schema version 7.")
+    raise InspectionError("incompatible_schema", "schema_application_id",
+                          "This file has an unsupported recording application ID.")
+
+
+def require_legacy_profile(profile):
+    if profile == "behavior":
+        raise InspectionError("incompatible_profile", "behavior_recording",
+                              "This is a behavior recording. Supply a legacy recording with schema version 6.")
+
+
+def verify_schema(connection):
+    require_legacy_profile(_verify_profile(connection))
+
+
+def _connect_read(ctx, path):
     ctx.check_deadline()
     remaining = max(0, ctx.deadline - time.monotonic())
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=min(1.0, remaining))
@@ -333,6 +402,11 @@ def open_read(ctx, path):
     connection.execute("PRAGMA query_only=ON")
     connection.execute("BEGIN")
     ctx.journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    return connection
+
+
+def open_read(ctx, path):
+    connection = _connect_read(ctx, path)
     verify_schema(connection)
     ctx.check_deadline()
 
@@ -347,6 +421,21 @@ def storage_error(ctx, error):
         if ctx.journal_mode == "wal" and name in {"SQLITE_READONLY_CANTINIT", "SQLITE_READONLY_RECOVERY", "SQLITE_CANTOPEN_DIRTYWAL"}:
             return InspectionError("recording_open_wal", "wal_read_failure", "The WAL recording needs its accessible original or complete stopped fileset.")
     return InspectionError("recording_unreadable", "storage_failure", "The recording could not be read.")
+
+
+def recording_profile(path, *, timeout=10.0):
+    """Verify the profile without executing an inspection or returning recorded rows."""
+    ctx = Context("recording_profile", {}, timeout=validate_timeout(timeout))
+    try:
+        connection = _connect_read(ctx, validate_path(path))
+        profile = _verify_profile(connection)
+        ctx.check_deadline()
+        return profile
+    except sqlite3.Error as error:
+        raise storage_error(ctx, error) from error
+    finally:
+        if ctx.connection is not None:
+            ctx.connection.close()
 
 
 def run_read(operation, path, scope, work, *, max_output_bytes,
@@ -392,9 +481,7 @@ def run_read(operation, path, scope, work, *, max_output_bytes,
         emit(_logger, logging.DEBUG, "inspection_completed operation=%s", operation)
     else:
         error = result["error"]
-        level = logging.WARNING if error["code"] in {
-            "incompatible_schema", "recording_unreadable", "recording_open_wal", "query_timeout"
-        } else logging.DEBUG
+        level = logging.WARNING if error["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
         emit(_logger, level, "inspection_failed operation=%s code=%s reason=%s",
              operation, error["code"], error["reason"])
     return result

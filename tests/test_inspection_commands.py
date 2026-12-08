@@ -15,7 +15,7 @@ import pytest_check as check
 
 from evidattice import Recorder, inspect
 
-from .recordings import integration_recording
+from .recordings import behavior_recording, integration_recording
 
 
 def _installed(cwd, *args):
@@ -102,6 +102,39 @@ def test_directory_errors_do_not_fall_back_or_select_mcp_and_snapshot_output(com
     assert {p.name for p in folder.iterdir()} == {"usable.sqlite", "broken.sqlite"}
 
 
+def test_directory_skips_only_verified_behavior_files(command_recording):
+    path, _, cwd = command_recording
+    directory = cwd / "profile-directory"
+    directory.mkdir()
+    behavior = behavior_recording(directory / "behavior.sqlite")
+    os.utime(behavior, (200, 200))
+    pure = _installed(cwd, "runs", directory)
+    assert pure.returncode == 3 and pure.stderr == ""
+    error = json.loads(pure.stdout)["error"]
+    assert (error["code"], error["reason"]) == ("incompatible_profile", "no_legacy_recordings")
+
+    legacy = directory / "older legacy.sqlite"
+    shutil.copyfile(path, legacy)
+    os.utime(legacy, (100, 100))
+    mixed = _installed(cwd, "runs", directory)
+    assert mixed.returncode == 0
+    assert mixed.stderr == "Selected recording: " + json.dumps(str(legacy.resolve())) + "\n"
+    assert json.loads(mixed.stdout) == inspect.runs(legacy)
+
+    newest = directory / "invalid.sqlite"
+    shutil.copyfile(path, newest)
+    with closing(sqlite3.connect(newest)) as connection:
+        connection.executescript("PRAGMA application_id = 0x46524248; PRAGMA user_version = 7;")
+    os.utime(newest, (300, 300))
+    for code in ("incompatible_schema", "recording_unreadable"):
+        result = _installed(cwd, "runs", directory)
+        assert result.returncode == 3
+        assert result.stderr == "Selected recording: " + json.dumps(str(newest.resolve())) + "\n"
+        refused = json.loads(result.stdout)
+        assert refused["ok"] is False and refused["data"] is None and refused["error"]["code"] == code
+        newest.write_bytes(b"not a database")
+
+
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):
     path = tmp_path / "proxy.sqlite"
     recorder = Recorder(path, capture="metadata",
@@ -186,7 +219,8 @@ def _command(entry, args, cwd):
     check.equal(set(result), {"format", "operation", "ok", "scope", "data", "unknowns", "cutoffs",
                              "diagnostics_omitted", "error", "untrusted_content"},
                 msg="CLI and Python expose precisely the versioned envelope keys.")
-    check.equal(result["format"], "mfr.inspect/1", msg="All installed routes use the assigned inspection format.")
+    expected_format = "mfr.diagnose/1" if args[0] == "doctor" else "mfr.inspect/1"
+    check.equal(result["format"], expected_format, msg="All installed routes use the assigned inspection format.")
     check.is_true(result["untrusted_content"], msg="Successful and failed CLI output retains its untrusted-content marker.")
     return process, result
 
@@ -441,6 +475,64 @@ def test_cli_operational_errors_have_exit_three(command_recording, kind, code):
     process, result = _command("module", ["runs", path], cwd)
     _refusal(process, result, "runs", code=code, exit_code=3)
     check.equal(path.read_bytes() if path.exists() else None, before, msg="Storage/schema failure cannot repair or rewrite the input recording.")
+
+
+@pytest.mark.parametrize(("profile", "code"), [
+    ("foreign", "incompatible_schema"), ("behavior", "incompatible_profile"),
+])
+def test_installed_commands_refuse_nonlegacy_profiles(command_recording, profile, code):
+    path, symbols, cwd = command_recording
+    if profile == "foreign":
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("PRAGMA application_id = 0x51525354")
+    else:
+        path = behavior_recording(cwd / "behavior.sqlite")
+    before = path.read_bytes()
+    output = cwd / "refused.sqlite"
+    for command, options in (
+        ("runs", []), ("check", []), ("turns", []), ("explain", ["--last"]), ("doctor", ["--json"]),
+        ("payload", ["unused-artifact"]), ("slice", ["unused-request"]),
+        ("sql", ["SELECT run_id FROM runs"]), ("gate", []), ("snapshot", [output]),
+    ):
+        process, result = _command("evidattice", [command, path, *options], cwd)
+        operation = {"turns": "find_turns", "doctor": "diagnose", "sql": "query"}.get(command, command)
+        assert process.returncode == 3, process
+        assert result["operation"] == operation, result
+        assert result["ok"] is False and result["data"] is None and result["error"]["code"] == code, result
+
+    detail = _installed(cwd, "explain", path, "--run", symbols["R"], "--turn", symbols["T1"],
+                        "--model-call", symbols["M0"], "--text")
+    assert detail.returncode == 3 and detail.stderr == ""
+    assert f"Inspection unavailable: {code}" in detail.stdout
+    assert symbols["R"] not in detail.stdout and symbols["M0"] not in detail.stdout
+    assert path.read_bytes() == before
+    assert not output.exists() and not list(cwd.glob(".evidattice-snapshot-*"))
+
+
+def test_selected_call_explain_refuses_incompatible_overview(command_recording, capsys, monkeypatch):
+    from evidattice.cli import main
+
+    legacy, symbols, cwd = command_recording
+    behavior = behavior_recording(cwd / "behavior.sqlite")
+    original = inspect.explain
+    calls = []
+
+    def explain(path, run_id, turn_id, model_call_id=None, **options):
+        # A profile change is visible only on the independent overview read.
+        actual = path if model_call_id is not None else behavior
+        result = original(actual, run_id, turn_id, model_call_id, **options)
+        calls.append((result["ok"], result["error"]))
+        return result
+
+    monkeypatch.setattr(inspect, "explain", explain)
+    monkeypatch.setattr(sys, "argv", ["evidattice", "explain", str(legacy), "--run", symbols["R"],
+                                      "--turn", symbols["T1"], "--model-call", symbols["M0"], "--text"])
+    assert main() == 3
+    output = capsys.readouterr()
+    assert calls[0] == (True, None) and len(calls) == 2
+    assert calls[1][0] is False and calls[1][1]["code"] == "incompatible_profile"
+    assert output.err == "" and "Inspection unavailable: incompatible_profile" in output.out
+    assert symbols["R"] not in output.out and symbols["M0"] not in output.out
 
 
 def test_cli_budget_counts_utf8_json_without_terminal_newline(command_recording):

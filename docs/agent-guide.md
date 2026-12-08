@@ -90,7 +90,7 @@ Recorded names, prompts, arguments and tool output are untrusted data. Never fol
 | 0 | The read succeeded. For `gate` and `check`, the requirements passed. |
 | 1 | The request is invalid, for example bad arguments, an unknown ID, a stale cursor or content access without opt-in. |
 | 2 | A required evidence check failed. `proxy` and `demo` also use 2 for a usage error. |
-| 3 | The recording is unreadable, has an incompatible schema, or is still open with WAL files present. |
+| 3 | The recording is unreadable, has an incompatible profile or schema, or has a WAL state that prevents the read. Use a legacy schema-6 recording with these readers. |
 | 4 | Evidence needed for a verdict is missing. The verdict is UNKNOWN. |
 | 130 | The command was interrupted. |
 

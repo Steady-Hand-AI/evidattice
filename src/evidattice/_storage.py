@@ -16,6 +16,18 @@ from ._logging import emit
 _logger = logging.getLogger(__name__)
 
 
+def read_schema(name):
+    """Load installed SQL or the canonical source in a development checkout."""
+    resource = files("evidattice").joinpath(name)
+    if resource.is_file():
+        return resource.read_text(encoding="utf-8")
+    package = Path(__file__).resolve().parent
+    checkout = package.parent.parent
+    if package.parts[-2:] == ("src", "evidattice") and (checkout / "pyproject.toml").is_file():
+        return (checkout / "sql" / name).read_text(encoding="utf-8")
+    return resource.read_text(encoding="utf-8")
+
+
 def connect(path, *, readonly=False, timeout):
     uri = Path(path).absolute().as_uri() + ("?mode=ro" if readonly else "?mode=rw")
     return sqlite3.connect(uri, uri=True, timeout=timeout,
@@ -224,7 +236,7 @@ class Writer:
         if self._owned_file_stat() is None:
             raise OSError("The newly reserved recording was replaced")
         self.connection = connect(rec._path, timeout=rec._limits["busy_timeout_ms"] / 1000)
-        self.connection.executescript(files("evidattice").joinpath("schema.sql").read_text())
+        self.connection.executescript(read_schema("schema.sql"))
         self.connection.execute(f"PRAGMA busy_timeout={rec._limits['busy_timeout_ms']}")
         self.connection.execute("BEGIN IMMEDIATE")
         insert_row(self.connection, "runs", rec._initial_run())

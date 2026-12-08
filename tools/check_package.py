@@ -45,6 +45,7 @@ URLS = {
     "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
     "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md",
 }
+SCHEMA_RESOURCES = ("schema.sql", "schema_behavior.sql")
 
 
 def require(condition: bool, reason: str) -> None:
@@ -96,6 +97,9 @@ def read_source(root: Path) -> dict[str, bytes]:
     for name in inventory:
         safe_name(name)
     exact(set(members), set(inventory), "source")
+    for name in SCHEMA_RESOURCES:
+        require(f"sql/{name}" in members, f"missing canonical schema: sql/{name}")
+        require(f"src/evidattice/{name}" not in members, f"duplicate canonical schema: {name}")
     for name, data in members.items():
         inspect_content(name, data)
     return members
@@ -177,7 +181,8 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
     prefix = f"evidattice-{project['version']}.dist-info/"
     copied = {name.removeprefix("src/"): data for name, data in source.items()
               if name.startswith("src/evidattice/")}
-    copied["evidattice/schema.sql"] = source["sql/schema.sql"]
+    for name in SCHEMA_RESOURCES:
+        copied[f"evidattice/{name}"] = source[f"sql/{name}"]
     for name in ("LICENSE", "NOTICE"):
         copied[prefix + "licenses/" + name] = source[name]
     generated = {prefix + name for name in ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD")}

@@ -8,7 +8,8 @@ import sys
 
 from . import __version__
 from . import inspect
-from ._inspect_common import (InspectionError, encode, error_envelope, run_read,
+from ._inspect_common import (RECORDING_ERROR_CODES, InspectionError, encode, error_envelope,
+                              recording_profile, run_read,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
@@ -33,13 +34,14 @@ Record
 Agents
   evidattice mcp FILE                    read-only MCP server (needs evidattice[mcp])
 
-FILE may be a directory; its newest recording is used.
+FILE may be a directory. Verified behavior recordings are excluded from newest-file selection.
 evidattice COMMAND --help shows arguments, exit codes and an example."""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
                   "recording; 4 unknown.")
-_DATABASE = "Recording file, or a directory whose newest recording is selected and named on stderr."
+_DATABASE = ("Recording file, or a directory searched newest first, excluding verified behavior recordings. "
+             "The selected file is named on stderr.")
 
 
 def _long_options(parser):
@@ -337,7 +339,7 @@ def _scoped(args, run_id):
                          max_depth=args.max_depth, **common)
 
 
-def _select_recording(database):
+def _select_recording(database, *, timeout):
     """Choose one direct regular database from a CLI directory argument."""
     candidate = Path(database)
     try:
@@ -347,7 +349,7 @@ def _select_recording(database):
         # Explicit-file validation and error envelopes stay with the reader.
         return None
     directory = validate_path(database)
-    newest = None
+    ranked = []
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -367,16 +369,23 @@ def _select_recording(database):
                 else:
                     if stat.S_ISREG(wal.st_mode):
                         modified = max(modified, wal.st_mtime_ns)
-                rank = modified, entry.name
-                if newest is None or rank > newest:
-                    newest = rank
+                ranked.append((modified, entry.name))
     except OSError as error:
         raise InspectionError("recording_unreadable", "directory_unreadable",
                               "The recording directory could not be read.") from error
-    if newest is None:
+    if not ranked:
         raise InspectionError("recording_unreadable", "no_recordings",
                               "The directory has no direct regular .sqlite recordings.")
-    return directory / newest[1]
+    for _, name in sorted(ranked, reverse=True):
+        path = directory / name
+        try:
+            if recording_profile(path, timeout=timeout) == "behavior":
+                continue
+        except InspectionError:
+            pass  # Let the selected command report this file's read error.
+        return path
+    raise InspectionError("incompatible_profile", "no_legacy_recordings",
+                          "The directory contains only behavior recordings. Use a legacy schema-6 recording.")
 
 
 def _dispatch(args):
@@ -416,7 +425,7 @@ def _dispatch(args):
 
 def exit_status(result):
     if not result["ok"]:
-        return 3 if result["error"]["code"] in {"incompatible_schema", "recording_unreadable", "recording_open_wal"} else 1
+        return 3 if result["error"]["code"] in RECORDING_ERROR_CODES else 1
     if result["operation"] == "gate":
         data = result["data"]
         if data.get("status") == "fail":
@@ -432,12 +441,17 @@ def _call_numbers(args, result):
     if args.command != "explain" or args.model_call is None or not result["ok"]:
         return None
     try:
-        # One more bounded read with its own deadline; the label is optional, so its failure is not an error.
+        # The optional label uses one more bounded read with its own deadline.
         overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
                                    max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
-    except InspectionError:
+    except InspectionError as error:
+        if error.code in {"incompatible_profile", "incompatible_schema"}:
+            raise
         return None
     if not overview["ok"]:
+        error = overview["error"]
+        if error["code"] in {"incompatible_profile", "incompatible_schema"}:
+            raise InspectionError(error["code"], error["reason"], error["message"])
         return None
     return {call["model_call_id"]: index for index, call in enumerate(overview["data"]["calls"], 1)}
 
@@ -458,6 +472,7 @@ def main():
     operation = _operation(arguments[0] if arguments else None)
     args = None
     selected_path = None
+    call_numbers = None
     try:
         try:
             parser = _parser()
@@ -476,11 +491,13 @@ def main():
                 serve(args.database, allow_content=args.allow_content)
                 return 0
             if hasattr(args, "database"):
-                selected_path = _select_recording(args.database)
+                selected_path = _select_recording(args.database, timeout=args.timeout)
                 if selected_path is not None:
                     args.database = str(selected_path)
                     sys.stderr.write("Selected recording: " + json.dumps(args.database) + "\n")
             result = _dispatch(args)
+            if getattr(args, "text", False):
+                call_numbers = _call_numbers(args, result)
         except (InspectionError, argparse.ArgumentError) as error:
             if isinstance(error, InspectionError):
                 result = error_envelope(operation, error.code, error.reason, error.message)
@@ -494,7 +511,7 @@ def main():
         as_text = args is not None and (getattr(args, "text", False) or (args.command == "doctor" and not args.json))
         if as_text:
             sys.stdout.write(render(result, args.max_output_bytes, selected_path=selected_path,
-                                    call_numbers=_call_numbers(args, result)))
+                                    call_numbers=call_numbers))
         else:
             serialized = encode(result).decode("utf-8")
             sys.stdout.write(serialized + "\n")

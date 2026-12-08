@@ -1,4 +1,6 @@
 """Synthetic SQLite contract checks; these do not exercise live adapters."""
+from contextlib import closing
+from importlib.resources import files
 from pathlib import Path
 import hashlib
 import json
@@ -7,6 +9,119 @@ import pytest
 import pytest_check as check
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def behavior_database(tmp_path):
+    schema = files("evidattice").joinpath("schema_behavior.sql").read_bytes()
+    assert schema == (ROOT / "sql/schema_behavior.sql").read_bytes()
+    with closing(sqlite3.connect(tmp_path / "behavior.sqlite")) as db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        db.executescript(schema.decode("utf-8"))
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        yield db
+
+
+def test_behavior_profile_installed_schema_is_separate(behavior_database):
+    db = behavior_database
+    assert db.execute("PRAGMA application_id").fetchone() == (0x46524248,)
+    assert db.execute("PRAGMA user_version").fetchone() == (7,)
+    assert db.execute("SELECT json_extract(?, '$.supported')", ('{"supported": true}',)).fetchone() == (1,)
+    assert {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")} == {
+        "runs", "scenario_executions", "coverage", "events", "artifacts", "operations",
+        "metric_definitions", "measurements", "checks", "objects", "correlation_keys",
+        "object_states", "event_objects", "object_relations", "event_edges",
+    }
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def add_behavior_event(db, execution, event):
+    db.execute("INSERT OR IGNORE INTO runs (run_id, project_id, suite_id, build_id, started_at) "
+               "VALUES ('run', 'project', 'suite', 'build', 'start')")
+    db.execute("INSERT OR IGNORE INTO scenario_executions "
+               "(run_id, execution_id, scenario_id, scenario_version, started_at) "
+               "VALUES ('run', ?, 'scenario', '1', 'start')", (execution,))
+    db.execute("""INSERT INTO events
+        (run_id, execution_id, event_id, family, kind, source_id, source_event_id, component,
+         provenance, witness_class, observed_at, timestamp_source)
+        VALUES ('run', ?, ?, 'function', 'function.call', 'observer', ?, 'host',
+                'observed', 'boundary_adapter', 'start', 'clock')""", (execution, event, event))
+
+
+def test_behavior_links_use_scoped_event_and_object_keys(behavior_database):
+    db = behavior_database
+    add_behavior_event(db, "one", "start")
+    add_behavior_event(db, "one", "local-end")
+    add_behavior_event(db, "other", "different-end")
+    edge_sql = """INSERT INTO event_edges
+        (run_id, execution_id, edge_id, source_event_id, target_event_id, witness_event_id, relation, qualifier)
+        VALUES ('run', 'one', 'edge', 'start', ?, 'start', 'causal', 'report')"""
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        db.execute(edge_sql, ("different-end",))
+    db.execute(edge_sql, ("local-end",))
+    assert db.execute("SELECT target_event_id FROM event_edges").fetchall() == [("local-end",)]
+    db.execute("""INSERT INTO objects (run_id, object_id, object_type)
+        VALUES ('run', 'account', 'account'), ('run', 'payment', 'payment')""")
+    db.execute("""INSERT INTO event_objects (run_id, execution_id, event_id, object_id, qualifier)
+        VALUES ('run', 'one', 'start', 'account', 'payer'), ('run', 'one', 'start', 'payment', 'subject')""")
+    assert db.execute("SELECT count(*) FROM event_objects").fetchone() == (2,)
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_behavior_measurements_preserve_types_presence_and_censoring(behavior_database):
+    db = behavior_database
+    add_behavior_event(db, "execution", "event")
+    for typ, scale, duration in (("int", "count", 0), ("bool", "nominal", 0), ("decimal", "ratio", 0),
+                                 ("real", "ratio", 1), ("null", "nominal", 0)):
+        db.execute("""INSERT INTO metric_definitions
+            (definition_id, namespace, metric_key, metric_version, value_type, scale, unit, grain,
+             cardinality, definition_hash, is_duration)
+            VALUES (?, 'tests', ?, 1, ?, ?, 'unit', 'execution', 'one', ?, ?)""",
+            (typ, typ, typ, scale, hashlib.sha256(typ.encode()).hexdigest(), duration))
+
+    sql = """INSERT INTO measurements
+        (run_id, execution_id, measurement_id, definition_id, subject_id, grain, witness_event_id, source_id,
+         origin, value_type, status, value_int, value_real, value_text, is_duration, censor_lower_real,
+         censor_inclusive, censor_event_id, censor_source_id, reason)
+        VALUES ('run', 'execution', ?, ?, 'subject', 'execution', 'event', 'observer', 'observed',
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+    def measure(identifier, typ, status="present", *, integer=None, real=None, text=None, bound=None,
+                inclusive=None, event=None, source=None, reason=None):
+        db.execute(sql, (identifier, typ, typ, status, integer, real, text, int(typ == "real"),
+                         bound, inclusive, event, source, reason))
+
+    measure("maximum", "int", integer=2**63 - 1)
+    measure("minimum", "int", integer=-(2**63))
+    measure("above_float_precision", "int", integer=2**53 + 1)
+    measure("false", "bool", integer=0)
+    measure("decimal", "decimal", text="9.00")
+    measure("present_null", "null")
+    measure("missing_null", "null", "missing")
+    measure("censored", "real", "censored", bound=2.0, inclusive=1, event="event",
+            source="observer", reason="timeout")
+    for typ, status, value in (
+        ("int", "present", {"integer": "17"}),
+        ("int", "present", {}),
+        ("bool", "present", {"integer": 2}),
+        ("decimal", "present", {"text": "NaN"}),
+        ("real", "present", {"real": float("inf")}),
+        ("real", "present", {"real": float("nan")}),
+        ("int", "redacted", {"integer": 1}),
+        ("real", "censored", {"bound": 2.0, "event": "event", "source": "observer", "reason": "timeout"}),
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            measure("bad", typ, status, **value)
+    rows = {row[0]: row[1:] for row in db.execute("""SELECT measurement_id, value_type, status,
+        value_int, value_real, value_text, censor_lower_real, censor_inclusive FROM measurements""")}
+    assert rows["maximum"][2] == 2**63 - 1
+    assert rows["minimum"][2] == -(2**63)
+    assert rows["above_float_precision"][2] == 2**53 + 1
+    assert rows["false"][:3] == ("bool", "present", 0)
+    assert rows["decimal"][4] == "9.00"
+    assert rows["present_null"][:5] == ("null", "present", None, None, None)
+    assert rows["missing_null"][:5] == ("null", "missing", None, None, None)
+    assert rows["censored"] == ("real", "censored", None, None, None, 2.0, 1)
 
 
 class TestContract:

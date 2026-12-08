@@ -20,6 +20,7 @@ from pytest_check import check
 
 import evidattice
 
+from .recordings import behavior_recording
 from .test_agent_guide import fenced, guide_linked_section
 
 DEFAULT_TOOLS = {"gate", "summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
@@ -241,15 +242,18 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
     open_wal = tmp_path / f"{PATH_SENTINEL}-open.sqlite"
     open_wal.write_bytes(recording.read_bytes())
     Path(str(open_wal) + "-wal").write_bytes(b"")
+    behavior = behavior_recording(tmp_path / f"{PATH_SENTINEL}-behavior.sqlite")
 
-    outcomes = {name: startup(path, tmp_path) for name, path in
-                (("missing", missing), ("directory", directory), ("not_sqlite", not_sqlite), ("open_wal", open_wal))}
+    outcomes = {name: startup(path, tmp_path) for name, path in (
+        ("missing", missing), ("directory", directory), ("not_sqlite", not_sqlite),
+        ("open_wal", open_wal), ("behavior", behavior),
+    )}
     for name, outcome in outcomes.items():
         check.equal(outcome.returncode, 3, msg=f"{name}: the refusal keeps exit code 3.")
         check.equal(outcome.stdout, "", msg=f"{name}: nothing is written to protocol stdout.")
         check.is_false(PATH_SENTINEL in outcome.stderr, msg=f"{name}: the path is not echoed.")
     messages = {name: outcome.stderr.strip().lower() for name, outcome in outcomes.items()}
-    check.equal(len(set(messages.values())), 4, msg="The four refusals have four different messages.")
+    check.equal(len(set(messages.values())), 5, msg="The startup refusals have five different messages.")
     check.is_true("not found" in messages["missing"] or "does not exist" in messages["missing"],
                   msg="A missing file is reported as missing.")
     check.is_true("directory" in messages["directory"], msg="A directory is reported as a directory.")
@@ -257,6 +261,20 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
                   msg="A non-database file is reported as not a SQLite recording.")
     check.is_true("evidattice snapshot" in messages["open_wal"],
                   msg="An open recording names the snapshot command as the remedy.")
+    check.is_true("behavior" in messages["behavior"] and "legacy" in messages["behavior"],
+                  msg="A behavior recording is identified and the message asks for a legacy input.")
+
+
+def test_startup_refuses_foreign_application_id(recording, tmp_path):
+    foreign = tmp_path / f"{PATH_SENTINEL}-foreign.sqlite"
+    foreign.write_bytes(recording.read_bytes())
+    with closing(sqlite3.connect(foreign)) as connection:
+        connection.execute("PRAGMA application_id = 0x51525354")
+    before = foreign.read_bytes()
+    outcome = startup(foreign, tmp_path)
+    assert outcome.returncode == 3 and outcome.stdout == ""
+    assert "application id" in outcome.stderr.lower() and PATH_SENTINEL not in outcome.stderr
+    assert foreign.read_bytes() == before
 
 
 def test_gate_tool_gives_the_verdict_and_run_id_is_optional(session):

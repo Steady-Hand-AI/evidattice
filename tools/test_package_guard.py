@@ -66,13 +66,15 @@ class PackageGuardTests(unittest.TestCase):
                 changed.writestr(name, data)
         return target
 
-    def sdist_copy(self, *, addition=None, replacement=None, replacements=None):
+    def sdist_copy(self, *, addition=None, replacement=None, replacements=None, drop=None):
         target = self.work / "changed.tar.gz"
         replacements = dict(replacements or {})
         if replacement:
             replacements[replacement[0]] = replacement[1]
         with tarfile.open(self.sdist) as original, tarfile.open(target, "w:gz") as changed:
             for entry in original:
+                if entry.name == drop:
+                    continue
                 data = original.extractfile(entry).read() if entry.isfile() else None
                 if entry.name in replacements:
                     data = replacements[entry.name]
@@ -87,8 +89,9 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 56)
+        self.assertEqual(len(wheel_members), 57)
         self.assertIn("evidattice/py.typed", wheel_members)
+        self.assertIn("evidattice/schema_behavior.sql", wheel_members)
         self.assertGreater(len(result["sdist"]["members"]), 140)
 
     def test_unlisted_source_files_are_rejected(self):
@@ -161,14 +164,28 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, wheel)
 
     def test_missing_wheel_schema(self):
-        wheel = self.wheel_copy(drop="evidattice/schema.sql")
-        with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
-            guard.check(self.source, wheel)
+        for name in ("evidattice/schema.sql", "evidattice/schema_behavior.sql"):
+            with self.subTest(name=name):
+                wheel = self.wheel_copy(drop=name, update_record=True)
+                with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
+                    guard.check(self.source, wheel)
 
     def test_wheel_content_cannot_diverge_from_source(self):
-        wheel = self.wheel_copy(replacement=("evidattice/schema.sql", b"select 1;\n"))
-        with self.assertRaisesRegex(guard.Rejected, "wheel content differs"):
-            guard.check(self.source, wheel)
+        for name in ("evidattice/schema.sql", "evidattice/schema_behavior.sql"):
+            with self.subTest(name=name):
+                wheel = self.wheel_copy(replacement=(name, b"select 1;\n"), update_record=True)
+                self.assert_valid_record(wheel)
+                with self.assertRaisesRegex(guard.Rejected, "wheel content differs"):
+                    guard.check(self.source, wheel)
+
+    def test_sdist_behavior_schema_must_match_source(self):
+        name = "evidattice-0.5.25/sql/schema_behavior.sql"
+        missing = self.sdist_copy(drop=name)
+        with self.assertRaisesRegex(guard.Rejected, "sdist inventory differs"):
+            guard.check(self.source, sdist=missing)
+        changed = self.sdist_copy(replacement=(name, b"select 1;\n"))
+        with self.assertRaisesRegex(guard.Rejected, "sdist content differs from source: sql/schema_behavior.sql"):
+            guard.check(self.source, sdist=changed)
 
     def test_wheel_metadata_and_record_are_checked(self):
         with zipfile.ZipFile(self.wheel) as archive:

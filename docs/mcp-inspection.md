@@ -80,7 +80,7 @@ Without `--allow-content` there is no `read_payload` and other tools return no b
 ## Errors
 
 - Tool errors (bad arguments, unknown ID, ambiguous run, expired cursor, content not enabled) are ordinary MCP tool errors; fix the call and continue the session. An argument error names the missing argument or lists the accepted ones, without echoing caller input.
-- Startup refusals exit 3 with one line on stderr: the file does not exist, the path is a directory, the file is not a SQLite recording, or the recording is not portable.
+- Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a file that is not SQLite, a nonportable recording, or an incompatible recording profile. For a behavior recording, choose a closed legacy schema-6 file instead.
 - Without the MCP SDK the command exits 1 and names the extra to install.
 
 `examples/inspect_recording.py` is a complete client that launches the server and walks these tools.

@@ -10,8 +10,8 @@ import stat
 
 from . import __version__, inspect
 from ._inspect_common import (
-    DEFAULT_OUTPUT_BYTES, InspectionError, encode, error_envelope, validate_bool,
-    validate_path,
+    DEFAULT_OUTPUT_BYTES, InspectionError, encode, error_envelope, recording_profile,
+    require_legacy_profile, validate_bool, validate_path,
 )
 
 
@@ -180,6 +180,7 @@ class _Recording:
         validate_bool(allow_content, "allow_content")
         self.path = validate_path(path)
         self.identity = _portable_identity(self.path)
+        require_legacy_profile(recording_profile(self.path))
         self.allow_content = allow_content
 
     def call(self, name, arguments):

@@ -32,7 +32,8 @@ def main():
     assert installed.is_relative_to(Path(sys.prefix).resolve())
     assert not installed.is_relative_to(source)
     assert evidattice.__version__ == "0.5.25"
-    assert (installed.parent / "schema.sql").read_bytes() == (source / "sql/schema.sql").read_bytes()
+    for name in ("schema.sql", "schema_behavior.sql"):
+        assert (installed.parent / name).read_bytes() == (source / "sql" / name).read_bytes()
     sdks = ("openai", "mcp", "mcp-types", "httpx2")
     if args.profile == "core":
         for name in ("openai", "mcp", "mcp_types", "httpx2"):

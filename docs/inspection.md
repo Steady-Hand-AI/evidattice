@@ -1,6 +1,6 @@
 # Inspection
 
-Read-only readers for a recording, as a Python module and as the `evidattice` CLI (schema 6, formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
+Read-only readers for legacy recordings with application ID 0 and schema version 6, as a Python module and as the `evidattice` CLI (formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
 
 ```sh
 evidattice gate FILE --text                           # the verdict
@@ -77,7 +77,8 @@ The timeout covers one read. A CLI command that has to infer the run makes two r
 | `sql_rejected` | 1 | Statement, function, binding or result type not allowed |
 | `query_timeout` | 1 | The deadline expired |
 | `limit_exceeded` | 1 | The result cannot fit its cap |
-| `incompatible_schema` | 3 | Unsupported schema version |
+| `incompatible_profile` | 3 | Verified behavior recording (schema 7). Use a legacy schema-6 recording with these readers. |
+| `incompatible_schema` | 3 | Unsupported application ID or schema version, or invalid recording schema |
 | `recording_unreadable` | 3 | Missing, unreadable or corrupt file |
 | `recording_open_wal` | 3 | The recording is still open and could not be read |
 
@@ -197,7 +198,7 @@ All commands print one JSON object; options follow the subcommand. Common: `--ma
 | `schema` | none; prints the installed contract |
 | `mcp DB` | `--allow-content`; see [MCP inspection](mcp-inspection.md) |
 
-- `DB` may be a directory: the newest `.sqlite` file directly inside it is selected and named on stderr. Use the named file for follow-up commands.
+- `DB` may be a directory. The CLI considers direct regular `.sqlite` files newest first, using the database and WAL modification times, and skips verified behavior recordings. It names the selected file on stderr. Use that file for follow-up commands. A directory with only behavior recordings is refused. A corrupt or mislabelled file in the selection surfaces its error.
 - `--last` selects the latest turn by `started_at`.
 - A usage error is `invalid_request` / `invalid_cli` with exit 1; the message names the argument to fix and does not echo values. Every subcommand's `--help` lists its arguments, exit codes and one example.
 - On a recording with no turns, `turns --text` lists the MCP operations.

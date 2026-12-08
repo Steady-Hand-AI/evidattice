@@ -5,8 +5,8 @@ import json
 
 from . import __version__
 from ._inspect_common import (
-    Context, InspectionError, _context_envelope, encode, finish_envelope, invalid, json_object, run_read,
-    validate_id, validate_int,
+    RECORDING_ERROR_CODES, Context, InspectionError, _context_envelope, encode, finish_envelope, invalid,
+    json_object, run_read, validate_id, validate_int,
 )
 from ._inspect_query import QUERY_VALUE_BYTES
 from ._inspect_records import (
@@ -452,7 +452,7 @@ def schema():
                   for name, cli, required, defaults, designation in specifications}
     errors = {code: 1 for code in ("invalid_request", "unknown_run", "unknown_turn", "unknown_event", "unknown_artifact",
               "cursor_mismatch", "payload_omitted", "content_disabled", "sql_rejected", "query_timeout", "limit_exceeded")}
-    errors.update({code: 3 for code in ("incompatible_schema", "recording_unreadable", "recording_open_wal")})
+    errors.update({code: 3 for code in RECORDING_ERROR_CODES})
     limits = {"max_output_bytes": {"default": 65536, "min": 1024, "max": 1048576}, "display_string_bytes": 512,
               "runs_items": {"default": 50, "min": 1, "max": 200}, "find_turns_items": {"default": 50, "min": 1, "max": 200},
               "cursor_chars": CURSOR_CHARS, "explain_calls": 50, "explain_detail_records": 200, "check_witnesses": 10,

@@ -83,6 +83,7 @@ sql/q3.sql
 sql/q5.sql
 sql/q6.sql
 sql/schema.sql
+sql/schema_behavior.sql
 src/evidattice/__init__.py
 src/evidattice/__main__.py
 src/evidattice/_artifacts.py
