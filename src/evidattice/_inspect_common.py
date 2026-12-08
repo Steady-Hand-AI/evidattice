@@ -11,10 +11,10 @@ import sqlite3
 import sys
 import time
 
-from ._behavior_values import validate_stored_definition, validate_stored_measurement
+from ._behavior_values import CUTOFF_EVENT_KINDS, validate_stored_definition, validate_stored_measurement
 from ._logging import emit
 from ._storage import read_schema
-from ._values import PROJECTION_LIMIT
+from ._values import PROJECTION_LIMIT, parse_original_arguments, validate_control
 
 
 _logger = logging.getLogger(__name__)
@@ -346,28 +346,73 @@ def _behavior_schema_objects():
                               "The installed behavior recording schema could not be verified.") from error
 
 
+def _verify_measurement_cutoff(connection, measurement):
+    event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
+    if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
+            or source_id != measurement["source_id"] or measurement["grain"] != "execution"
+            or measurement["subject_id"] != measurement["execution_id"]):
+        raise ValueError("the measurement must reference its scoped cutoff witness")
+
+    with closing(connection.execute("""
+        SELECT cutoff.kind, cutoff.details_json AS cutoff_details, cutoff.monotonic_ns AS cutoff_ns,
+               started.details_json AS start_details, started.monotonic_ns AS start_ns,
+               operation.operation_id, operation.elapsed_ns
+        FROM events AS cutoff
+        JOIN operations AS operation ON operation.run_id = cutoff.run_id
+          AND operation.execution_id = cutoff.execution_id AND operation.end_event_id = cutoff.event_id
+          AND operation.operation_id = json_extract(cutoff.details_json, '$.operation_id')
+        JOIN events AS started ON started.run_id = operation.run_id
+          AND started.execution_id = operation.execution_id AND started.event_id = operation.start_event_id
+          AND started.source_id = cutoff.source_id
+        WHERE cutoff.run_id = ? AND cutoff.execution_id = ? AND cutoff.event_id = ? AND cutoff.source_id = ?
+          AND cutoff.family = 'function' AND cutoff.event_version = 1 AND cutoff.component = 'behavior'
+          AND cutoff.provenance = 'observed' AND cutoff.witness_class = 'app_reported'
+          AND started.kind = 'function.start' AND started.family = 'function' AND started.event_version = 1
+          AND started.component = cutoff.component AND started.provenance = cutoff.provenance
+          AND started.witness_class = cutoff.witness_class
+          AND operation.kind = 'function' AND operation.status = 'timeout'
+          AND operation.native_outcome IN ('returned', 'exception')
+          AND operation.started_at = started.observed_at AND operation.ended_at = cutoff.observed_at
+        """, (measurement["run_id"], measurement["execution_id"], event_id, source_id))) as witnesses:
+        witness = witnesses.fetchone()
+    if witness is None or witness["kind"] not in CUTOFF_EVENT_KINDS.values():
+        raise ValueError("a duration bound requires a timeout or deadline witness")
+
+    cutoff = parse_original_arguments(witness["cutoff_details"])
+    started = parse_original_arguments(witness["start_details"])
+    if (not isinstance(cutoff, dict) or cutoff.get("unfinished") is not True or not isinstance(started, dict)
+            or cutoff.get("operation_id") != witness["operation_id"]
+            or started.get("operation_id") != witness["operation_id"] or started.get("name") != cutoff.get("name")):
+        raise ValueError("the cutoff must show unfinished work for its recorded wait")
+    validate_control(cutoff.get("name"), "wait name", nonempty=True)
+    start_ns, cutoff_ns, elapsed_ns = witness["start_ns"], witness["cutoff_ns"], witness["elapsed_ns"]
+    if (type(start_ns) is not int or type(cutoff_ns) is not int or type(elapsed_ns) is not int
+            or cutoff_ns < start_ns or elapsed_ns != cutoff_ns - start_ns):
+        raise ValueError("the recorded wait must preserve its observed elapsed time")
+
+
 def _verify_behavior_measurements(connection, check_deadline):
     # Reuse definitions within this snapshot without retaining the whole inventory.
     @lru_cache(maxsize=16)
-    def definition_scale(definition_id):
+    def definition_scale(definition_id, censored):
         with closing(connection.execute(
             "SELECT * FROM metric_definitions WHERE definition_id = ?", (definition_id,)
         )) as definitions:
             definition = definitions.fetchone()
         if definition is None:
             raise ValueError("measurement definition is unavailable")
-        return validate_stored_definition(definition)
+        return validate_stored_definition(definition, censored=censored)
 
     previous_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, PROJECTION_LIMIT)
     try:
         check_deadline()
-        with closing(connection.execute(
-            "SELECT definition_id, value_type, status, value_int, value_real, value_text, reason "
-            "FROM measurements WHERE status IS NOT 'censored'"
-        )) as measurements:
+        with closing(connection.execute("SELECT * FROM measurements")) as measurements:
             for row in measurements:
                 check_deadline()
-                validate_stored_measurement(row, definition_scale(row["definition_id"]))
+                censored = row["status"] == "censored"
+                validate_stored_measurement(row, definition_scale(row["definition_id"], censored))
+                if censored:
+                    _verify_measurement_cutoff(connection, row)
     except (ValueError, RecursionError) as error:
         check_deadline()
         raise InspectionError("recording_unreadable", "storage_failure",

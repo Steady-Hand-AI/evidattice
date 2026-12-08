@@ -1,5 +1,6 @@
 """Installed evidattice/module/API parity, strict errors and exact-cardinality selection."""
 from contextlib import closing
+from decimal import Decimal
 import importlib.metadata
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from threading import Event
 
 import pytest
 import pytest_check as check
@@ -323,6 +325,111 @@ def test_directory_refuses_invalid_typed_behavior(tmp_path, live_wal, mutation, 
         assert failure["ok"] is False and failure["data"] is None
         assert (failure["error"]["code"], failure["error"]["reason"]) == ("recording_unreadable", "storage_failure")
         assert [path.read_bytes() for path in source_files] == recorded_bytes
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize("mutation, changed_fact", [
+    pytest.param(
+        "UPDATE measurements SET censor_lower_text='0.050' WHERE status='censored'",
+        ("0.050", "primary"), id="noncanonical-bound",
+    ),
+    pytest.param(
+        "UPDATE measurements SET censor_event_id=("
+        "SELECT event_id FROM events WHERE kind='function.timeout' AND json_extract(details_json, '$.name')='other'"
+        ") WHERE status='censored'",
+        ("0.05", "other"), id="different-cutoff-same-execution",
+    ),
+])
+def test_directory_refuses_invalid_censored_duration(tmp_path, live_wal, mutation, changed_fact):
+    cwd = tmp_path.resolve()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    behavior = directory / "newer-behavior.sqlite"
+    with BehaviorRecorder(behavior) as recorder:
+        with recorder.scenario("bounded local waits") as scenario:
+            with scenario.wait("primary") as wait:
+                assert Event().wait(0.05) is False
+                wait.cutoff("timeout", unfinished=True)
+            scenario.measure_censored("completion", Decimal("0.05"), value_type="decimal",
+                                      unit="s", inclusive=False, reason="result was still pending", cutoff=wait)
+            with scenario.wait("other") as other:
+                assert Event().wait(0.001) is False
+                other.cutoff("timeout", unfinished=True)
+
+    os.utime(behavior, (300, 300))
+    assert inspect.runs(behavior)["error"]["code"] == "incompatible_profile"
+    pure = _installed(cwd, "gate", directory)
+    assert pure.returncode == 3 and pure.stderr == "", pure
+    assert json.loads(pure.stdout)["error"]["reason"] == "no_legacy_recordings"
+
+    demo = _installed(cwd, "demo", "--output-dir", cwd)
+    assert demo.returncode == 0, demo
+    (passing,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    legacy = directory / "older-legacy.sqlite"
+    shutil.copyfile(passing, legacy)
+    os.utime(legacy, (200, 200))
+    selected_legacy = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    healthy_gate = _installed(cwd, "gate", directory)
+    assert healthy_gate.returncode == 0 and healthy_gate.stderr == selected_legacy, healthy_gate
+    assert json.loads(healthy_gate.stdout)["data"]["status"] == "pass"
+    healthy_output = cwd / "healthy.sqlite"
+    healthy_snapshot = _installed(cwd, "snapshot", directory, healthy_output)
+    assert healthy_snapshot.returncode == 0 and healthy_snapshot.stderr == selected_legacy, healthy_snapshot
+    assert inspect.runs(healthy_output)["data"] == inspect.runs(legacy)["data"]
+
+    fact_query = (
+        "SELECT m.censor_lower_text, json_extract(e.details_json, '$.name') FROM measurements m "
+        "JOIN events e ON (m.run_id,m.execution_id,m.censor_event_id,m.censor_source_id)="
+        "(e.run_id,e.execution_id,e.event_id,e.source_id) WHERE m.status='censored'"
+    )
+    with closing(sqlite3.connect(behavior)) as writer:
+        writer.execute("PRAGMA foreign_keys = ON")
+        assert writer.execute(fact_query).fetchall() == [("0.05", "primary")]
+        if live_wal:
+            assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+        assert writer.execute(mutation).rowcount == 1
+        writer.commit()
+        assert writer.execute(fact_query).fetchall() == [changed_fact]
+        assert writer.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        assert writer.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        source_files = [behavior]
+        if live_wal:
+            wal = behavior.with_name(behavior.name + "-wal")
+            assert wal.stat().st_size > 0
+            source_files.append(wal)
+            os.utime(behavior, (100, 100))
+            os.utime(wal, (300, 300))
+            with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro&immutable=1", uri=True)) as main:
+                assert main.execute(fact_query).fetchall() == [("0.05", "primary")]
+        else:
+            os.utime(behavior, (300, 300))
+
+        before = [path.read_bytes() for path in source_files]
+        legacy_before = legacy.read_bytes()
+        failure = inspect.runs(behavior)
+        assert failure["ok"] is False and failure["data"] is None
+        assert failure["error"]["code"] == "recording_unreadable"
+        selected_behavior = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+        for label, source, selected in (
+            ("explicit", behavior, ""),
+            ("mixed", directory, selected_behavior),
+            ("only", directory, selected_behavior),
+        ):
+            if label == "only":
+                assert legacy.read_bytes() == legacy_before
+                legacy.unlink()
+            output = cwd / f"refused-{label}.sqlite"
+            for args in (("gate", source), ("snapshot", source, output)):
+                process = _installed(cwd, *args)
+                assert process.returncode == 3 and process.stderr == selected, (label, process)
+                refused = json.loads(process.stdout)
+                assert (refused["ok"], refused["scope"], refused["data"]) == (False, {}, None)
+                assert refused["error"] == failure["error"]
+            assert not list(cwd.glob(f"{output.name}*"))
+            assert not list(cwd.glob(".evidattice-snapshot-*"))
+        assert [path.read_bytes() for path in source_files] == before
 
 
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):

@@ -127,6 +127,43 @@ with BehaviorRecorder("behavior.sqlite") as recorder:
 
 The program prints `10.00`. Measurements supplied this way carry application-reported evidence. Pass an `int`, `bool`, finite `float`, finite `Decimal`, `str` or explicit `None` for its respective declared type. An invalid value or a conflicting definition for the same metric version raises `ValueError` before the fact is written. You can catch that error and continue recording in the same scenario. To record a missing or redacted value, omit it and provide a reason.
 
+Use `wait` when the application can observe a timeout or deadline and knows the work is still unfinished. In this example the worker signals completion only after it is released.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+from evidattice.behavior import BehaviorRecorder
+
+started, release, finished = Event(), Event(), Event()
+
+
+def work() -> None:
+    started.set()
+    release.wait()
+    finished.set()
+
+
+with ThreadPoolExecutor(max_workers=1) as workers:
+    workers.submit(work)
+    try:
+        started.wait()
+        with BehaviorRecorder("wait.sqlite") as recorder, recorder.scenario("worker") as scenario:
+            with scenario.wait("wait for worker") as wait:
+                completed = finished.wait(timeout=0.03125)
+                if not completed:
+                    wait.cutoff("timeout", unfinished=True)
+            if not completed:
+                scenario.measure_censored(
+                    "time-to-completion", 0.03125, value_type="real", unit="s",
+                    inclusive=True, reason="worker still running", cutoff=wait,
+                )
+    finally:
+        release.set()
+```
+
+The work was still unfinished at 0.03125 seconds, so any time to completion is at least that long. The operation stores the elapsed time up to the cutoff separately in `elapsed_ns` and preserves the native outcome. A timeout or deadline needs an application-reported observation of unfinished work. Cancellation or unknown progress supplies no bound.
+
 After the recorder closes successfully, copy the main SQLite file and reopen it read-only. Query `measurements` and use Python `Decimal` for comparisons of decimal text. The legacy CLI readers return `incompatible_profile` with exit 3 for this file.
 
 ## Check evidence in a test

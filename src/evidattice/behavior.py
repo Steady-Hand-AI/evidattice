@@ -1,6 +1,8 @@
 """Record scoped application behavior into a portable SQLite file."""
+from __future__ import annotations
+
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -12,10 +14,15 @@ from types import TracebackType
 from uuid import uuid4
 
 from ._behavior_values import (
+    CUTOFF_EVENT_KINDS,
+    CutoffKind,
+    DurationBound,
+    DurationType,
     MeasurementStatus,
     MeasurementType,
     MeasurementValue,
     MetricScale,
+    record_censored_duration,
     record_measurement,
 )
 from ._storage import connect, finalize_connection, insert_row, read_schema, verify_portable
@@ -319,24 +326,60 @@ class _Scenario:
                 namespace=namespace, version=version, unit=unit, scale=scale,
             )
 
+    def measure_censored(
+        self,
+        key: str,
+        bound: DurationBound,
+        *,
+        value_type: DurationType,
+        unit: str,
+        inclusive: bool,
+        reason: str,
+        cutoff: _Wait | None = None,
+        namespace: str = "app",
+        version: int = 1,
+        scale: MetricScale = "ratio",
+    ) -> None:
+        """Record a time-to-completion lower bound from this scenario's witnessed cutoff."""
+        if type(cutoff) is not _Wait or cutoff._scenario is not self or cutoff._witness is None:
+            raise ValueError("a censored duration requires a witnessed cutoff from this scenario")
+        with self._write() as connection:
+            record_censored_duration(
+                connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
+                cutoff_event_id=cutoff._witness[0], key=key, bound=bound, value_type=value_type,
+                unit=unit, inclusive=inclusive, reason=reason, namespace=namespace, version=version, scale=scale,
+            )
+
     def _event(
         self, connection: sqlite3.Connection, kind: str, operation_id: str,
-        name: str, observed_at: str, monotonic_ns: int,
+        name: str, observed_at: str, monotonic_ns: int, *, unfinished: bool = False,
     ) -> str:
         event_id = uuid4().hex
+        details: dict[str, str | bool] = {"operation_id": operation_id, "name": name}
+        if unfinished:
+            details["unfinished"] = True
         insert_row(connection, "events", {
             "run_id": self._recorder._run_id, "execution_id": self._execution_id,
             "event_id": event_id, "family": "function", "kind": kind,
             "source_id": "application", "source_event_id": event_id, "component": "behavior",
             "provenance": "observed", "witness_class": "app_reported",
             "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": monotonic_ns,
-            "details_json": json_text({"operation_id": operation_id, "name": name}),
+            "details_json": json_text(details),
         })
         return event_id
 
     @contextmanager
     def operation(self, name: str) -> Iterator[None]:
         """Record the start and native outcome of ordinary Python work."""
+        with self._operation(name):
+            yield
+
+    def wait(self, name: str) -> AbstractContextManager[_Wait]:
+        """Scope a local wait and allow the application to report an observed cutoff."""
+        return self._operation(name)
+
+    @contextmanager
+    def _operation(self, name: str) -> Iterator[_Wait]:
         validate_control(name, "operation name", nonempty=True)
         operation_id = uuid4().hex
         started_at, started_ns = _now(), time.monotonic_ns()
@@ -348,15 +391,17 @@ class _Scenario:
                 "started_at": started_at,
             })
 
+        wait = _Wait(self, operation_id, name)
         native_error: BaseException | None = None
         try:
-            yield
+            yield wait
         except BaseException as error:
             native_error = error
             raise
         finally:
+            wait._active = False
             try:
-                self._finish_operation(operation_id, name, started_ns, native_error)
+                self._finish_operation(operation_id, name, started_ns, native_error, wait._witness)
             except Exception:
                 self._recorder._capture_failed = True
                 if native_error is None:
@@ -364,7 +409,7 @@ class _Scenario:
 
     def _finish_operation(
         self, operation_id: str, name: str, started_ns: int,
-        native_error: BaseException | None,
+        native_error: BaseException | None, cutoff: tuple[str, int, str] | None,
     ) -> None:
         outcome = "exception" if native_error is not None else "returned"
         exception_type = None
@@ -376,13 +421,43 @@ class _Scenario:
                 pass
         ended_ns, ended_at = time.monotonic_ns(), _now()
         with self._write() as connection:
-            terminal = self._event(connection, f"function.{outcome}", operation_id, name, ended_at, ended_ns)
+            if cutoff is None:
+                status = outcome
+                terminal = self._event(connection, f"function.{outcome}", operation_id, name, ended_at, ended_ns)
+            else:
+                status = "timeout"
+                terminal, ended_ns, ended_at = cutoff
             updated = connection.execute(
                 "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status=?, "
                 "native_outcome=?, exception_type=? WHERE run_id=? AND execution_id=? AND operation_id=? "
                 "AND status='running'",
-                (terminal, ended_at, ended_ns - started_ns, outcome, outcome, exception_type,
+                (terminal, ended_at, ended_ns - started_ns, status, outcome, exception_type,
                  self._recorder._run_id, self._execution_id, operation_id),
             ).rowcount
             if updated != 1:
                 raise RuntimeError("The recorded operation is no longer running.")
+
+
+class _Wait:
+    """One wait scope that can witness one cutoff while it is active."""
+
+    def __init__(self, scenario: _Scenario, operation_id: str, name: str) -> None:
+        self._scenario = scenario
+        self._operation_id = operation_id
+        self._name = name
+        self._active = True
+        self._witness: tuple[str, int, str] | None = None
+
+    def cutoff(self, kind: CutoffKind, *, unfinished: bool) -> None:
+        """Report a timeout or deadline at which the application witnessed unfinished work."""
+        if type(kind) is not str or kind not in CUTOFF_EVENT_KINDS or unfinished is not True:
+            raise ValueError("a cutoff requires a timeout or deadline with witnessed unfinished work")
+        if not self._active or self._witness is not None:
+            raise ValueError("report a cutoff once, while this wait is active")
+        observed_ns, observed_at = time.monotonic_ns(), _now()
+        with self._scenario._write() as connection:
+            event_id = self._scenario._event(
+                connection, CUTOFF_EVENT_KINDS[kind], self._operation_id,
+                self._name, observed_at, observed_ns, unfinished=True,
+            )
+        self._witness = event_id, observed_ns, observed_at

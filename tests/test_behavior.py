@@ -1,10 +1,13 @@
 """Exercise the installed behavior recorder against disposable SQLite files."""
-from contextlib import closing, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from decimal import Decimal
 from hashlib import sha256
 import json
 import shutil
 import sqlite3
+from threading import Event
+from time import monotonic_ns
 
 import pytest
 
@@ -402,6 +405,283 @@ def test_external_behavior_refuses_malformed_copy(tmp_path, external_behavior_so
     original = damaged.read_bytes()
     result = inspect.runs(damaged)
     assert result["ok"] is False and result["data"] is None and result["scope"] == {}
+    assert result["error"]["code"] == "recording_unreadable"
+    assert damaged.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [damaged]
+
+
+@contextmanager
+def _blocked_local_task():
+    started, release, completed = Event(), Event(), Event()
+    native_result = object()
+
+    def work():
+        started.set()
+        release.wait()
+        completed.set()
+        return native_result
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(work)
+        try:
+            assert started.wait(5)
+            yield future, completed
+        finally:
+            release.set()
+        assert future.result(timeout=5) is native_result
+
+
+@pytest.mark.parametrize(("native_outcome", "cutoff_kind"), [
+    ("returned", "deadline"),
+    ("exception", "timeout"),
+])
+def test_behavior_records_witnessed_duration_from_live_wait(tmp_path, native_outcome, cutoff_kind):
+    recording = tmp_path / "behavior.sqlite"
+
+    def record_bounds(execution, cutoff):
+        execution.measure_censored(
+            "integer", 2**53 + 1, value_type="int", namespace="worker", version=2, unit="as",
+            inclusive=True, reason="unfinished at deadline", cutoff=cutoff,
+        )
+        execution.measure_censored(
+            "real", 0.004, value_type="real", namespace="worker", version=2, unit="s", scale="interval",
+            inclusive=False, reason="unfinished at deadline", cutoff=cutoff,
+        )
+        execution.measure_censored(
+            "decimal", Decimal("0.004000000000000001"), value_type="decimal", namespace="worker",
+            version=2, unit="s", inclusive=False, reason="unfinished at deadline", cutoff=cutoff,
+        )
+
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("work") as execution:
+            execution_id = execution.execution_id
+            if native_outcome == "returned":
+                with execution.wait("result") as cutoff:
+                    started = monotonic_ns()
+                    assert completed.wait(0.02) is False
+                    waited = monotonic_ns() - started
+                    assert future.running() and not future.done()
+                    cutoff.cutoff(cutoff_kind, unfinished=True)
+                record_bounds(execution, cutoff)
+            else:
+                with pytest.raises(TimeoutError) as raised:
+                    with execution.wait("result") as cutoff:
+                        started = monotonic_ns()
+                        try:
+                            future.result(timeout=0.02)
+                        except TimeoutError as error:
+                            native_error = error
+                            waited = monotonic_ns() - started
+                            assert future.running() and not future.done()
+                            cutoff.cutoff(cutoff_kind, unfinished=True)
+                            record_bounds(execution, cutoff)
+                            raise
+                assert raised.value is native_error
+            execution.measure("healthy-neighbor", False, value_type="bool")
+        with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as live:
+            (run_id,) = live.execute("SELECT run_id FROM runs").fetchone()
+
+    clean = tmp_path / "main-only"
+    clean.mkdir()
+    copy = clean / recording.name
+    shutil.copyfile(recording, copy)
+    assert list(clean.iterdir()) == [copy]
+    assert not any(tmp_path.glob("behavior.sqlite-*"))
+    assert inspect.runs(copy)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("PRAGMA application_id").fetchone() == (0x46524248,)
+        assert reader.execute("PRAGMA user_version").fetchone() == (7,)
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute("SELECT run_id, close_state FROM runs").fetchall() == [(run_id, "clean")]
+        assert reader.execute("SELECT run_id, execution_id FROM scenario_executions").fetchall() == [(run_id, execution_id)]
+
+        (operation,) = reader.execute(
+            "SELECT o.operation_id, o.status, o.native_outcome, o.exception_type, o.elapsed_ns, "
+            "s.monotonic_ns, e.monotonic_ns, e.event_id, e.kind, e.family, e.source_id, "
+            "e.witness_class, e.provenance, e.details_json "
+            "FROM operations o JOIN events s ON (s.run_id, s.execution_id, s.event_id) = "
+            "(o.run_id, o.execution_id, o.start_event_id) "
+            "JOIN events e ON (e.run_id, e.execution_id, e.event_id) = (o.run_id, o.execution_id, o.end_event_id) "
+            "WHERE o.run_id = ? AND o.execution_id = ?",
+            (run_id, execution_id),
+        ).fetchall()
+        (operation_id, status, outcome, exception_type, elapsed, start_ns, cutoff_ns, event_id,
+         kind, family, source, witness, provenance, details) = operation
+        assert (status, outcome, exception_type) == (
+            "timeout", native_outcome, "TimeoutError" if native_outcome == "exception" else None,
+        )
+        assert type(elapsed) is int and elapsed == cutoff_ns - start_ns >= waited > 0
+        assert (kind, family, source, witness, provenance) == (
+            f"function.{cutoff_kind}", "function", "application", "app_reported", "observed",
+        )
+        details = json.loads(details)
+        assert details["operation_id"] == operation_id and details["name"] == "result"
+        assert details["unfinished"] is True
+
+        rows = reader.execute(
+            "SELECT d.metric_key, d.value_type, d.scale, d.unit, m.value_int, m.value_real, m.value_text, "
+            "m.censor_lower_int, m.censor_lower_real, m.censor_lower_text, m.censor_inclusive, "
+            "typeof(m.censor_lower_int), typeof(m.censor_lower_real), typeof(m.censor_lower_text) "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+            "WHERE m.status = 'censored' ORDER BY d.metric_key"
+        ).fetchall()
+        assert rows == [
+            ("decimal", "decimal", "ratio", "s", None, None, None, None, None, "0.004000000000000001",
+             0, "null", "null", "text"),
+            ("integer", "int", "ratio", "as", None, None, None, 9007199254740993, None, None,
+             1, "integer", "null", "null"),
+            ("real", "real", "interval", "s", None, None, None, None, 0.004, None,
+             0, "null", "real", "null"),
+        ]
+        assert {row for row in reader.execute(
+            "SELECT m.run_id, m.execution_id, m.subject_id, d.namespace, d.metric_version, d.is_duration, "
+            "m.is_duration, m.reason, m.witness_event_id, m.censor_event_id, m.source_id, m.censor_source_id "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) WHERE m.status = 'censored'"
+        )} == {(run_id, execution_id, execution_id, "worker", 2, 1, 1, "unfinished at deadline",
+                event_id, event_id, "application", "application")}
+        assert reader.execute(
+            "SELECT m.status, m.value_type, m.value_int, m.censor_event_id "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) WHERE d.metric_key = 'healthy-neighbor'"
+        ).fetchall() == [("present", "bool", 0, None)]
+    assert list(clean.iterdir()) == [copy]
+
+
+def test_behavior_rejects_invalid_censored_values_and_keeps_valid_neighbors(tmp_path):
+    recording = tmp_path / "values.sqlite"
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("bounds") as execution:
+            with execution.wait("result") as cutoff:
+                assert completed.wait(0.005) is False and future.running()
+                cutoff.cutoff("timeout", unfinished=True)
+            options = {"value_type": "int", "unit": "ns", "inclusive": True,
+                       "reason": "waiting for worker", "cutoff": cutoff}
+            for bound, override in (
+                (-1, {}),
+                (2**63, {}),
+                (True, {}),
+                ("1", {}),
+                (1.0, {}),
+                (1, {"value_type": "real"}),
+                (-0.125, {"value_type": "real"}),
+                (float("inf"), {"value_type": "real"}),
+                (float("nan"), {"value_type": "real"}),
+                (Decimal("-0.125"), {"value_type": "decimal"}),
+                (Decimal("Infinity"), {"value_type": "decimal"}),
+                (Decimal("NaN"), {"value_type": "decimal"}),
+                (Decimal("1e1025"), {"value_type": "decimal"}),
+                (Decimal("9" * 1025), {"value_type": "decimal"}),
+                (1, {"inclusive": 1}),
+                (1, {"inclusive": None}),
+                (1, {"reason": ""}),
+                (1, {"reason": None}),
+                (1, {"scale": "ordinal"}),
+                (1, {"scale": "count"}),
+                (1, {"scale": "nominal"}),
+                (1, {"value_type": "bool"}),
+                ("label", {"value_type": "text"}),
+            ):
+                with pytest.raises(ValueError):
+                    execution.measure_censored("rejected", bound, **(options | override))
+            execution.measure_censored("valid-bound", 1, **options)
+            with pytest.raises(ValueError):
+                execution.measure_censored("valid-bound", 1, **(options | {"unit": "ms"}))
+            execution.measure("valid-neighbor", 7, value_type="int")
+
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(recording)) as reader:
+        assert reader.execute(
+            "SELECT d.metric_key, d.unit, m.status, m.value_int, m.censor_lower_int "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) ORDER BY d.metric_key"
+        ).fetchall() == [("valid-bound", "ns", "censored", None, 1), ("valid-neighbor", "1", "present", 7, None)]
+        assert reader.execute("SELECT count(*) FROM metric_definitions").fetchone() == (2,)
+
+
+def test_behavior_requires_scoped_unfinished_cutoff_evidence(tmp_path):
+    recording = tmp_path / "scope.sqlite"
+    options = {"value_type": "int", "unit": "ns", "inclusive": True, "reason": "unfinished"}
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("source") as source:
+            with source.wait("native-result") as ordinary:
+                with pytest.raises(ValueError):
+                    ordinary.cutoff("cancelled", unfinished=True)
+                with pytest.raises(ValueError):
+                    ordinary.cutoff("deadline", unfinished=False)
+                with pytest.raises(ValueError):
+                    ordinary.cutoff("deadline", unfinished=None)
+                with pytest.raises(ValueError):
+                    ordinary.cutoff("deadline", unfinished=1)
+                with pytest.raises(ValueError):
+                    source.measure_censored("ordinary-event", 1, cutoff=ordinary, **options)
+            with pytest.raises(ValueError):
+                ordinary.cutoff("timeout", unfinished=True)
+            with pytest.raises(ValueError):
+                source.measure_censored("no-event", 1, **options)
+            with pytest.raises(ValueError):
+                source.measure_censored("unrelated-event", 1, cutoff="unrelated-event-id", **options)
+
+            with source.wait("result") as witnessed:
+                assert completed.wait(0.005) is False and future.running()
+                witnessed.cutoff("timeout", unfinished=True)
+                with pytest.raises(ValueError):
+                    witnessed.cutoff("timeout", unfinished=True)
+            with recorder.scenario("other") as other:
+                with pytest.raises(ValueError):
+                    other.measure_censored("foreign-event", 1, cutoff=witnessed, **options)
+                other.measure("other-neighbor", None, value_type="null")
+            source.measure_censored("valid-bound", 1, cutoff=witnessed, **options)
+
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(recording)) as reader:
+        assert reader.execute(
+            "SELECT d.metric_key, m.status FROM measurements m JOIN metric_definitions d USING (definition_id) "
+            "ORDER BY d.metric_key"
+        ).fetchall() == [("other-neighbor", "present"), ("valid-bound", "censored")]
+        assert reader.execute("SELECT kind FROM events WHERE kind IN ('function.timeout', 'function.deadline')").fetchall() == [
+            ("function.timeout",),
+        ]
+
+
+@pytest.fixture(scope="module")
+def witnessed_behavior_source(tmp_path_factory):
+    path = tmp_path_factory.mktemp("witnessed-source") / "healthy.sqlite"
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(path) as recorder:
+        with recorder.scenario("work") as execution:
+            with execution.wait("result") as cutoff:
+                assert completed.wait(0.005) is False and future.running()
+                cutoff.cutoff("timeout", unfinished=True)
+            execution.measure_censored("duration", 1, value_type="int", unit="ns", inclusive=True,
+                                       reason="unfinished", cutoff=cutoff)
+    return path
+
+
+@pytest.mark.parametrize(("mutation", "checks_ok"), [
+    pytest.param("UPDATE measurements SET censor_inclusive = 2", False, id="invalid-inclusivity"),
+    pytest.param("UPDATE metric_definitions SET unit = 'ms'", True, id="stale-definition-digest"),
+    pytest.param("UPDATE events SET details_json = json_set(details_json, '$.unfinished', json('false')) "
+                 "WHERE kind = 'function.timeout'", True, id="work-observed-finished"),
+    pytest.param("UPDATE events SET details_json = json_remove(details_json, '$.unfinished') "
+                 "WHERE kind = 'function.timeout'", True, id="unknown-progress"),
+    pytest.param("UPDATE measurements SET value_int = 0", False, id="unexpected-exact-value"),
+    pytest.param("UPDATE operations SET elapsed_ns = elapsed_ns + 1", True, id="elapsed-mismatch"),
+])
+def test_external_behavior_refuses_malformed_witnessed_duration(tmp_path, witnessed_behavior_source, mutation, checks_ok):
+    assert inspect.runs(witnessed_behavior_source)["error"]["code"] == "incompatible_profile"
+    damaged = tmp_path / "damaged.sqlite"
+    shutil.copyfile(witnessed_behavior_source, damaged)
+    with closing(sqlite3.connect(damaged)) as editor:
+        if not checks_ok:
+            editor.execute("PRAGMA ignore_check_constraints = ON")
+        assert editor.execute(mutation).rowcount == 1
+        editor.commit()
+        editor.execute("PRAGMA ignore_check_constraints = OFF")
+        assert (editor.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)) is checks_ok
+        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    original = damaged.read_bytes()
+    result = inspect.runs(damaged)
+    assert not result["ok"] and result["scope"] == {} and result["data"] is None
     assert result["error"]["code"] == "recording_unreadable"
     assert damaged.read_bytes() == original
     assert list(tmp_path.iterdir()) == [damaged]

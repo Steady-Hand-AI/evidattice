@@ -19,6 +19,10 @@ MeasurementStatus: TypeAlias = Literal[
 ]
 MetricScale: TypeAlias = Literal["nominal", "ordinal", "interval", "ratio", "count"]
 MeasurementValue: TypeAlias = int | bool | float | Decimal | str | None | _Missing
+DurationType: TypeAlias = Literal["int", "real", "decimal"]
+DurationBound: TypeAlias = int | float | Decimal
+CutoffKind: TypeAlias = Literal["timeout", "deadline"]
+CUTOFF_EVENT_KINDS = {"timeout": "function.timeout", "deadline": "function.deadline"}
 
 _INT_MIN = -(2**63)
 _INT_MAX = 2**63 - 1
@@ -101,7 +105,7 @@ def _definition_digest(definition, metadata):
     return sha256(canonical_bytes({**definition, **metadata})).hexdigest()
 
 
-def validate_stored_definition(row: Row) -> MetricScale:
+def validate_stored_definition(row: Row, *, censored: bool) -> MetricScale:
     """Verify the semantic definition used by a stored measurement."""
     _validate_definition_fields(row["namespace"], row["metric_key"], row["metric_version"],
                                 row["value_type"], row["unit"])
@@ -110,6 +114,11 @@ def validate_stored_definition(row: Row) -> MetricScale:
     metadata = {name: parse_original_arguments(row[f"{name}_json"]) for name in _DEFINITION_METADATA}
     if _definition_digest(definition, metadata) != row["definition_hash"]:
         raise ValueError("metric definition digest does not match its fields")
+    if censored:
+        source, witness = metadata["source"], metadata["witness"]
+        if (row["is_duration"] != 1 or not isinstance(source, dict) or source.get("source_id") != _SOURCE_ID
+                or not isinstance(witness, dict) or witness.get("class") != _WITNESS):
+            raise ValueError("a cutoff requires an application-reported duration definition")
     return row["scale"]
 
 
@@ -129,30 +138,54 @@ def _stored_decimal(text):
         raise ValueError("invalid stored decimal") from error
 
 
+def _stored_value(value_type, columns):
+    value_int, value_real, value_text = columns
+    if value_type == "bool" and type(value_int) is int and value_int in (0, 1):
+        return bool(value_int)
+    if value_type == "int":
+        return value_int
+    if value_type == "real":
+        return value_real
+    if value_type == "decimal":
+        return _stored_decimal(value_text)
+    if value_type == "text":
+        return value_text
+    return None
+
+
+def _censored_columns(value_type, bound, scale):
+    if value_type not in _NUMERIC_TYPES or scale not in ("interval", "ratio"):
+        raise ValueError("a censored duration requires a numeric type and an interval or ratio scale")
+    columns = _present_columns(value_type, bound, scale)
+    if bound < 0:
+        raise ValueError("a duration bound cannot be negative")
+    return columns
+
+
 def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
     """Require the exact columns the writer can produce for this type and status."""
     status, value_type = row["status"], row["value_type"]
-    if status not in get_args(MeasurementStatus):
+    if status != "censored" and status not in get_args(MeasurementStatus):
         raise ValueError("unsupported measurement status")
     validate_control(row["reason"], "measurement reason", nullable=status == "present", nonempty=True)
-    value_int, value_real, value_text = columns = row["value_int"], row["value_real"], row["value_text"]
+    columns = row["value_int"], row["value_real"], row["value_text"]
+    if status != "present" and columns != (None, None, None):
+        raise ValueError("a measurement without an exact value cannot carry exact value columns")
+
+    lower = row["censor_lower_int"], row["censor_lower_real"], row["censor_lower_text"]
+    inclusive = row["censor_inclusive"]
+    if status == "censored":
+        if row["is_duration"] != 1 or type(inclusive) is not int or inclusive not in (0, 1):
+            raise ValueError("a censored measurement requires a duration and an inclusivity flag")
+        if lower != _censored_columns(value_type, _stored_value(value_type, lower), scale):
+            raise ValueError("stored duration bound columns do not match the declared type")
+        return
+    if any(value is not None for value in (*lower, inclusive, row["censor_event_id"], row["censor_source_id"])):
+        raise ValueError("an uncensored measurement cannot carry cutoff fields")
     if status != "present":
-        if columns != (None, None, None):
-            raise ValueError("an unavailable measurement cannot carry a value")
         return
 
-    if value_type == "bool" and type(value_int) is int and value_int in (0, 1):
-        value = bool(value_int)
-    elif value_type == "int":
-        value = value_int
-    elif value_type == "real":
-        value = value_real
-    elif value_type == "decimal":
-        value = _stored_decimal(value_text)
-    elif value_type == "text":
-        value = value_text
-    else:
-        value = None
+    value = _stored_value(value_type, columns)
     if columns != _present_columns(value_type, value, scale):
         raise ValueError("stored measurement columns do not match the declared type")
 
@@ -165,6 +198,8 @@ def _definition_id(
     value_type: MeasurementType,
     scale: MetricScale,
     unit: str,
+    *,
+    is_duration: bool = False,
 ) -> str:
     definition = {
         "namespace": namespace,
@@ -175,7 +210,7 @@ def _definition_id(
         "unit": unit,
         "grain": _GRAIN,
         "cardinality": "occurrences",
-        "is_duration": 0,
+        "is_duration": int(is_duration),
     }
     digest = _definition_digest(definition, _DEFINITION_METADATA)
     existing = connection.execute(
@@ -197,6 +232,57 @@ def _definition_id(
         "definition_hash": digest,
     })
     return definition_id
+
+
+def _measurement_fields(scope, definition_id, event_id, value_type, status, reason):
+    return {
+        **scope,
+        "measurement_id": uuid4().hex,
+        "definition_id": definition_id,
+        "subject_id": scope["execution_id"],
+        "grain": _GRAIN,
+        "witness_event_id": event_id,
+        "origin": "declared",
+        "value_type": value_type,
+        "status": status,
+        "reason": reason,
+    }
+
+
+def record_censored_duration(
+    connection: Connection,
+    *,
+    run_id: str,
+    execution_id: str,
+    cutoff_event_id: str,
+    key: str,
+    bound: DurationBound,
+    value_type: DurationType,
+    unit: str,
+    inclusive: bool,
+    reason: str,
+    namespace: str,
+    version: int,
+    scale: MetricScale,
+) -> None:
+    _validate_definition_fields(namespace, key, version, value_type, unit)
+    _validate_scale(value_type, scale)
+    if type(inclusive) is not bool:
+        raise ValueError("duration inclusivity must be a boolean")
+    validate_control(reason, "measurement reason", nonempty=True)
+    lower_int, lower_real, lower_text = _censored_columns(value_type, bound, scale)
+    definition_id = _definition_id(connection, namespace, key, version, value_type, scale, unit, is_duration=True)
+    scope = {"run_id": run_id, "execution_id": execution_id, "source_id": _SOURCE_ID}
+    insert_row(connection, "measurements", {
+        **_measurement_fields(scope, definition_id, cutoff_event_id, value_type, "censored", reason),
+        "is_duration": 1,
+        "censor_lower_int": lower_int,
+        "censor_lower_real": lower_real,
+        "censor_lower_text": lower_text,
+        "censor_inclusive": int(inclusive),
+        "censor_event_id": cutoff_event_id,
+        "censor_source_id": _SOURCE_ID,
+    })
 
 
 def record_measurement(
@@ -246,17 +332,8 @@ def record_measurement(
         "monotonic_ns": monotonic_ns(),
     })
     insert_row(connection, "measurements", {
-        **scope,
-        "measurement_id": uuid4().hex,
-        "definition_id": definition_id,
-        "subject_id": execution_id,
-        "grain": _GRAIN,
-        "witness_event_id": event_id,
-        "origin": "declared",
-        "value_type": value_type,
-        "status": status,
+        **_measurement_fields(scope, definition_id, event_id, value_type, status, reason),
         "value_int": value_int,
         "value_real": value_real,
         "value_text": value_text,
-        "reason": reason,
     })
