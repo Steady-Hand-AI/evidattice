@@ -1022,3 +1022,136 @@ def test_cutoff_endpoint_check_preserves_ordinary_return_and_open_wait(tmp_path)
                     ).fetchall() == [("returned", 0), ("running", 1)]
                 assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
     assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+
+
+def test_record_explicit_relationships_and_read_main_file_copy(tmp_path):
+    recording = tmp_path / "relationships.sqlite"
+    copied_dir = tmp_path / "main-only"
+    copied_dir.mkdir()
+    copy = copied_dir / recording.name
+    with BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("order flow") as execution:
+            execution_id = execution.execution_id
+            first = execution.business_event(
+                "order.received", source_id="order-service", source_event_id="receipt-1", component="orders", version=2,
+            )
+            second = execution.business_event(
+                "order.received", source_id="order-service", source_event_id="receipt-2", component="orders", version=2,
+            )
+            witness = execution.business_event(
+                "payment.checked", source_id="payment-service", source_event_id="check-1", component="payments",
+            )
+            order = execution.record_object("order")
+            payment = execution.record_object("payment")
+            execution.link_event_object(first, order, qualifier="subject")
+            execution.link_event_object(first, payment, qualifier="payment attempt")
+            execution.link_event_object(second, order, qualifier="shared subject")
+            execution.relate_objects(payment, order, witness=witness, relation="pays for", qualifier="authorised")
+            execution.link_events(first, second, witness=witness, relation="parent", qualifier="order flow")
+            execution.link_events(second, first, witness=witness, relation="retry", qualifier="second attempt")
+            execution.link_events(first, second, witness=witness, relation="message", qualifier="order notice")
+            execution.link_events(second, first, witness=witness, relation="causal", qualifier="explicit cause")
+            execution.state(order, first, phase="before", projection="order totals")
+            execution.state(order, second, phase="after", projection="order totals")
+
+    assert not list(tmp_path.glob("relationships.sqlite-*"))
+    shutil.copyfile(recording, copy)
+    assert list(copied_dir.iterdir()) == [copy]
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as connection:
+        assert connection.execute("PRAGMA application_id").fetchone() == (0x46524248,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (7,)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        run_id, close_state = connection.execute("SELECT run_id, close_state FROM runs").fetchone()
+        assert close_state == "clean"
+        scope = (run_id, execution_id)
+        assert connection.execute(
+            "SELECT run_id, execution_id, event_id, family, kind, event_version, source_id, source_event_id, "
+            "component, witness_class FROM events ORDER BY source_id, source_event_id"
+        ).fetchall() == [
+            (*scope, first.event_id, "business", "order.received", 2, "order-service", "receipt-1", "orders", "app_reported"),
+            (*scope, second.event_id, "business", "order.received", 2, "order-service", "receipt-2", "orders", "app_reported"),
+            (*scope, witness.event_id, "business", "payment.checked", 1, "payment-service", "check-1", "payments",
+             "app_reported"),
+        ]
+        assert first.event_id != second.event_id
+        assert connection.execute("SELECT run_id, object_id, object_type FROM objects ORDER BY object_type").fetchall() == [
+            (run_id, order.object_id, "order"), (run_id, payment.object_id, "payment"),
+        ]
+        assert connection.execute(
+            "SELECT run_id, execution_id, event_id, object_id, qualifier FROM event_objects ORDER BY qualifier"
+        ).fetchall() == [
+            (*scope, first.event_id, payment.object_id, "payment attempt"),
+            (*scope, second.event_id, order.object_id, "shared subject"),
+            (*scope, first.event_id, order.object_id, "subject"),
+        ]
+        assert connection.execute(
+            "SELECT run_id, execution_id, source_object_id, target_object_id, witness_event_id, relation, qualifier "
+            "FROM object_relations"
+        ).fetchall() == [(*scope, payment.object_id, order.object_id, witness.event_id, "pays for", "authorised")]
+        assert connection.execute(
+            "SELECT run_id, execution_id, source_event_id, target_event_id, witness_event_id, relation, qualifier "
+            "FROM event_edges ORDER BY relation"
+        ).fetchall() == [
+            (*scope, second.event_id, first.event_id, witness.event_id, "causal", "explicit cause"),
+            (*scope, first.event_id, second.event_id, witness.event_id, "message", "order notice"),
+            (*scope, first.event_id, second.event_id, witness.event_id, "parent", "order flow"),
+            (*scope, second.event_id, first.event_id, witness.event_id, "retry", "second attempt"),
+        ]
+        assert connection.execute(
+            "SELECT run_id, execution_id, object_id, event_id, phase, projection, state_ref "
+            "FROM object_states ORDER BY phase DESC"
+        ).fetchall() == [
+            (*scope, order.object_id, first.event_id, "before", "order totals", None),
+            (*scope, order.object_id, second.event_id, "after", "order totals", None),
+        ]
+
+
+def test_relationship_submission_rejects_invalid_references_without_partial_writes(tmp_path):
+    with BehaviorRecorder(tmp_path / "other.sqlite") as recorder:
+        with recorder.scenario("other run") as execution:
+            foreign_order = execution.record_object("order")
+
+    recording = tmp_path / "relationships.sqlite"
+    source = {"source_id": "order-service", "source_event_id": "receipt-1", "component": "orders"}
+    with BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("first") as execution:
+            first_id = execution.execution_id
+            order = execution.record_object("order")
+            first = execution.business_event("order.received", **source)
+            replay = execution.business_event("order.received", **source)
+            assert replay.event_id == first.event_id
+            with pytest.raises(ValueError):
+                execution.business_event("order.cancelled", **source)
+            for kind in ("function.timeout", "function.deadline"):
+                with pytest.raises(ValueError, match="reserved"):
+                    execution.business_event(kind, **{**source, "source_event_id": "not-a-cutoff"})
+            execution.link_event_object(first, order, qualifier="subject")
+            execution.link_event_object(replay, order, qualifier="subject")
+
+        with recorder.scenario("second") as execution:
+            second_id = execution.execution_id
+            second = execution.business_event("order.received", **source)
+            with pytest.raises(ValueError):
+                execution.link_event_object(first, order, qualifier="wrong execution")
+            with pytest.raises(ValueError):
+                execution.link_event_object(second, foreign_order, qualifier="wrong run")
+            execution.link_event_object(second, order, qualifier="same run")
+
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as connection:
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT close_state FROM runs").fetchone() == ("clean",)
+        assert connection.execute("SELECT object_id, object_type FROM objects").fetchall() == [(order.object_id, "order")]
+        assert connection.execute(
+            "SELECT execution_id, event_id, kind, source_event_id FROM events ORDER BY rowid"
+        ).fetchall() == [
+            (first_id, first.event_id, "order.received", "receipt-1"),
+            (second_id, second.event_id, "order.received", "receipt-1"),
+        ]
+        assert first.event_id != second.event_id
+        assert connection.execute(
+            "SELECT execution_id, event_id, object_id, qualifier FROM event_objects ORDER BY rowid"
+        ).fetchall() == [
+            (first_id, first.event_id, order.object_id, "subject"),
+            (second_id, second.event_id, order.object_id, "same run"),
+        ]

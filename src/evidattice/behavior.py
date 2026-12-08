@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import stat
 from threading import current_thread
 import time
 from types import TracebackType
+from typing import Literal, get_args
 from uuid import uuid4
 
 from ._behavior_values import (
@@ -29,7 +31,27 @@ from ._storage import connect, finalize_connection, insert_row, read_schema, ver
 from ._types import RecorderError, _JSONValue
 from ._values import MISSING, canonical_bytes, json_text, validate_control
 
-__all__ = ["BehaviorRecorder"]
+__all__ = ["BehaviorEvent", "BehaviorObject", "BehaviorRecorder"]
+
+EventRelation = Literal["parent", "retry", "message", "causal"]
+StatePhase = Literal["before", "after"]
+
+
+@dataclass(frozen=True, slots=True)
+class BehaviorEvent:
+    """A recorded event scoped to one scenario execution."""
+
+    event_id: str
+    _run_id: str
+    _execution_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class BehaviorObject:
+    """A typed object scoped to one recording run."""
+
+    object_id: str
+    _run_id: str
 
 _SIDECARS = ("-wal", "-shm", "-journal")
 _PROFILE_REQUIREMENTS = "Behavior recording requires SQLite 3.35 or later with JSON1, foreign keys and local WAL."
@@ -189,7 +211,7 @@ class BehaviorRecorder:
         version: str = "1",
         conditions: _JSONValue = None,
     ) -> Iterator["_Scenario"]:
-        """Scope operations and measurements to one execution of a scenario."""
+        """Scope operations, measurements and explicit relationships to one execution."""
         validate_control(id, "scenario id", nonempty=True)
         validate_control(version, "scenario version", nonempty=True)
         encoded_conditions = canonical_bytes({} if conditions is None else conditions)
@@ -302,6 +324,123 @@ class _Scenario:
             raise RuntimeError("Record behavior inside its scenario context.")
         with self._recorder._write() as connection:
             yield connection
+
+    def _scope(self) -> dict[str, str]:
+        return {"run_id": self._recorder._run_id, "execution_id": self._execution_id}
+
+    def _event_id(self, event: BehaviorEvent) -> str:
+        if (type(event) is not BehaviorEvent or event._run_id != self._recorder._run_id
+                or event._execution_id != self._execution_id):
+            raise ValueError("an event handle must belong to this scenario execution")
+        return event.event_id
+
+    def _object_id(self, item: BehaviorObject) -> str:
+        if type(item) is not BehaviorObject or item._run_id != self._recorder._run_id:
+            raise ValueError("an object handle must belong to this recording run")
+        return item.object_id
+
+    def business_event(
+        self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
+    ) -> BehaviorEvent:
+        """Record a business occurrence under the application's original source IDs.
+
+        Repeating the same source occurrence in this execution returns its
+        existing handle. Changing its kind, version or component raises ValueError.
+        """
+        validate_control(kind, "business event kind", nonempty=True)
+        validate_control(source_id, "event source ID", nonempty=True)
+        validate_control(source_event_id, "source occurrence ID", nonempty=True)
+        validate_control(component, "event component", nonempty=True)
+        if kind in CUTOFF_EVENT_KINDS.values():
+            raise ValueError("timeout and deadline event kinds are reserved for witnessed wait cutoffs")
+        if type(version) is not int or not 1 <= version < 2**63:
+            raise ValueError("event version must be a positive signed 64-bit integer")
+
+        with self._write() as connection:
+            existing = connection.execute(
+                "SELECT event_id, family, kind, event_version, component FROM events "
+                "WHERE run_id=? AND execution_id=? AND source_id=? AND source_event_id=?",
+                (self._recorder._run_id, self._execution_id, source_id, source_event_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[1:] != ("business", kind, version, component):
+                    raise ValueError("the source occurrence is already recorded with different metadata")
+                event_id = existing[0]
+            else:
+                event_id = uuid4().hex
+                insert_row(connection, "events", {
+                    **self._scope(), "event_id": event_id, "family": "business", "kind": kind,
+                    "event_version": version, "source_id": source_id, "source_event_id": source_event_id,
+                    "component": component, "provenance": "declared", "witness_class": "app_reported",
+                    "observed_at": _now(), "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
+                })
+        return BehaviorEvent(event_id, self._recorder._run_id, self._execution_id)
+
+    def record_object(self, object_type: str) -> BehaviorObject:
+        """Create a run-local object of the given type and return its handle."""
+        validate_control(object_type, "object type", nonempty=True)
+        object_id = uuid4().hex
+        with self._write() as connection:
+            insert_row(connection, "objects", {
+                "run_id": self._recorder._run_id, "object_id": object_id, "object_type": object_type,
+            })
+        return BehaviorObject(object_id, self._recorder._run_id)
+
+    def link_event_object(self, event: BehaviorEvent, item: BehaviorObject, *, qualifier: str) -> None:
+        """Attach a qualified object membership to an event in this scenario once."""
+        validate_control(qualifier, "membership qualifier")
+        event_id, object_id = self._event_id(event), self._object_id(item)
+        with self._write() as connection:
+            insert_row(connection, "event_objects", {
+                **self._scope(), "event_id": event_id, "object_id": object_id, "qualifier": qualifier,
+            }, conflict="run_id, execution_id, event_id, object_id, qualifier")
+
+    def relate_objects(
+        self, source: BehaviorObject, target: BehaviorObject, *, witness: BehaviorEvent,
+        relation: str, qualifier: str,
+    ) -> None:
+        """Record a directed, qualified relation with an explicit witness event."""
+        validate_control(relation, "object relation", nonempty=True)
+        validate_control(qualifier, "object relation qualifier")
+        source_id, target_id = self._object_id(source), self._object_id(target)
+        witness_id = self._event_id(witness)
+        with self._write() as connection:
+            insert_row(connection, "object_relations", {
+                **self._scope(), "relation_id": uuid4().hex, "source_object_id": source_id,
+                "target_object_id": target_id, "witness_event_id": witness_id,
+                "relation": relation, "qualifier": qualifier,
+            })
+
+    def link_events(
+        self, source: BehaviorEvent, target: BehaviorEvent, *, witness: BehaviorEvent,
+        relation: EventRelation, qualifier: str,
+    ) -> None:
+        """Record an explicit directed event edge and the event that witnesses it."""
+        if type(relation) is not str or relation not in get_args(EventRelation):
+            raise ValueError("an event relation must be parent, retry, message or causal")
+        validate_control(qualifier, "event edge qualifier")
+        source_id, target_id = self._event_id(source), self._event_id(target)
+        if source_id == target_id:
+            raise ValueError("an event edge requires distinct endpoints")
+        witness_id = self._event_id(witness)
+        with self._write() as connection:
+            insert_row(connection, "event_edges", {
+                **self._scope(), "edge_id": uuid4().hex, "source_event_id": source_id,
+                "target_event_id": target_id, "witness_event_id": witness_id,
+                "relation": relation, "qualifier": qualifier,
+            })
+
+    def state(self, item: BehaviorObject, event: BehaviorEvent, *, phase: StatePhase, projection: str) -> None:
+        """Identify a named before or after projection for an object at an event."""
+        if type(phase) is not str or phase not in get_args(StatePhase):
+            raise ValueError("an object state phase must be before or after")
+        validate_control(projection, "state projection", nonempty=True)
+        object_id, event_id = self._object_id(item), self._event_id(event)
+        with self._write() as connection:
+            insert_row(connection, "object_states", {
+                **self._scope(), "state_id": uuid4().hex, "object_id": object_id, "event_id": event_id,
+                "phase": phase, "projection": projection,
+            })
 
     def measure(
         self,
