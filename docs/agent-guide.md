@@ -123,9 +123,16 @@ with BehaviorRecorder("behavior.sqlite") as recorder:
         print(total)
         scenario.measure("subtotal", total, value_type="decimal")
         scenario.measure("tax", value_type="decimal", status="missing", reason="not calculated")
+        event = scenario.business_event(
+            "subtotal.calculated", source_id="checkout", source_event_id="subtotal-1", component="cart"
+        )
+        cart = scenario.record_object("cart")
+        scenario.link_event_object(event, cart, qualifier="subject")
 ```
 
-The program prints `10.00`. Measurements supplied this way carry application-reported evidence. Pass an `int`, `bool`, finite `float`, finite `Decimal`, `str` or explicit `None` for its respective declared type. An invalid value or a conflicting definition for the same metric version raises `ValueError` before the fact is written. You can catch that error and continue recording in the same scenario. To record a missing or redacted value, omit it and provide a reason.
+The program prints `10.00` and records an application-reported event linked to its cart. Use the application's occurrence ID for `source_event_id`. Replaying the same event within the scenario reuses its handle. Give a second occurrence its own ID. Use `link_events` for a witnessed event edge, `relate_objects` for a directed object relationship and `state` for a named before or after projection.
+
+Measurements preserve the declared type. Use an `int`, `bool`, finite `float`, finite `Decimal`, `str` or explicit `None`. For missing or redacted data, omit the value and give a reason. You can catch `ValueError` and continue after an invalid value or conflicting definition.
 
 Use `wait` when the application can observe a timeout or deadline and knows the work is still unfinished. Set `duration=True` on exact and missing samples to share a definition with censored samples. Use the same namespace, key, version, type, unit and scale. All three use `ratio` by default. In this example the timed-out worker signals completion only after it is released.
 
