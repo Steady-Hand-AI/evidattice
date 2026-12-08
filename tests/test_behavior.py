@@ -843,7 +843,8 @@ def test_live_cutoff_preserves_pending_outcome_in_retained_backup(tmp_path, nati
     assert damaged.read_bytes() == malformed
 
 
-def test_unfinished_native_wait_leaves_recording_incomplete(tmp_path):
+@pytest.mark.parametrize("measured", [True, False], ids=["measured", "unmeasured"])
+def test_unfinished_native_wait_leaves_recording_incomplete(tmp_path, measured):
     recording = tmp_path / "abandoned-wait.sqlite"
     manual_wait = None
     try:
@@ -854,8 +855,9 @@ def test_unfinished_native_wait_leaves_recording_incomplete(tmp_path):
                 manual_wait = wait_context
                 assert completed.wait(0.015625) is False and future.running()
                 wait.cutoff("timeout", unfinished=True)
-                execution.measure_censored("completion", 0.015625, value_type="real", unit="s", inclusive=True,
-                                           reason="worker still running", cutoff=wait)
+                if measured:
+                    execution.measure_censored("completion", 0.015625, value_type="real", unit="s", inclusive=True,
+                                               reason="worker still running", cutoff=wait)
             # The native outcome is still pending because the wait context was left open.
     finally:
         if manual_wait is not None:
@@ -868,6 +870,83 @@ def test_unfinished_native_wait_leaves_recording_incomplete(tmp_path):
         assert reader.execute("SELECT close_state FROM runs").fetchall() == [("incomplete",)]
         (status, outcome, elapsed), = reader.execute("SELECT status, native_outcome, elapsed_ns FROM operations")
         assert (status, outcome) == ("timeout", None) and type(elapsed) is int and elapsed >= 15_625_000
-        assert reader.execute("SELECT status, censor_lower_real FROM measurements").fetchall() == [
-            ("censored", 0.015625),
-        ]
+        measurements = reader.execute("SELECT status, censor_lower_real FROM measurements").fetchall()
+        assert measurements == ([("censored", 0.015625)] if measured else [])
+
+
+@pytest.mark.parametrize("measured", [True, False], ids=["measured", "unmeasured"])
+def test_cutoff_accepts_pending_backup_and_exception_without_retained_name(tmp_path, measured):
+    recording = tmp_path / "cutoffs.sqlite"
+    backup = tmp_path / "open-backup.sqlite"
+    long_named_error = type("LongCutoffException" * 20, (RuntimeError,), {})
+    original_error = long_named_error()
+    duration = {"value_type": "real", "unit": "s"}
+
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("two waits") as execution:
+            with execution.wait("returned") as first:
+                assert completed.wait(0.015625) is False and future.running()
+                first.cutoff("deadline", unfinished=True)
+            with pytest.raises(long_named_error) as raised:
+                with execution.wait("raises") as second:
+                    assert completed.wait(0.015625) is False and future.running()
+                    second.cutoff("timeout", unfinished=True)
+                    if measured:
+                        execution.measure("duration", 0.0078125, duration=True, **duration)
+                        execution.measure_censored("duration", 0.015625, inclusive=True, reason="still running",
+                                                   cutoff=second, **duration)
+                        execution.measure("duration", duration=True, status="missing", reason="not measured",
+                                          **duration)
+                    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as live:
+                        with closing(sqlite3.connect(backup)) as retained:
+                            live.backup(retained)
+                            assert retained.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+                    raise original_error
+            assert raised.value is original_error
+
+    pending_elapsed = None
+    for path, close_state, final_outcome in ((backup, "open", None), (recording, "clean", "exception")):
+        assert inspect.runs(path)["error"]["code"] == "incompatible_profile"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+            assert reader.execute("SELECT close_state FROM runs").fetchall() == [(close_state,)]
+            operations = reader.execute(
+                "SELECT operations.status, native_outcome, exception_type, elapsed_ns, events.kind "
+                "FROM operations JOIN events ON (events.run_id, events.execution_id, events.event_id) = "
+                "(operations.run_id, operations.execution_id, operations.end_event_id) ORDER BY operations.rowid"
+            ).fetchall()
+            assert [row[:3] + row[4:] for row in operations] == [
+                ("timeout", "returned", None, "function.deadline"),
+                ("timeout", final_outcome, None, "function.timeout"),
+            ]
+            elapsed = tuple(row[3] for row in operations)
+            assert all(type(value) is int and value >= 15_625_000 for value in elapsed)
+            if pending_elapsed is None:
+                pending_elapsed = elapsed
+            assert elapsed == pending_elapsed
+            measurements = reader.execute(
+                "SELECT status, value_real, censor_lower_real, reason FROM measurements ORDER BY rowid"
+            ).fetchall()
+            assert measurements == ([
+                ("present", 0.0078125, None, None), ("censored", None, 0.015625, "still running"),
+                ("missing", None, None, "not measured"),
+            ] if measured else [])
+            assert reader.execute("SELECT count(*) FROM metric_definitions").fetchone() == (int(measured),)
+
+
+@pytest.mark.parametrize("values", [(None, None), ("returned", "TimeoutError")],
+                         ids=["pending-in-clean-run", "return-with-exception"])
+def test_cutoff_refuses_inconsistent_native_outcome(tmp_path, witnessed_behavior_source, values):
+    damaged = tmp_path / "invalid.sqlite"
+    shutil.copyfile(witnessed_behavior_source, damaged)
+    with closing(sqlite3.connect(damaged)) as editor:
+        assert editor.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        assert editor.execute("UPDATE operations SET native_outcome=?, exception_type=?", values).rowcount == 1
+        editor.commit()
+        assert editor.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    original = damaged.read_bytes()
+    result = inspect.runs(damaged)
+    assert not result["ok"] and result["data"] is None
+    assert result["error"]["code"] == "recording_unreadable"
+    assert damaged.read_bytes() == original

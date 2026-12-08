@@ -346,6 +346,26 @@ def _behavior_schema_objects():
                               "The installed behavior recording schema could not be verified.") from error
 
 
+def _verify_cutoff_outcomes(connection):
+    # Both timeouts and deadlines use the timeout operation status. Some have no measurement.
+    with closing(connection.execute("""
+        SELECT 1
+        FROM operations AS operation
+        JOIN runs AS run ON run.run_id = operation.run_id
+        WHERE operation.status = 'timeout'
+          AND NOT CASE operation.native_outcome
+              WHEN 'returned' THEN operation.exception_type IS NULL
+              WHEN 'exception' THEN 1
+              ELSE operation.native_outcome IS NULL AND operation.exception_type IS NULL
+                   AND (run.close_state IS 'open' OR run.close_state IS 'incomplete')
+          END
+        LIMIT 1
+        """)) as invalid:
+        if invalid.fetchone() is not None:
+            raise InspectionError("recording_unreadable", "storage_failure",
+                                  "The behavior recording contains an inconsistent native cutoff outcome.")
+
+
 def _verify_measurement_cutoff(connection, measurement):
     event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
     if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
@@ -353,7 +373,6 @@ def _verify_measurement_cutoff(connection, measurement):
             or measurement["subject_id"] != measurement["execution_id"]):
         raise ValueError("the measurement must reference its scoped cutoff witness")
 
-    # The timeout endpoint is already committed when the native outcome is pending.
     with closing(connection.execute("""
         SELECT cutoff.kind, cutoff.details_json AS cutoff_details, cutoff.monotonic_ns AS cutoff_ns,
                started.details_json AS start_details, started.monotonic_ns AS start_ns,
@@ -372,8 +391,6 @@ def _verify_measurement_cutoff(connection, measurement):
           AND started.component = cutoff.component AND started.provenance = cutoff.provenance
           AND started.witness_class = cutoff.witness_class
           AND operation.kind = 'function' AND operation.status = 'timeout'
-          AND (operation.native_outcome IN ('returned', 'exception')
-               OR (operation.native_outcome IS NULL AND operation.exception_type IS NULL))
           AND operation.started_at = started.observed_at AND operation.ended_at = cutoff.observed_at
         """, (measurement["run_id"], measurement["execution_id"], event_id, source_id))) as witnesses:
         witness = witnesses.fetchone()
@@ -444,6 +461,8 @@ def _verify_behavior_schema(connection, check_deadline):
         if violations.fetchone() is not None:
             raise InspectionError("recording_unreadable", "storage_failure",
                                   "The behavior recording contains broken references.")
+    check_deadline()
+    _verify_cutoff_outcomes(connection)
     _verify_behavior_measurements(connection, check_deadline)
 
 

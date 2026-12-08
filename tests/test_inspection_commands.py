@@ -585,6 +585,100 @@ def test_live_censored_directory_refuses_malformed_pending_witness_or_bound(tmp_
                 assert {path: path.read_bytes() for path in before} == before
 
 
+@pytest.fixture
+def two_directory_cutoffs(tmp_path, unfinished_worker):
+    cwd = tmp_path.resolve()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(cwd, directory)
+    behavior = directory / "newer-behavior.sqlite"
+    # The class name exceeds the recorder's retention limit.
+    error_type = type("Unretained" * 64, (Exception,), {})
+    error = error_type()
+    with BehaviorRecorder(behavior) as recorder, recorder.scenario("two witnessed cutoffs") as scenario:
+        with scenario.wait("measured return") as wait:
+            assert unfinished_worker.wait(0.01) is False
+            wait.cutoff("timeout", unfinished=True)
+            scenario.measure_censored("completion", Decimal("0.01"), value_type="decimal",
+                                      unit="s", inclusive=True, reason="still pending", cutoff=wait)
+        with pytest.raises(error_type) as raised:
+            with scenario.wait("unmeasured exception") as wait:
+                assert unfinished_worker.wait(0.01) is False
+                wait.cutoff("deadline", unfinished=True)
+                raise error
+        assert raised.value is error
+    return directory, legacy, behavior
+
+
+def test_directory_selects_v6_beside_valid_cutoff_exception_without_class(two_directory_cutoffs):
+    directory, legacy, behavior = two_directory_cutoffs
+    with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT native_outcome, exception_type FROM operations ORDER BY rowid").fetchall() == [
+            ("returned", None), ("exception", None),
+        ]
+        assert reader.execute("SELECT count(*) FROM measurements").fetchone() == (1,)
+    assert inspect.runs(behavior)["error"]["code"] == "incompatible_profile"
+    selected = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(directory.parent, "gate", directory)
+    assert (gate.returncode, gate.stderr) == (0, selected), gate
+    assert json.loads(gate.stdout)["data"]["status"] == "pass"
+    destination = directory.parent / "selected.sqlite"
+    snapshot = _installed(directory.parent, "snapshot", directory, destination)
+    assert (snapshot.returncode, snapshot.stderr) == (0, selected), snapshot
+    assert inspect.runs(destination)["data"] == inspect.runs(legacy)["data"]
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize(("cutoff_event", "outcome", "exception_type", "close_state"), [
+    pytest.param("function.timeout", None, None, "clean", id="measured-clean-pending"),
+    pytest.param("function.deadline", None, None, "clean", id="second-unmeasured-clean-pending"),
+    pytest.param("function.deadline", "returned", "TimeoutError", "clean", id="unmeasured-return-with-class"),
+    pytest.param("function.deadline", "unknown", None, "clean", id="unmeasured-unknown-outcome"),
+    pytest.param("function.deadline", None, "TimeoutError", "incomplete", id="unmeasured-pending-with-class"),
+])
+def test_directory_refuses_invalid_cutoff_native_outcome(two_directory_cutoffs, live_wal, cutoff_event,
+                                                      outcome, exception_type, close_state):
+    directory, legacy, behavior = two_directory_cutoffs
+    cwd = directory.parent
+    destination = cwd / "refused.sqlite"
+    with closing(sqlite3.connect(behavior)) as editor:
+        editor.execute("PRAGMA foreign_keys=ON")
+        if live_wal:
+            assert editor.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            editor.execute("PRAGMA wal_autocheckpoint=0")
+        editor.execute("UPDATE runs SET close_state=?", (close_state,))
+        changed = editor.execute(
+            "UPDATE operations SET native_outcome=?,exception_type=? WHERE end_event_id IN "
+            "(SELECT event_id FROM events WHERE kind=?)", (outcome, exception_type, cutoff_event),
+        )
+        assert changed.rowcount == 1
+        editor.commit()
+        assert editor.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+        sources = [legacy, behavior]
+        if live_wal:
+            wal = behavior.with_name(behavior.name + "-wal")
+            assert wal.stat().st_size > 0 and wal.stat().st_mtime_ns > legacy.stat().st_mtime_ns
+            sources.append(wal)
+        before = {path: path.read_bytes() for path in sources}
+        explicit = inspect.runs(behavior)
+        gate = _installed(cwd, "gate", directory)
+        snapshot = _installed(cwd, "snapshot", directory, destination)
+        check.equal((explicit["ok"], explicit["data"], explicit["error"]["code"]),
+                    (False, None, "recording_unreadable"), msg=f"explicit: {explicit}")
+        selected = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+        for result in (gate, snapshot):
+            envelope = json.loads(result.stdout)
+            data = envelope["data"]
+            summary = (result.args[1], result.returncode, result.stderr, (data or {}).get("status"))
+            check.equal((result.returncode, result.stderr), (3, selected), msg=str(summary))
+            check.equal((envelope["ok"], data is None, envelope["error"]),
+                        (False, True, explicit["error"]), msg=str(summary))
+        outputs = list(cwd.glob("refused.sqlite*")) + list(cwd.glob(".evidattice-snapshot-*"))
+        check.equal(outputs, [])
+        assert {path: path.read_bytes() for path in sources} == before
+
+
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):
     path = tmp_path / "proxy.sqlite"
     recorder = Recorder(path, capture="metadata",
