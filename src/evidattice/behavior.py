@@ -1,0 +1,357 @@
+"""Record scoped application behavior into a portable SQLite file."""
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import sqlite3
+from threading import current_thread
+import time
+from types import TracebackType
+from uuid import uuid4
+
+from ._behavior_values import (
+    MeasurementStatus,
+    MeasurementType,
+    MeasurementValue,
+    MetricScale,
+    record_measurement,
+)
+from ._storage import connect, finalize_connection, insert_row, read_schema, verify_portable
+from ._types import RecorderError, _JSONValue
+from ._values import MISSING, canonical_bytes, json_text, validate_control
+
+__all__ = ["BehaviorRecorder"]
+
+_SIDECARS = ("-wal", "-shm", "-journal")
+_PROFILE_REQUIREMENTS = "Behavior recording requires SQLite 3.35 or later with JSON1, foreign keys and local WAL."
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _recording_file(path: str | os.PathLike[str]) -> Path:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw or "\0" in raw:
+        raise ValueError("path must name a new local recording file")
+    return Path(raw).absolute()
+
+
+def _sidecars_exist(path: Path) -> bool:
+    return any(os.path.lexists(str(path) + suffix) for suffix in _SIDECARS)
+
+
+def _discard_empty_reservation(path: Path, reserved: os.stat_result) -> None:
+    try:
+        current = path.lstat()
+        if os.path.samestat(reserved, current) and not current.st_size and not _sidecars_exist(path):
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _close_connection(connection: sqlite3.Connection) -> str | None:
+    try:
+        connection.close()
+    except sqlite3.Error:
+        return "storage_error"
+    return None
+
+
+class BehaviorRecorder:
+    """Synchronously record behavior owned by one process and thread.
+
+    Supply a new recording file path in an existing directory. Use
+    :meth:`scenario` to scope operations and explicit measurements. A context
+    manager closes the recording, or call :meth:`close` explicitly.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        project_id: str = "local",
+        suite_id: str = "default",
+        build_id: str = "local",
+    ) -> None:
+        for name, value in (("project_id", project_id), ("suite_id", suite_id), ("build_id", build_id)):
+            validate_control(value, name, nonempty=True)
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            raise RecorderError(_PROFILE_REQUIREMENTS)
+
+        self._path = _recording_file(path)
+        self._run_id = uuid4().hex
+        self._owner = (os.getpid(), current_thread())
+        self._executions: set[str] = set()
+        self._capture_failed = False
+        self._close_error: str | None = None
+        self._connection: sqlite3.Connection | None = self._initialize(project_id, suite_id, build_id)
+
+    def _initialize(self, project_id: str, suite_id: str, build_id: str) -> sqlite3.Connection:
+        if _sidecars_exist(self._path):
+            raise FileExistsError("The behavior recording has a pre-existing SQLite sidecar.")
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            reserved = os.fstat(fd)
+        finally:
+            os.close(fd)
+
+        connection = None
+        try:
+            current = self._path.lstat()
+            if not os.path.samestat(reserved, current) or _sidecars_exist(self._path):
+                raise FileExistsError("The behavior recording reservation changed during initialization.")
+            connection = connect(self._path, timeout=1.0)
+            if connection.execute("SELECT json_valid('{}')").fetchone() != (1,):
+                raise RecorderError(_PROFILE_REQUIREMENTS)
+            if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                raise RecorderError(_PROFILE_REQUIREMENTS)
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.executescript(read_schema("schema_behavior.sql"))
+            if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
+                raise RecorderError(_PROFILE_REQUIREMENTS)
+            insert_row(connection, "runs", {
+                "run_id": self._run_id, "project_id": project_id, "suite_id": suite_id,
+                "build_id": build_id, "started_at": _now(),
+            })
+        except BaseException as error:
+            if connection is None or _close_connection(connection) is None:
+                _discard_empty_reservation(self._path, reserved)
+            if isinstance(error, sqlite3.OperationalError) and "no such function: json_valid" in str(error):
+                raise RecorderError(_PROFILE_REQUIREMENTS) from error
+            raise
+        return connection
+
+    def __enter__(self) -> "BehaviorRecorder":
+        self._require_connection()
+        return self
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exception is None:
+                raise
+
+    def _require_owner(self) -> None:
+        if self._owner != (os.getpid(), current_thread()):
+            raise RuntimeError("Use the behavior recorder from its creating process and thread.")
+
+    def _require_connection(self) -> sqlite3.Connection:
+        self._require_owner()
+        if self._connection is None:
+            raise RuntimeError("The behavior recorder is closed.")
+        return self._connection
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        connection = self._require_connection()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            with connection:
+                yield connection
+        except sqlite3.Error:
+            self._capture_failed = True
+            raise
+
+    @contextmanager
+    def scenario(
+        self,
+        id: str,
+        *,
+        version: str = "1",
+        conditions: _JSONValue = None,
+    ) -> Iterator["_Scenario"]:
+        """Scope operations and measurements to one execution of a scenario."""
+        validate_control(id, "scenario id", nonempty=True)
+        validate_control(version, "scenario version", nonempty=True)
+        encoded_conditions = canonical_bytes({} if conditions is None else conditions)
+        if len(encoded_conditions) > 65_536:
+            raise ValueError("scenario conditions exceed 65536 encoded bytes")
+        execution_id = uuid4().hex
+        with self._write() as connection:
+            insert_row(connection, "scenario_executions", {
+                "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
+                "scenario_version": version, "started_at": _now(),
+                "conditions_json": encoded_conditions.decode("ascii"),
+            })
+        self._executions.add(execution_id)
+
+        outcome = "returned"
+        try:
+            yield _Scenario(self, execution_id)
+        except BaseException:
+            outcome = "exception"
+            raise
+        finally:
+            self._executions.remove(execution_id)
+            try:
+                with self._write() as connection:
+                    connection.execute(
+                        "UPDATE scenario_executions SET ended_at=?, native_outcome=? "
+                        "WHERE run_id=? AND execution_id=?",
+                        (_now(), outcome, self._run_id, execution_id),
+                    )
+            except Exception:
+                self._capture_failed = True
+                if outcome == "returned":
+                    raise
+
+    def close(self) -> None:
+        """Close and verify a single-file recording after all scopes have exited."""
+        self._require_owner()
+        if self._executions:
+            raise RuntimeError("Exit all behavior scenarios before closing the recording.")
+        if self._connection is not None:
+            connection = self._connection
+            try:
+                with self._write() as writer:
+                    running = writer.execute(
+                        "UPDATE operations SET status='incomplete' WHERE run_id=? AND status='running'",
+                        (self._run_id,),
+                    ).rowcount
+                    unfinished = writer.execute(
+                        "SELECT 1 FROM scenario_executions WHERE run_id=? AND ended_at IS NULL LIMIT 1",
+                        (self._run_id,),
+                    ).fetchone()
+                    close_state = "incomplete" if self._capture_failed or running or unfinished else "clean"
+                    writer.execute(
+                        "UPDATE runs SET ended_at=?, close_state=? WHERE run_id=?",
+                        (_now(), close_state, self._run_id),
+                    )
+                deadline = time.monotonic() + 5.0
+                self._close_error = finalize_connection(connection, deadline=deadline, busy_timeout_ms=1000)
+            except BaseException:
+                self._close_error = "storage_error"
+                raise
+            finally:
+                self._connection = None
+                close_error = _close_connection(connection)
+                if self._close_error is None:
+                    self._close_error = close_error
+            if self._close_error is None:
+                self._close_error = verify_portable(self._path, deadline=deadline)
+                if self._close_error is None and _sidecars_exist(self._path):
+                    self._close_error = "sidecars_remaining"
+        if self._close_error is not None:
+            raise RuntimeError(f"The behavior recording could not be closed portably ({self._close_error}).")
+
+
+class _Scenario:
+    """An active execution of a recorded scenario."""
+
+    def __init__(self, recorder: BehaviorRecorder, execution_id: str) -> None:
+        self._recorder = recorder
+        self._execution_id = execution_id
+
+    @property
+    def execution_id(self) -> str:
+        """The ID of this particular scenario execution."""
+        return self._execution_id
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        self._recorder._require_owner()
+        if self._execution_id not in self._recorder._executions:
+            raise RuntimeError("Record behavior inside its scenario context.")
+        with self._recorder._write() as connection:
+            yield connection
+
+    def measure(
+        self,
+        key: str,
+        value: MeasurementValue = MISSING,
+        *,
+        value_type: MeasurementType,
+        status: MeasurementStatus = "present",
+        reason: str | None = None,
+        namespace: str = "app",
+        version: int = 1,
+        unit: str = "1",
+        scale: MetricScale | None = None,
+    ) -> None:
+        """Record an application-reported value using its declared type.
+
+        Pass None explicitly for a present null. For an unavailable value,
+        omit the value and supply a reason. Invalid input raises ValueError.
+        """
+        with self._write() as connection:
+            record_measurement(
+                connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
+                key=key, value=value, value_type=value_type, status=status, reason=reason,
+                namespace=namespace, version=version, unit=unit, scale=scale,
+            )
+
+    def _event(
+        self, connection: sqlite3.Connection, kind: str, operation_id: str,
+        name: str, observed_at: str, monotonic_ns: int,
+    ) -> str:
+        event_id = uuid4().hex
+        insert_row(connection, "events", {
+            "run_id": self._recorder._run_id, "execution_id": self._execution_id,
+            "event_id": event_id, "family": "function", "kind": kind,
+            "source_id": "application", "source_event_id": event_id, "component": "behavior",
+            "provenance": "observed", "witness_class": "app_reported",
+            "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": monotonic_ns,
+            "details_json": json_text({"operation_id": operation_id, "name": name}),
+        })
+        return event_id
+
+    @contextmanager
+    def operation(self, name: str) -> Iterator[None]:
+        """Record the start and native outcome of ordinary Python work."""
+        validate_control(name, "operation name", nonempty=True)
+        operation_id = uuid4().hex
+        started_at, started_ns = _now(), time.monotonic_ns()
+        with self._write() as connection:
+            start = self._event(connection, "function.start", operation_id, name, started_at, started_ns)
+            insert_row(connection, "operations", {
+                "run_id": self._recorder._run_id, "execution_id": self._execution_id,
+                "operation_id": operation_id, "kind": "function", "start_event_id": start,
+                "started_at": started_at,
+            })
+
+        native_error: BaseException | None = None
+        try:
+            yield
+        except BaseException as error:
+            native_error = error
+            raise
+        finally:
+            try:
+                self._finish_operation(operation_id, name, started_ns, native_error)
+            except Exception:
+                self._recorder._capture_failed = True
+                if native_error is None:
+                    raise
+
+    def _finish_operation(
+        self, operation_id: str, name: str, started_ns: int,
+        native_error: BaseException | None,
+    ) -> None:
+        outcome = "exception" if native_error is not None else "returned"
+        exception_type = None
+        if native_error is not None:
+            name_of_type = type.__getattribute__(type(native_error), "__name__")
+            try:
+                exception_type = validate_control(name_of_type, "exception type", nonempty=True)
+            except ValueError:
+                pass
+        ended_ns, ended_at = time.monotonic_ns(), _now()
+        with self._write() as connection:
+            terminal = self._event(connection, f"function.{outcome}", operation_id, name, ended_at, ended_ns)
+            updated = connection.execute(
+                "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status=?, "
+                "native_outcome=?, exception_type=? WHERE run_id=? AND execution_id=? AND operation_id=? "
+                "AND status='running'",
+                (terminal, ended_at, ended_ns - started_ns, outcome, outcome, exception_type,
+                 self._recorder._run_id, self._execution_id, operation_id),
+            ).rowcount
+            if updated != 1:
+                raise RuntimeError("The recorded operation is no longer running.")

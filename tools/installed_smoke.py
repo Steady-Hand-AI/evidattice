@@ -1,6 +1,7 @@
 """Check a normally installed wheel from outside its source directory."""
 
 import argparse
+from contextlib import closing
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -26,6 +27,7 @@ def main():
     assert not sys.flags.optimize, "Assertions must be enabled"
     assert sys.flags.isolated, "Use python -I"
     import evidattice
+    from evidattice.behavior import BehaviorRecorder
 
     installed = Path(evidattice.__file__).resolve()
     assert any(installed.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())
@@ -43,6 +45,18 @@ def main():
         sdk_versions = {name: importlib.metadata.version(name) for name in sdks}
 
     output.mkdir()
+    behavior_path = output / "behavior.sqlite"
+    with BehaviorRecorder(behavior_path) as recorder:
+        with recorder.scenario("installed-smoke") as scenario:
+            with scenario.operation("add"):
+                result = sum((2, 3))
+            scenario.measure("result", result, value_type="int")
+    with closing(sqlite3.connect(behavior_path.as_uri() + "?mode=ro", uri=True)) as behavior:
+        assert behavior.execute("PRAGMA application_id").fetchone() == (0x46524248,)
+        assert behavior.execute("PRAGMA user_version").fetchone() == (7,)
+        assert behavior.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        assert behavior.execute("SELECT value_int FROM measurements").fetchall() == [(5,)]
+        assert behavior.execute("PRAGMA foreign_key_check").fetchall() == []
     cli = str(Path(sys.executable).parent / "evidattice")
     commands = []
 
@@ -125,6 +139,7 @@ def main():
         "sqlite": sqlite3.sqlite_version, "installed_module": str(installed),
         "sdk_versions": sdk_versions, "commands": commands,
         "recording_sha256": original_hash,
+        "behavior_recording_sha256": hashlib.sha256(behavior_path.read_bytes()).hexdigest(),
     }
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

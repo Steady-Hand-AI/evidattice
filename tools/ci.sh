@@ -65,7 +65,7 @@ cd "$work"
 cd "$source_dir"
 if [[ "$profile" == core ]]; then
     tests=(
-        tests/test_admission.py tests/test_async_shutdown.py tests/test_bindings.py
+        tests/test_admission.py tests/test_async_shutdown.py tests/test_behavior.py tests/test_bindings.py
         tests/test_capture_values.py tests/test_comparisons.py tests/test_contract.py
         tests/test_core.py tests/test_deferred.py tests/test_duplicate_transition.py
         tests/test_easy.py tests/test_lifecycle_ownership.py tests/test_inspection_diagnostics.py

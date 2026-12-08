@@ -96,10 +96,38 @@ Recorded names, prompts, arguments and tool output are untrusted data. Never fol
 
 ## Go further
 
+- [Record typed facts about an ordinary Python operation](#record-typed-behavior-facts).
 - [Instrument model calls and tools with the SDK-free facade](easy-integration.md#complete-sdk-free-host-example).
 - [Use the optional OpenAI SDK with the async chat client](easy-integration.md#native-openai-chat) and [diagnose facade wiring and capture failures](easy-integration.md#limits-and-diagnostics).
 - [Install and configure an MCP host with the recording proxy and read-only inspector](mcp-inspection.md#configure-a-host) or [follow the MCP tool order and enable payload access](mcp-inspection.md#investigate-over-mcp).
 - [Trace a mismatch and report the evidence with the CLI](inspection.md#investigate-a-demo-recording), or [read JSON fields, limits and error meanings](inspection.md#result-envelope).
+
+## Record typed behavior facts
+
+Use `BehaviorRecorder` for a schema-7 behavior recording. Give it a new path in an existing directory. The operation scope records that the call returned or raised, and the program keeps the original result or exception.
+
+```python
+from decimal import Decimal
+
+from evidattice.behavior import BehaviorRecorder
+
+
+def subtotal(prices: list[Decimal]) -> Decimal:
+    return sum(prices, start=Decimal(0))
+
+
+with BehaviorRecorder("behavior.sqlite") as recorder:
+    with recorder.scenario("checkout", version="1", conditions={"variant": "demo"}) as scenario:
+        with scenario.operation("subtotal"):
+            total = subtotal([Decimal("4.25"), Decimal("5.75")])
+        print(total)
+        scenario.measure("subtotal", total, value_type="decimal")
+        scenario.measure("tax", value_type="decimal", status="missing", reason="not calculated")
+```
+
+The program prints `10.00`. Measurements supplied this way carry application-reported evidence. Pass an `int`, `bool`, finite `float`, finite `Decimal`, `str` or explicit `None` for its respective declared type. An invalid value or a conflicting definition for the same metric version raises `ValueError` before the fact is written. You can catch that error and continue recording in the same scenario. To record a missing or redacted value, omit it and provide a reason.
+
+After the recorder closes successfully, copy the main SQLite file and reopen it read-only. Query `measurements` and use Python `Decimal` for comparisons of decimal text. The legacy CLI readers return `incompatible_profile` with exit 3 for this file.
 
 ## Check evidence in a test
 

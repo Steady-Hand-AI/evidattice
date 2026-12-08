@@ -87,6 +87,7 @@ sql/schema_behavior.sql
 src/evidattice/__init__.py
 src/evidattice/__main__.py
 src/evidattice/_artifacts.py
+src/evidattice/_behavior_values.py
 src/evidattice/_capture.py
 src/evidattice/_config.py
 src/evidattice/_inspect_checks.py
@@ -108,6 +109,7 @@ src/evidattice/_snapshot.py
 src/evidattice/_storage.py
 src/evidattice/_types.py
 src/evidattice/_values.py
+src/evidattice/behavior.py
 src/evidattice/cli.py
 src/evidattice/demo.py
 src/evidattice/easy.py
@@ -150,6 +152,7 @@ tests/recordings.py
 tests/test_admission.py
 tests/test_agent_guide.py
 tests/test_async_shutdown.py
+tests/test_behavior.py
 tests/test_bindings.py
 tests/test_capture_values.py
 tests/test_cli_messages.py
