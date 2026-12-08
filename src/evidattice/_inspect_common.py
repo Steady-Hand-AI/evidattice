@@ -360,6 +360,11 @@ def _verify_behavior_schema(connection):
     if connection.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
         raise InspectionError("recording_unreadable", "storage_failure",
                               "The behavior recording is not an intact SQLite file.")
+    # Quick check omits foreign keys. Validate them in the same read snapshot.
+    with closing(connection.execute("PRAGMA main.foreign_key_check")) as violations:
+        if violations.fetchone() is not None:
+            raise InspectionError("recording_unreadable", "storage_failure",
+                                  "The behavior recording contains broken references.")
 
 
 def _verify_profile(connection):

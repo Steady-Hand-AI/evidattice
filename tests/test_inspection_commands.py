@@ -135,6 +135,97 @@ def test_directory_skips_only_verified_behavior_files(command_recording):
         newest.write_bytes(b"not a database")
 
 
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+def test_directory_refuses_damaged_behavior_recording(tmp_path, live_wal):
+    cwd = (tmp_path / "outside-checkout").resolve()
+    cwd.mkdir()
+    directory = cwd / "recordings"
+    directory.mkdir()
+    behavior = behavior_recording(directory / "newer-behavior.sqlite")
+    selected_behavior = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+    execution = (
+        "INSERT INTO scenario_executions (run_id, execution_id, scenario_id, scenario_version, started_at) "
+        "VALUES (?, ?, 'demo', '1', '2026-01-01T00:00:00Z')"
+    )
+    with closing(sqlite3.connect(behavior)) as writer:
+        writer.execute("PRAGMA foreign_keys = ON")
+        writer.execute(
+            "INSERT INTO runs (run_id, project_id, suite_id, build_id, started_at) "
+            "VALUES ('present', 'project', 'suite', 'build', '2026-01-01T00:00:00Z')"
+        )
+        writer.execute(execution, ("present", "healthy"))
+        writer.commit()
+        assert writer.execute("PRAGMA foreign_key_check").fetchall() == []
+        os.utime(behavior, (300, 300))
+
+        pure = _installed(cwd, "gate", directory)
+        assert pure.returncode == 3 and pure.stderr == ""
+        assert json.loads(pure.stdout)["error"]["reason"] == "no_legacy_recordings"
+
+        demo = _installed(cwd, "demo", "--output-dir", cwd)
+        assert demo.returncode == 0, demo
+        (faithful,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+        legacy = directory / "older-legacy.sqlite"
+        shutil.copyfile(faithful, legacy)
+        os.utime(legacy, (200, 200))
+        direct_gate = _installed(cwd, "gate", legacy)
+        healthy_gate = _installed(cwd, "gate", directory)
+        assert direct_gate.returncode == healthy_gate.returncode == 0
+        assert healthy_gate.stderr == "Selected recording: " + json.dumps(str(legacy)) + "\n"
+        assert json.loads(healthy_gate.stdout) == json.loads(direct_gate.stdout)
+        assert json.loads(healthy_gate.stdout)["data"]["status"] == "pass"
+        healthy_copy = cwd / "healthy-copy.sqlite"
+        healthy_snapshot = _installed(cwd, "snapshot", directory, healthy_copy)
+        assert healthy_snapshot.returncode == 0 and healthy_snapshot.stderr == healthy_gate.stderr
+        assert inspect.runs(healthy_copy)["data"] == inspect.runs(legacy)["data"]
+
+        if live_wal:
+            assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("PRAGMA foreign_keys = OFF")
+        writer.execute(execution, ("missing", "damaged"))
+        writer.commit()
+        assert writer.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        assert writer.execute("PRAGMA foreign_key_check").fetchall() == [("scenario_executions", 2, "runs", 0)]
+
+        source_files = [behavior]
+        if live_wal:
+            wal = behavior.with_name(behavior.name + "-wal")
+            assert wal.is_file()
+            source_files.append(wal)
+            os.utime(behavior, (100, 100))
+            os.utime(wal, (300, 300))
+            # The committed orphan is visible through the live WAL only. The
+            # main file by itself would still look like a healthy recording.
+            with closing(sqlite3.connect(behavior.as_uri() + "?mode=ro&immutable=1", uri=True)) as main:
+                assert main.execute("PRAGMA foreign_key_check").fetchall() == []
+        else:
+            os.utime(behavior, (300, 300))
+        original = [path.read_bytes() for path in source_files]
+        failure = inspect.runs(behavior)
+        destination = cwd / "refused.sqlite"
+        for source, selected, remove_legacy in (
+            (directory, selected_behavior, False),
+            (behavior, "", False),
+            (directory, selected_behavior, True),
+        ):
+            if remove_legacy:
+                legacy.unlink()
+            gate = _installed(cwd, "gate", source)
+            snapshot = _installed(cwd, "snapshot", source, destination)
+            for process in (gate, snapshot):
+                assert process.returncode == 3 and process.stderr == selected, process
+                result = json.loads(process.stdout)
+                assert result["ok"] is False and result["data"] is None and result["scope"] == {}
+                assert result["error"] == failure["error"]
+            assert not list(cwd.glob("refused.sqlite*")) and not list(cwd.glob(".evidattice-snapshot-*"))
+        assert failure["ok"] is False and failure["data"] is None
+        assert (failure["error"]["code"], failure["error"]["reason"]) == (
+            "recording_unreadable", "storage_failure",
+        )
+        assert [path.read_bytes() for path in source_files] == original
+
+
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):
     path = tmp_path / "proxy.sqlite"
     recorder = Recorder(path, capture="metadata",
