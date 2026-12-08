@@ -950,3 +950,75 @@ def test_cutoff_refuses_inconsistent_native_outcome(tmp_path, witnessed_behavior
     assert not result["ok"] and result["data"] is None
     assert result["error"]["code"] == "recording_unreadable"
     assert damaged.read_bytes() == original
+
+
+@pytest.fixture(scope="module")
+def unmeasured_cutoff_endpoints(tmp_path_factory):
+    recording = tmp_path_factory.mktemp("cutoff-endpoint-source") / "healthy.sqlite"
+    with _blocked_local_task() as (future, completed), BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("two waits") as execution:
+            with execution.operation("ordinary return"):
+                pass
+            for kind in ("deadline", "timeout"):
+                with execution.wait(kind) as wait:
+                    assert completed.wait(0.005) is False and future.running()
+                    wait.cutoff(kind, unfinished=True)
+    return recording
+
+
+@pytest.mark.parametrize(("mutation", "changed"), [
+    pytest.param("UPDATE operations SET status = 'returned' WHERE operation_id = :deadline_operation", 1,
+                 id="cutoff-status-relabelled"),
+    pytest.param("UPDATE events SET kind = 'function.returned' WHERE event_id = :deadline_event", 1,
+                 id="timeout-with-ordinary-endpoint"),
+    pytest.param("UPDATE events SET details_json = json_set(details_json, '$.operation_id', :timeout_operation) "
+                 "WHERE event_id = :deadline_event", 1, id="cutoff-names-another-operation"),
+    pytest.param("UPDATE events SET details_json = json_set(details_json, '$.operation_id', 'absent') "
+                 "WHERE event_id = :deadline_event", 1, id="cutoff-names-absent-operation"),
+    pytest.param("UPDATE events SET details_json = json_remove(details_json, '$.operation_id') "
+                 "WHERE event_id = :deadline_event", 1, id="cutoff-missing-operation-id"),
+    pytest.param("UPDATE operations SET end_event_id = CASE WHEN operation_id = :deadline_operation "
+                 "THEN :timeout_event ELSE :deadline_event END "
+                 "WHERE operation_id IN (:deadline_operation, :timeout_operation)", 2, id="swapped-cutoff-endpoints"),
+    pytest.param("UPDATE operations SET status = 'timeout', end_event_id = :deadline_event, "
+                 "ended_at = (SELECT observed_at FROM events WHERE event_id = :deadline_event), "
+                 "elapsed_ns = (SELECT monotonic_ns FROM events WHERE event_id = :deadline_event) "
+                 "- (SELECT monotonic_ns FROM events WHERE event_id = operations.start_event_id) "
+                 "WHERE status = 'returned'", 1, id="borrowed-endpoint-with-owner-still-linked"),
+])
+def test_unmeasured_cutoff_refuses_inconsistent_endpoint(tmp_path, unmeasured_cutoff_endpoints, mutation, changed):
+    assert inspect.runs(unmeasured_cutoff_endpoints)["error"]["code"] == "incompatible_profile"
+    damaged = tmp_path / "damaged.sqlite"
+    shutil.copyfile(unmeasured_cutoff_endpoints, damaged)
+    with closing(sqlite3.connect(damaged)) as editor:
+        assert editor.execute("SELECT count(*) FROM measurements").fetchone() == (0,)
+        (deadline_op, deadline_event), (timeout_op, timeout_event) = editor.execute(
+            "SELECT operation_id, end_event_id FROM operations WHERE status = 'timeout' ORDER BY rowid"
+        ).fetchall()
+        assert editor.execute(mutation, {
+            "deadline_operation": deadline_op, "deadline_event": deadline_event,
+            "timeout_operation": timeout_op, "timeout_event": timeout_event,
+        }).rowcount == changed
+        editor.commit()
+        assert editor.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    original = damaged.read_bytes()
+    result = inspect.runs(damaged)
+    assert (result["ok"], result["data"], result["error"]["code"]) == (False, None, "recording_unreadable")
+    assert damaged.read_bytes() == original
+
+
+def test_cutoff_endpoint_check_preserves_ordinary_return_and_open_wait(tmp_path):
+    recording = tmp_path / "ordinary-and-open.sqlite"
+    with BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("ordinary and open") as execution:
+            with execution.operation("ordinary return"):
+                pass
+            with execution.wait("before cutoff"):
+                with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                    assert reader.execute(
+                        "SELECT status, end_event_id IS NULL FROM operations ORDER BY rowid"
+                    ).fetchall() == [("returned", 0), ("running", 1)]
+                assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"
+    assert inspect.runs(recording)["error"]["code"] == "incompatible_profile"

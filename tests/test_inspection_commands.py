@@ -639,8 +639,6 @@ def test_directory_selects_v6_beside_valid_cutoff_exception_without_class(two_di
 def test_directory_refuses_invalid_cutoff_native_outcome(two_directory_cutoffs, live_wal, cutoff_event,
                                                       outcome, exception_type, close_state):
     directory, legacy, behavior = two_directory_cutoffs
-    cwd = directory.parent
-    destination = cwd / "refused.sqlite"
     with closing(sqlite3.connect(behavior)) as editor:
         editor.execute("PRAGMA foreign_keys=ON")
         if live_wal:
@@ -653,30 +651,66 @@ def test_directory_refuses_invalid_cutoff_native_outcome(two_directory_cutoffs, 
         )
         assert changed.rowcount == 1
         editor.commit()
-        assert editor.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
-        assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
-        sources = [legacy, behavior]
+        _assert_directory_refuses_cutoff(editor, directory, legacy, behavior, live_wal)
+
+
+def _assert_directory_refuses_cutoff(editor, directory, legacy, behavior, live_wal):
+    cwd = directory.parent
+    destination = cwd / "refused.sqlite"
+    assert editor.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+    assert editor.execute("PRAGMA foreign_key_check").fetchall() == []
+    sources = [legacy, behavior]
+    if live_wal:
+        wal = behavior.with_name(behavior.name + "-wal")
+        assert wal.stat().st_size > 0 and wal.stat().st_mtime_ns > legacy.stat().st_mtime_ns
+        sources.append(wal)
+    before = {path: path.read_bytes() for path in sources}
+    explicit = inspect.runs(behavior)
+    gate = _installed(cwd, "gate", directory)
+    snapshot = _installed(cwd, "snapshot", directory, destination)
+    check.equal((explicit["ok"], explicit["data"], explicit["error"]["code"]),
+                (False, None, "recording_unreadable"), msg=f"explicit: {explicit}")
+    selected = "Selected recording: " + json.dumps(str(behavior)) + "\n"
+    for result in (gate, snapshot):
+        envelope = json.loads(result.stdout)
+        data = envelope["data"]
+        summary = (result.args[1], result.returncode, result.stderr, (data or {}).get("status"))
+        check.equal((result.returncode, result.stderr), (3, selected), msg=str(summary))
+        check.equal((envelope["ok"], data is None, envelope["error"]),
+                    (False, True, explicit["error"]), msg=str(summary))
+    outputs = list(cwd.glob("refused.sqlite*")) + list(cwd.glob(".evidattice-snapshot-*"))
+    check.equal(outputs, [])
+    assert {path: path.read_bytes() for path in sources} == before
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize("change", [
+    pytest.param("UPDATE operations SET status='returned' WHERE end_event_id=:deadline", id="relabeled"),
+    pytest.param("UPDATE operations SET status='returned',native_outcome=NULL WHERE end_event_id=:deadline",
+                 id="relabeled-without-outcome"),
+    pytest.param("UPDATE events SET kind='function.exception' WHERE event_id=:deadline",
+                 id="timeout-operation-without-cutoff"),
+    pytest.param("UPDATE events SET details_json=json_set(details_json,'$.operation_id','unknown-wait') "
+                 "WHERE event_id=:deadline", id="cutoff-with-unrecorded-owner"),
+    pytest.param("UPDATE operations SET end_event_id=:timeout WHERE end_event_id=:deadline",
+                 id="borrowed-cutoff-endpoint"),
+])
+def test_directory_refuses_inconsistent_cutoff_operation_endpoint(two_directory_cutoffs, live_wal, change):
+    directory, legacy, behavior = two_directory_cutoffs
+    with closing(sqlite3.connect(behavior)) as editor:
+        editor.execute("PRAGMA foreign_keys=ON")
         if live_wal:
-            wal = behavior.with_name(behavior.name + "-wal")
-            assert wal.stat().st_size > 0 and wal.stat().st_mtime_ns > legacy.stat().st_mtime_ns
-            sources.append(wal)
-        before = {path: path.read_bytes() for path in sources}
-        explicit = inspect.runs(behavior)
-        gate = _installed(cwd, "gate", directory)
-        snapshot = _installed(cwd, "snapshot", directory, destination)
-        check.equal((explicit["ok"], explicit["data"], explicit["error"]["code"]),
-                    (False, None, "recording_unreadable"), msg=f"explicit: {explicit}")
-        selected = "Selected recording: " + json.dumps(str(behavior)) + "\n"
-        for result in (gate, snapshot):
-            envelope = json.loads(result.stdout)
-            data = envelope["data"]
-            summary = (result.args[1], result.returncode, result.stderr, (data or {}).get("status"))
-            check.equal((result.returncode, result.stderr), (3, selected), msg=str(summary))
-            check.equal((envelope["ok"], data is None, envelope["error"]),
-                        (False, True, explicit["error"]), msg=str(summary))
-        outputs = list(cwd.glob("refused.sqlite*")) + list(cwd.glob(".evidattice-snapshot-*"))
-        check.equal(outputs, [])
-        assert {path: path.read_bytes() for path in sources} == before
+            assert editor.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            editor.execute("PRAGMA wal_autocheckpoint=0")
+        endpoints = {kind.removeprefix("function."): event_id for kind, event_id in editor.execute(
+            "SELECT kind,event_id FROM events WHERE kind IN ('function.timeout','function.deadline')"
+        )}
+        assert endpoints.keys() == {"timeout", "deadline"}
+        assert editor.execute("SELECT count(*) FROM measurements WHERE censor_event_id=:deadline",
+                              endpoints).fetchone() == (0,)
+        assert editor.execute(change, endpoints).rowcount == 1
+        editor.commit()
+        _assert_directory_refuses_cutoff(editor, directory, legacy, behavior, live_wal)
 
 
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):

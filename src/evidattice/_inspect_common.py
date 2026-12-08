@@ -347,7 +347,7 @@ def _behavior_schema_objects():
 
 
 def _verify_cutoff_outcomes(connection):
-    # Both timeouts and deadlines use the timeout operation status. Some have no measurement.
+    # Endpoint verification has established the timeout status for function cutoffs.
     with closing(connection.execute("""
         SELECT 1
         FROM operations AS operation
@@ -366,36 +366,9 @@ def _verify_cutoff_outcomes(connection):
                                   "The behavior recording contains an inconsistent native cutoff outcome.")
 
 
-def _verify_measurement_cutoff(connection, measurement):
-    event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
-    if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
-            or source_id != measurement["source_id"] or measurement["grain"] != "execution"
-            or measurement["subject_id"] != measurement["execution_id"]):
-        raise ValueError("the measurement must reference its scoped cutoff witness")
-
-    with closing(connection.execute("""
-        SELECT cutoff.kind, cutoff.details_json AS cutoff_details, cutoff.monotonic_ns AS cutoff_ns,
-               started.details_json AS start_details, started.monotonic_ns AS start_ns,
-               operation.operation_id, operation.elapsed_ns
-        FROM events AS cutoff
-        JOIN operations AS operation ON operation.run_id = cutoff.run_id
-          AND operation.execution_id = cutoff.execution_id AND operation.end_event_id = cutoff.event_id
-          AND operation.operation_id = json_extract(cutoff.details_json, '$.operation_id')
-        JOIN events AS started ON started.run_id = operation.run_id
-          AND started.execution_id = operation.execution_id AND started.event_id = operation.start_event_id
-          AND started.source_id = cutoff.source_id
-        WHERE cutoff.run_id = ? AND cutoff.execution_id = ? AND cutoff.event_id = ? AND cutoff.source_id = ?
-          AND cutoff.family = 'function' AND cutoff.event_version = 1 AND cutoff.component = 'behavior'
-          AND cutoff.provenance = 'observed' AND cutoff.witness_class = 'app_reported'
-          AND started.kind = 'function.start' AND started.family = 'function' AND started.event_version = 1
-          AND started.component = cutoff.component AND started.provenance = cutoff.provenance
-          AND started.witness_class = cutoff.witness_class
-          AND operation.kind = 'function' AND operation.status = 'timeout'
-          AND operation.started_at = started.observed_at AND operation.ended_at = cutoff.observed_at
-        """, (measurement["run_id"], measurement["execution_id"], event_id, source_id))) as witnesses:
-        witness = witnesses.fetchone()
-    if witness is None or witness["kind"] not in CUTOFF_EVENT_KINDS.values():
-        raise ValueError("a duration bound requires a timeout or deadline witness")
+def _validate_cutoff_witness(witness):
+    if witness["operation_id"] is None or witness["start_details"] is None:
+        raise ValueError("the cutoff must be the terminal event of its scoped function operation")
 
     cutoff = parse_original_arguments(witness["cutoff_details"])
     started = parse_original_arguments(witness["start_details"])
@@ -410,6 +383,73 @@ def _verify_measurement_cutoff(connection, measurement):
         raise ValueError("the recorded wait must preserve its observed elapsed time")
 
 
+def _verify_cutoff_endpoints(connection, check_deadline):
+    kinds = tuple(CUTOFF_EVENT_KINDS.values())
+    error = "The behavior recording contains an inconsistent cutoff endpoint."
+    # Start with the events so a misleading operation status cannot hide a cutoff.
+    try:
+        with closing(connection.execute("""
+            SELECT cutoff.details_json AS cutoff_details, cutoff.monotonic_ns AS cutoff_ns,
+                   started.details_json AS start_details, started.monotonic_ns AS start_ns,
+                   operation.operation_id, operation.elapsed_ns
+            FROM events AS cutoff
+            LEFT JOIN operations AS operation ON operation.run_id = cutoff.run_id
+              AND operation.execution_id = cutoff.execution_id AND operation.end_event_id = cutoff.event_id
+              AND json_type(cutoff.details_json, '$.operation_id') IS 'text'
+              AND operation.operation_id = json_extract(cutoff.details_json, '$.operation_id')
+              AND operation.kind = 'function' AND operation.status = 'timeout'
+              AND operation.ended_at = cutoff.observed_at
+              AND cutoff.source_id = 'application' AND cutoff.family = 'function'
+              AND cutoff.event_version = 1 AND cutoff.component = 'behavior'
+              AND cutoff.provenance = 'observed' AND cutoff.witness_class = 'app_reported'
+            LEFT JOIN events AS started ON started.run_id = operation.run_id
+              AND started.execution_id = operation.execution_id AND started.event_id = operation.start_event_id
+              AND started.source_id = cutoff.source_id AND operation.started_at = started.observed_at
+              AND started.kind = 'function.start' AND started.family = 'function' AND started.event_version = 1
+              AND started.component = cutoff.component AND started.provenance = cutoff.provenance
+              AND started.witness_class = cutoff.witness_class
+            WHERE cutoff.kind IN (?, ?)
+            """, kinds)) as witnesses:
+            for witness in witnesses:
+                check_deadline()
+                _validate_cutoff_witness(witness)
+    except (ValueError, RecursionError) as cause:
+        check_deadline()
+        raise InspectionError("recording_unreadable", "storage_failure", error) from cause
+
+    # An operation can borrow a cutoff even while the cutoff still has its correct owner.
+    check_deadline()
+    with closing(connection.execute("""
+        SELECT 1
+        FROM operations AS operation
+        LEFT JOIN events AS terminal ON terminal.run_id = operation.run_id
+          AND terminal.execution_id = operation.execution_id AND terminal.event_id = operation.end_event_id
+        WHERE ((operation.kind = 'function' AND operation.status = 'timeout') OR terminal.kind IN (?, ?))
+          AND NOT (operation.kind = 'function' AND operation.status = 'timeout'
+                   AND (terminal.kind IS ? OR terminal.kind IS ?)
+                   AND json_extract(terminal.details_json, '$.operation_id') IS operation.operation_id)
+        LIMIT 1
+        """, (*kinds, *kinds))) as invalid:
+        if invalid.fetchone() is not None:
+            raise InspectionError("recording_unreadable", "storage_failure", error)
+
+
+def _verify_measurement_cutoff(connection, measurement):
+    event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
+    if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
+            or source_id != measurement["source_id"] or measurement["grain"] != "execution"
+            or measurement["subject_id"] != measurement["execution_id"]):
+        raise ValueError("the measurement must reference its scoped cutoff witness")
+
+    with closing(connection.execute(
+        "SELECT kind FROM events WHERE run_id = ? AND execution_id = ? AND event_id = ? AND source_id = ?",
+        (measurement["run_id"], measurement["execution_id"], event_id, source_id),
+    )) as events:
+        event = events.fetchone()
+    if event is None or event["kind"] not in CUTOFF_EVENT_KINDS.values():
+        raise ValueError("a duration bound requires a timeout or deadline witness")
+
+
 def _verify_behavior_measurements(connection, check_deadline):
     # Reuse definitions within this snapshot without retaining the whole inventory.
     @lru_cache(maxsize=16)
@@ -422,7 +462,6 @@ def _verify_behavior_measurements(connection, check_deadline):
             raise ValueError("measurement definition is unavailable")
         return validate_stored_definition(definition, censored=censored)
 
-    previous_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, PROJECTION_LIMIT)
     try:
         check_deadline()
         with closing(connection.execute("SELECT * FROM measurements")) as measurements:
@@ -436,8 +475,6 @@ def _verify_behavior_measurements(connection, check_deadline):
         check_deadline()
         raise InspectionError("recording_unreadable", "storage_failure",
                               "The behavior recording contains an invalid measurement or metric definition.") from error
-    finally:
-        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
 
 
 def _verify_behavior_schema(connection, check_deadline):
@@ -462,8 +499,13 @@ def _verify_behavior_schema(connection, check_deadline):
             raise InspectionError("recording_unreadable", "storage_failure",
                                   "The behavior recording contains broken references.")
     check_deadline()
-    _verify_cutoff_outcomes(connection)
-    _verify_behavior_measurements(connection, check_deadline)
+    previous_limit = connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, PROJECTION_LIMIT)
+    try:
+        _verify_cutoff_endpoints(connection, check_deadline)
+        _verify_cutoff_outcomes(connection)
+        _verify_behavior_measurements(connection, check_deadline)
+    finally:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
 
 
 def _verify_profile(connection, check_deadline):
