@@ -1176,14 +1176,18 @@ def stored_coverage_directory(tmp_path, monkeypatch):
                 return execution.observe_event(producer)
 
             input_receipt = emit("first-input", "affected", "seat")
+            emit("neighbor-input", "neighbor", "seat")
             now = end
             terminals = {name: emit(f"{name}-terminal", name) for name in scopes}
             late_receipt = emit("late-fixture")
-            for name, scope in scopes.items():
-                execution.complete_coverage(scope, witness=terminals[name])
+            execution.complete_coverage(scopes["affected"], witness=terminals["affected"])
+            execution.complete_coverage(
+                scopes["neighbor"], witness=terminals["neighbor"], reason="fixture completion incomplete",
+            )
     os.utime(recording, (300, 300))
     return directory, legacy, recording, {
         "affected": scopes["affected"].coverage_id,
+        "neighbor": scopes["neighbor"].coverage_id,
         "input_event": input_receipt.event_id,
         "late_event": late_receipt.event_id,
         "terminal": terminals["affected"].event_id,
@@ -1195,14 +1199,26 @@ def test_stored_coverage_valid_partial_neighbor_remains_profile_eligible(stored_
     directory, legacy, recording, _ = stored_coverage_directory
     cwd = directory.parent
     with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
-        assert reader.execute(
-            "SELECT json_extract(population_json,'$.name'),status,loss_count,reason FROM coverage ORDER BY 1"
-        ).fetchall() == [("affected", "complete", 0, None), ("neighbor", "partial", 0, "missing_inputs")]
+        outcomes = reader.execute(
+            "SELECT json_extract(c.population_json,'$.name'),c.status,c.loss_count,c.reason,c.terminal_barrier,"
+            "       c.expected_inputs_json,c.available_inputs_json,e.source_event_id,e.witness_class,"
+            "       e.provenance,e.observed_at=c.window_end "
+            "FROM coverage c JOIN events e ON (c.run_id,c.execution_id,c.completion_event_id)="
+            "(e.run_id,e.execution_id,e.event_id) ORDER BY 1"
+        ).fetchall()
+        assert outcomes == [
+            ("affected", "complete", 0, None, "sealed", '["seat"]', '["seat"]',
+             "affected-terminal", "boundary_adapter", "observed", 1),
+            ("neighbor", "partial", 0, "completion_reported_incomplete", "sealed", '["seat"]', '["seat"]',
+             "neighbor-terminal", "boundary_adapter", "observed", 1),
+        ]
     explicit_output = cwd / "explicit-v7-copy.sqlite"
     for result in (_installed(cwd, "gate", recording), _installed(cwd, "snapshot", recording, explicit_output)):
         assert (result.returncode, result.stderr) == (3, "")
-        assert json.loads(result.stdout)["error"]["code"] == "incompatible_profile"
-    assert not explicit_output.exists()
+        refused = json.loads(result.stdout)
+        assert (refused["ok"], refused["data"]) == (False, None)
+        assert (refused["error"]["code"], refused["error"]["reason"]) == ("incompatible_profile", "behavior_recording")
+    assert not list(cwd.glob(f"{explicit_output.name}*"))
     selected_legacy = "Selected recording: " + json.dumps(str(legacy)) + "\n"
     gate = _installed(cwd, "gate", directory)
     assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, selected_legacy, "pass")
@@ -1228,6 +1244,9 @@ def test_stored_coverage_valid_partial_neighbor_remains_profile_eligible(stored_
                  id="neighbor-terminal"),
     pytest.param("UPDATE events SET provenance='declared',witness_class='app_reported' WHERE event_id=:terminal",
                  id="application-terminal"),
+    pytest.param("UPDATE coverage SET status='complete' WHERE coverage_id=:neighbor", id="explicit-incomplete-reason"),
+    pytest.param("UPDATE coverage SET terminal_barrier=NULL WHERE coverage_id=:affected", id="null-terminal-barrier"),
+    pytest.param("UPDATE coverage SET terminal_barrier='' WHERE coverage_id=:affected", id="empty-terminal-barrier"),
 ])
 def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage_directory, live_wal, change):
     directory, legacy, recording, identifiers = stored_coverage_directory
@@ -1236,8 +1255,8 @@ def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage
     def semantic_rows(connection):
         return (
             connection.execute(
-                "SELECT coverage_id,status,loss_count,sampling_json,available_inputs_json,completion_event_id "
-                "FROM coverage ORDER BY coverage_id"
+                "SELECT coverage_id,status,loss_count,sampling_json,available_inputs_json,completion_event_id,"
+                "       reason,terminal_barrier FROM coverage ORDER BY coverage_id"
             ).fetchall(),
             connection.execute(
                 "SELECT event_id,provenance,witness_class,details_json FROM events ORDER BY event_id"

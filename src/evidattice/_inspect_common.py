@@ -489,6 +489,9 @@ def _stored_coverage_slots(encoded):
 
 
 def _verify_complete_coverage_claim(connection, row, check_deadline):
+    if row["reason"] is not None:
+        raise ValueError("complete coverage cannot retain an incomplete reason")
+    validate_control(row["terminal_barrier"], "terminal barrier", nonempty=True)
     available = _stored_coverage_slots(row["available_inputs_json"])
     sampling = parse_original_arguments(row["sampling_json"])
     if (row["loss_count"] != 0 or type(sampling) is not dict or sampling.get("sampled", False) is not False
