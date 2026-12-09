@@ -1,5 +1,5 @@
 """Single-owner SQLite persistence and bounded, mode-aware finalization."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from importlib.resources import files
 import json
 import logging
@@ -28,10 +28,18 @@ def read_schema(name):
     return resource.read_text(encoding="utf-8")
 
 
-def connect(path, *, readonly=False, timeout):
+def connect(path, *, readonly=False, timeout, check_same_thread=True):
     uri = Path(path).absolute().as_uri() + ("?mode=ro" if readonly else "?mode=rw")
     return sqlite3.connect(uri, uri=True, timeout=timeout,
-                           isolation_level=None, check_same_thread=True)
+                           isolation_level=None, check_same_thread=check_same_thread)
+
+
+@contextmanager
+def immediate_transaction(connection):
+    """Commit one complete write or roll it back on any failure."""
+    connection.execute("BEGIN IMMEDIATE")
+    with connection:
+        yield connection
 
 
 def insert_row(connection, table, row, *, conflict=None):

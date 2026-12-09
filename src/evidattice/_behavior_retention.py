@@ -328,6 +328,15 @@ class BehaviorRetention:
         status: FieldStatus = "present", selector: str | None = None, dispositions: dict | None = None,
     ) -> str:
         """Insert one retained or unavailable field and return its artifact reference."""
+        row = self.prepare_artifact(scope, field, value, status=status, selector=selector, dispositions=dispositions)
+        insert_row(connection, "artifacts", row)
+        return row["artifact_id"]
+
+    def prepare_artifact(
+        self, scope: dict[str, str], field: str, value=MISSING, *,
+        status: FieldStatus = "present", selector: str | None = None, dispositions: dict | None = None,
+    ) -> dict:
+        """Prepare only retained fields and their storage metadata."""
         retained, fields = self._retain(field, value, status=status, selector=selector)
         if dispositions is not None:
             dispositions.update(fields)
@@ -336,12 +345,11 @@ class BehaviorRetention:
         data = b"" if body is None else body.encode("utf-8")
         statuses = {detail["status"] for detail in fields.values()}
         redacted = "redacted" in statuses or any(detail["reason"] == "member_not_allowed" for detail in fields.values())
-        insert_row(connection, "artifacts", {
+        return {
             **scope, "artifact_id": artifact_id, "media_type": "application/json",
             "representation": "behavior-json/1", "policy_id": self.policy_id,
             "body_text": body, "stored_bytes": len(data),
             "stored_sha256": None if body is None else sha256(data).hexdigest(),
             "redacted": int(redacted), "truncated": int("truncated" in statuses),
             "omitted_reason": fields[""]["reason"] if body is None else None,
-        })
-        return artifact_id
+        }

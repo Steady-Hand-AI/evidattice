@@ -46,6 +46,16 @@ _NO_SCOPE = object()
 _logger = logging.getLogger(__name__)
 
 
+def _ordinary_capacity_reason(*, items: int, item_limit: int, used_bytes: int,
+                              byte_limit: int) -> Literal["queue_items", "queue_bytes"] | None:
+    """Check proposed ordinary charge, including work held through commit."""
+    if items > item_limit:
+        return "queue_items"
+    if used_bytes > byte_limit:
+        return "queue_bytes"
+    return None
+
+
 class _IdentityReadScope:
     """One caller-owned lazy reader; each lookup is a fresh autocommit statement."""
     def __init__(self, recorder):
@@ -496,9 +506,10 @@ class Recorder:
             raise InvalidInput("operation metadata cannot fit its terminal reservation")
 
     def _has_capacity(self, bundle):
-        ordinary = self._ordinary_bytes + bundle.ordinary_charge <= self._limits["ordinary_bytes"]
-        if not bundle.terminal:
-            ordinary = ordinary and self._ordinary_slots < self._limits["ordinary_items"]
+        ordinary = _ordinary_capacity_reason(
+            items=0 if bundle.terminal else self._ordinary_slots + 1, item_limit=self._limits["ordinary_items"],
+            used_bytes=self._ordinary_bytes + bundle.ordinary_charge, byte_limit=self._limits["ordinary_bytes"],
+        ) is None
         if bundle.ticket is not None and not bundle.terminal:
             return ordinary and self._completion_slots < self._limits["completion_items"] and (
                 self._completion_bytes + RESERVATION_BYTES <= self._limits["completion_bytes"])

@@ -89,13 +89,13 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 64)
+        self.assertEqual(len(wheel_members), 65)
         self.assertIn("evidattice/behavior.py", wheel_members)
         self.assertIn("evidattice/py.typed", wheel_members)
         self.assertIn("evidattice/schema_behavior.sql", wheel_members)
         sdist_members = {entry["path"] for entry in result["sdist"]["members"]}
         self.assertGreater(len(sdist_members), 140)
-        for name in ("_behavior_authority.py", "_behavior_coverage.py", "_behavior_retention.py",
+        for name in ("_behavior_authority.py", "_behavior_coverage.py", "_behavior_retention.py", "_behavior_writer.py",
                      "_metric_admissibility.py", "stage1_vocabulary.json"):
             with self.subTest(name=name):
                 self.assertIn(f"evidattice/{name}", wheel_members)

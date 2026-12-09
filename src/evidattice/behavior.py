@@ -5,14 +5,15 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 import os
 from pathlib import Path
 import sqlite3
 import stat
-from threading import current_thread
+from threading import Lock
 import time
 from types import TracebackType
-from typing import Literal, get_args
+from typing import Literal, get_args, overload
 from uuid import uuid4
 
 from ._behavior_authority import (
@@ -26,6 +27,7 @@ from ._behavior_coverage import (
     BehaviorCoverage,
     close_coverage,
     coverage_family,
+    coverage_id,
     coverage_json,
     receipt_scope,
     record_arrival,
@@ -45,13 +47,14 @@ from ._behavior_values import (
     record_censored_duration,
     record_measurement,
 )
-from ._storage import connect, finalize_connection, insert_row, read_schema, verify_portable
+from ._behavior_writer import BehaviorSubmission, _BehaviorWriter
+from ._storage import connect, finalize_connection, immediate_transaction, insert_row, read_schema, verify_portable
 from ._types import RecorderError, _JSONValue
 from ._values import MISSING, _Missing, canonical_bytes, json_text, parse_original_arguments, validate_control
 
 __all__ = [
     "BehaviorCoverage", "BehaviorEvent", "BehaviorObject", "BehaviorObservation", "BehaviorProducer",
-    "BehaviorRecorder",
+    "BehaviorRecorder", "BehaviorSubmission",
 ]
 
 EventRelation = Literal["parent", "retry", "message", "causal"]
@@ -78,6 +81,7 @@ class BehaviorObject:
 
     object_id: str
     _run_id: str
+
 
 _SIDECARS = ("-wal", "-shm", "-journal")
 _PROFILE_REQUIREMENTS = "Behavior recording requires SQLite 3.35 or later with JSON1, foreign keys and local WAL."
@@ -124,7 +128,7 @@ def _close_connection(connection: sqlite3.Connection) -> str | None:
 
 
 class BehaviorRecorder:
-    """Synchronously record behavior owned by one process and thread.
+    """Record behavior from scenarios in threads in the creating process.
 
     Supply a new recording file path in an existing directory. Use
     :meth:`scenario` to scope operations and explicit measurements. Configure
@@ -136,6 +140,8 @@ class BehaviorRecorder:
     A member grant supersedes a whole-field grant for that field. A pointer to
     a container selects its subtree, while a pointer to a leaf keeps the path
     needed to reach it.
+    Source events share a bounded queue. Use defer=True to receive an admission
+    receipt without waiting for SQLite. Limits include work through commit.
     A context manager closes the recording, or call :meth:`close` explicitly.
     """
 
@@ -153,6 +159,8 @@ class BehaviorRecorder:
         producers: Iterable[BehaviorProducer] = (),
         allow_members: Mapping[str, Iterable[str]] | None = None,
         allow_values: Mapping[str, Iterable[str]] | None = None,
+        max_pending_items: int = 64,
+        max_pending_bytes: int = 4 * 1024 * 1024,
     ) -> None:
         self._retention = BehaviorRetention(
             tier, allow_fields, max_field_bytes, deny_values=deny_values,
@@ -167,11 +175,22 @@ class BehaviorRecorder:
 
         self._path = _recording_file(path)
         self._run_id = uuid4().hex
-        self._owner = (os.getpid(), current_thread())
+        self._pid = os.getpid()
+        self._state_lock = Lock()
+        self._write_lock = Lock()
+        self._close_lock = Lock()
         self._executions: set[str] = set()
-        self._capture_failed = False
+        self._closing = False
         self._close_error: str | None = None
-        self._connection: sqlite3.Connection | None = self._initialize(project_id, suite_id, build_id)
+        self._writer = _BehaviorWriter[BehaviorEvent](max_pending_items, max_pending_bytes)
+        connection = self._initialize(project_id, suite_id, build_id)
+        self._connection: sqlite3.Connection | None = connection
+        try:
+            self._writer.start()
+        except BaseException:
+            _close_connection(connection)
+            self._connection = None
+            raise
 
     def _initialize(self, project_id: str, suite_id: str, build_id: str) -> sqlite3.Connection:
         # Keep SQLite's main and sidecar paths independent of a directory alias.
@@ -190,7 +209,7 @@ class BehaviorRecorder:
                     or not _matches_reservation(self._path, reserved)
                     or _sidecars_exist(storage_path)):
                 raise FileExistsError("The behavior recording reservation changed during initialization.")
-            connection = connect(storage_path, timeout=1.0)
+            connection = connect(storage_path, timeout=1.0, check_same_thread=False)
             if connection.execute("SELECT json_valid('{}')").fetchone() != (1,):
                 raise RecorderError(_PROFILE_REQUIREMENTS)
             if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
@@ -210,6 +229,7 @@ class BehaviorRecorder:
                     }
                     for producer in self._producers
                 ]
+            self._policy = policy
             insert_row(connection, "runs", {
                 "run_id": self._run_id, "project_id": project_id, "suite_id": suite_id,
                 "build_id": build_id, "started_at": _now(), "policy_json": json_text(policy),
@@ -241,8 +261,8 @@ class BehaviorRecorder:
                 raise
 
     def _require_owner(self) -> None:
-        if self._owner != (os.getpid(), current_thread()):
-            raise RuntimeError("Use the behavior recorder from its creating process and thread.")
+        if self._pid != os.getpid():
+            raise RuntimeError("Use the behavior recorder from its creating process.")
 
     def _require_connection(self) -> sqlite3.Connection:
         self._require_owner()
@@ -251,15 +271,22 @@ class BehaviorRecorder:
         return self._connection
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
-        connection = self._require_connection()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            with connection:
-                yield connection
-        except sqlite3.Error:
-            self._capture_failed = True
-            raise
+    def _write(self, *, report_storage_loss: bool = True) -> Iterator[sqlite3.Connection]:
+        self._require_owner()
+        with self._write_lock:
+            try:
+                with immediate_transaction(self._require_connection()) as connection:
+                    yield connection
+            except sqlite3.Error:
+                if report_storage_loss:
+                    self._writer.note_storage_failure()
+                raise
+
+    @property
+    def loss_counts(self) -> dict[str, int]:
+        """Return a snapshot of overload and writer failures in this run."""
+        self._require_owner()
+        return self._writer.loss_counts
 
     @contextmanager
     def scenario(
@@ -270,6 +297,7 @@ class BehaviorRecorder:
         conditions: _JSONValue = None,
     ) -> Iterator["_Scenario"]:
         """Scope operations, measurements and explicit relationships to one execution."""
+        self._require_owner()
         self._retention.control(id, "scenario id", nonempty=True)
         self._retention.control(version, "scenario version", nonempty=True)
         retained_conditions = self._retention.conditions({} if conditions is None else conditions)
@@ -277,33 +305,41 @@ class BehaviorRecorder:
         if len(encoded_conditions.encode("utf-8")) > 65_536:
             raise ValueError("scenario conditions exceed 65536 encoded bytes")
         execution_id = uuid4().hex
-        with self._write() as connection:
-            insert_row(connection, "scenario_executions", {
-                "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
-                "scenario_version": version, "started_at": _now(),
-                "conditions_json": encoded_conditions,
-            })
-        self._executions.add(execution_id)
-
-        outcome = "returned"
+        execution = _Scenario(self, execution_id, id, version)
+        with self._state_lock:
+            if self._closing:
+                raise RuntimeError("The behavior recorder is closed.")
+            self._executions.add(execution_id)
         try:
-            yield _Scenario(self, execution_id, id, version)
-        except BaseException:
-            outcome = "exception"
-            raise
-        finally:
-            self._executions.remove(execution_id)
+            with self._write() as connection:
+                insert_row(connection, "scenario_executions", {
+                    "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
+                    "scenario_version": version, "started_at": _now(),
+                    "conditions_json": encoded_conditions,
+                })
+            outcome = "returned"
             try:
-                with self._write() as connection:
-                    connection.execute(
-                        "UPDATE scenario_executions SET ended_at=?, native_outcome=? "
-                        "WHERE run_id=? AND execution_id=?",
-                        (_now(), outcome, self._run_id, execution_id),
-                    )
-            except Exception:
-                self._capture_failed = True
-                if outcome == "returned":
-                    raise
+                yield execution
+            except BaseException:
+                outcome = "exception"
+                raise
+            finally:
+                with self._state_lock:
+                    execution._accepting = False
+                self._writer.wait_scope(execution_id)
+                try:
+                    with self._write() as connection:
+                        connection.execute(
+                            "UPDATE scenario_executions SET ended_at=?, native_outcome=? "
+                            "WHERE run_id=? AND execution_id=?",
+                            (_now(), outcome, self._run_id, execution_id),
+                        )
+                except sqlite3.Error:
+                    # The scenario row stays unfinished and the loss was counted.
+                    pass
+        finally:
+            with self._state_lock:
+                self._executions.remove(execution_id)
 
     def _destination_error(self) -> str | None:
         paths = (self._path, self._storage_path)
@@ -316,52 +352,70 @@ class BehaviorRecorder:
     def close(self) -> None:
         """Close and verify a single-file recording after all scopes have exited."""
         self._require_owner()
-        if self._executions:
-            raise RuntimeError("Exit all behavior scenarios before closing the recording.")
-        if self._connection is not None:
-            connection = self._connection
-            try:
-                if not _matches_reservation(self._storage_path, self._reservation):
-                    self._close_error = "destination_changed"
-                    raise RuntimeError("The behavior recording destination changed before close.")
-                with self._write() as writer:
-                    running = writer.execute(
-                        "UPDATE operations SET status='incomplete' WHERE run_id=? AND status='running'",
-                        (self._run_id,),
-                    ).rowcount
-                    unfinished = writer.execute(
-                        "SELECT 1 FROM scenario_executions WHERE run_id=? AND ended_at IS NULL "
-                        "UNION ALL SELECT 1 FROM operations "
-                        "WHERE run_id=? AND status='timeout' AND native_outcome IS NULL LIMIT 1",
-                        (self._run_id, self._run_id),
-                    ).fetchone()
-                    close_state = "incomplete" if self._capture_failed or running or unfinished else "clean"
-                    writer.execute(
-                        "UPDATE runs SET ended_at=?, close_state=? WHERE run_id=?",
-                        (_now(), close_state, self._run_id),
-                    )
-                deadline = time.monotonic() + 5.0
-                self._close_error = finalize_connection(connection, deadline=deadline, busy_timeout_ms=1000)
-            except BaseException:
+        with self._close_lock:
+            with self._state_lock:
+                if self._executions:
+                    raise RuntimeError("Exit all behavior scenarios before closing the recording.")
+                self._closing = True
+            if self._connection is not None:
+                self._writer.stop()
+                with self._write_lock:
+                    self._finalize()
+            if self._close_error is not None:
+                raise RuntimeError(f"The behavior recording could not be closed portably ({self._close_error}).")
+
+    def _verify_portable(self, deadline: float) -> str | None:
+        return self._destination_error() or verify_portable(
+            self._storage_path, deadline=deadline,
+            expected_header=(0x46524248, 7), expected_run_id=self._run_id,
+        ) or self._destination_error()
+
+    def _finalize(self) -> None:
+        connection = self._require_connection()
+        deadline = time.monotonic() + 5.0
+        try:
+            if not all(_matches_reservation(path, self._reservation) for path in (self._path, self._storage_path)):
+                self._close_error = "destination_changed"
+                return
+            ready = self._prepare_close(connection)
+            self._close_error = finalize_connection(connection, deadline=deadline, busy_timeout_ms=1000)
+            if self._close_error is None and ready:
+                self._close_error = self._verify_portable(deadline)
                 if self._close_error is None:
-                    self._close_error = "storage_error"
-                raise
-            finally:
-                self._connection = None
-                close_error = _close_connection(connection)
-                if self._close_error is None:
-                    self._close_error = close_error
+                    # Publish clean only after the WAL is gone and the main file can reopen alone.
+                    with immediate_transaction(connection):
+                        connection.execute("UPDATE runs SET close_state='clean' WHERE run_id=?", (self._run_id,))
+        except BaseException:
             if self._close_error is None:
-                self._close_error = (
-                    self._destination_error()
-                    or verify_portable(
-                        self._storage_path, deadline=deadline,
-                        expected_header=(0x46524248, 7), expected_run_id=self._run_id,
-                    )
-                    or self._destination_error()
-                )
-        if self._close_error is not None:
-            raise RuntimeError(f"The behavior recording could not be closed portably ({self._close_error}).")
+                self._close_error = "storage_error"
+            raise
+        finally:
+            self._connection = None
+            close_error = _close_connection(connection)
+            if self._close_error is None:
+                self._close_error = close_error
+        if self._close_error is None:
+            self._close_error = self._verify_portable(deadline)
+
+    def _prepare_close(self, connection: sqlite3.Connection) -> bool:
+        losses = self.loss_counts
+        policy = {**self._policy, "capture_loss": losses}
+        with immediate_transaction(connection):
+            running = connection.execute(
+                "UPDATE operations SET status='incomplete' WHERE run_id=? AND status='running'",
+                (self._run_id,),
+            ).rowcount
+            unfinished = connection.execute(
+                "SELECT 1 FROM scenario_executions WHERE run_id=? AND ended_at IS NULL "
+                "UNION ALL SELECT 1 FROM operations "
+                "WHERE run_id=? AND status='timeout' AND native_outcome IS NULL LIMIT 1",
+                (self._run_id, self._run_id),
+            ).fetchone()
+            connection.execute(
+                "UPDATE runs SET ended_at=?, close_state='incomplete', policy_json=? WHERE run_id=?",
+                (_now(), json_text(policy), self._run_id),
+            )
+        return not (losses or running or unfinished)
 
 
 class _Scenario:
@@ -372,6 +426,7 @@ class _Scenario:
         self._execution_id = execution_id
         self._scenario_id = scenario_id
         self._scenario_version = scenario_version
+        self._accepting = True
 
     @property
     def execution_id(self) -> str:
@@ -380,11 +435,16 @@ class _Scenario:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        self._recorder._require_owner()
-        if self._execution_id not in self._recorder._executions:
-            raise RuntimeError("Record behavior inside its scenario context.")
+        self._require_active()
         with self._recorder._write() as connection:
+            self._require_active()
             yield connection
+
+    def _require_active(self) -> None:
+        self._recorder._require_owner()
+        with self._recorder._state_lock:
+            if not self._accepting:
+                raise RuntimeError("Record behavior inside its scenario context.")
 
     def _scope(self) -> dict[str, str]:
         return {"run_id": self._recorder._run_id, "execution_id": self._execution_id}
@@ -400,15 +460,31 @@ class _Scenario:
             raise ValueError("an object handle must belong to this recording run")
         return item.object_id
 
+    @overload
     def business_event(
         self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
         payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
-    ) -> BehaviorEvent:
+        defer: Literal[False] = False,
+    ) -> BehaviorEvent: ...
+
+    @overload
+    def business_event(
+        self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
+        defer: Literal[True],
+    ) -> BehaviorSubmission[BehaviorEvent]: ...
+
+    def business_event(
+        self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
+        defer: bool = False,
+    ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
         """Record an application-reported occurrence when no producers are configured.
 
         Repeating the same source occurrence in this execution returns its
         existing handle when the retained fact is unchanged. With configured
         producers, use submit_event or observe_event with the authorized capability.
+        Pass defer=True for a receipt that distinguishes admission from commit.
         """
         if self._recorder._producers:
             raise ValueError("this source requires its configured producer capability")
@@ -420,30 +496,53 @@ class _Scenario:
         return self._record_source_event(
             source_id, "business", kind, version, component, "declared", "app_reported",
             BehaviorObservation(source_event_id, payload=payload, source_metadata=source_metadata),
+            defer=defer,
         )
 
     def _require_producer(self, producer: BehaviorProducer) -> None:
-        self._recorder._require_owner()
-        if self._execution_id not in self._recorder._executions:
-            raise RuntimeError("Record behavior inside its scenario context.")
+        self._require_active()
         if not any(candidate is producer for candidate in self._recorder._producers):
             raise ValueError("the producer capability is not registered for this recording")
         if producer.scenario_id != self._scenario_id or producer.scenario_version not in (None, self._scenario_version):
             raise ValueError("the producer capability is not authorized for this scenario")
 
+    @overload
     def submit_event(
         self, producer: BehaviorProducer, *, source_event_id: str,
         payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
-    ) -> BehaviorEvent:
+        defer: Literal[False] = False,
+    ) -> BehaviorEvent: ...
+
+    @overload
+    def submit_event(
+        self, producer: BehaviorProducer, *, source_event_id: str,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
+        defer: Literal[True],
+    ) -> BehaviorSubmission[BehaviorEvent]: ...
+
+    def submit_event(
+        self, producer: BehaviorProducer, *, source_event_id: str,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
+        defer: bool = False,
+    ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
         """Record a configured report, declaration or import with its source occurrence."""
         self._require_producer(producer)
         if producer.mode == "observe":
             raise ValueError("observed occurrences must come from the configured observer")
         return self._record_producer_event(
             producer, BehaviorObservation(source_event_id, payload=payload, source_metadata=source_metadata),
+            defer=defer,
         )
 
-    def observe_event(self, producer: BehaviorProducer) -> BehaviorEvent:
+    @overload
+    def observe_event(self, producer: BehaviorProducer, *, defer: Literal[False] = False) -> BehaviorEvent: ...
+
+    @overload
+    def observe_event(self, producer: BehaviorProducer, *, defer: Literal[True]) -> BehaviorSubmission[BehaviorEvent]: ...
+
+    def observe_event(
+        self, producer: BehaviorProducer, *, defer: bool = False,
+    ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
         """Record the occurrence returned by the setup-owned source observer."""
         self._require_producer(producer)
         if producer.mode != "observe" or producer.observer is None:
@@ -454,19 +553,26 @@ class _Scenario:
             observation = None
         if type(observation) is not BehaviorObservation:
             raise RecorderError("The configured observer did not return a valid source observation.")
-        return self._record_producer_event(producer, observation)
+        return self._record_producer_event(producer, observation, defer=defer)
 
-    def _record_producer_event(self, producer: BehaviorProducer, observation: BehaviorObservation) -> BehaviorEvent:
+    def _record_producer_event(
+        self, producer: BehaviorProducer, observation: BehaviorObservation, *, defer: bool,
+    ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
         provenance, witness_class = _PRODUCER_WITNESS[producer.mode]
         return self._record_source_event(
             producer.source_id, producer.family, producer.kind, producer.version, producer.component,
-            provenance, witness_class, observation, producer_id=producer.producer_id,
+            provenance, witness_class, observation, producer_id=producer.producer_id, defer=defer,
         )
 
     def _record_source_event(
         self, source_id: str, family: str, kind: str, version: int, component: str,
-        provenance: str, witness_class: str, observation: BehaviorObservation, *, producer_id: str | None = None,
-    ) -> BehaviorEvent:
+        provenance: str, witness_class: str, observation: BehaviorObservation, *, defer: bool,
+        producer_id: str | None = None,
+    ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
+        self._require_active()
+        if type(defer) is not bool:
+            raise ValueError("defer must be a boolean")
+        observed_at, observed_ns = _now(), time.monotonic_ns()
         policy = self._recorder._retention
         policy.control(observation.source_event_id, "source occurrence ID", nonempty=True)
         details = {}
@@ -476,31 +582,49 @@ class _Scenario:
             metadata, dispositions = policy.mapping("source_metadata", observation.source_metadata)
             details.update(metadata=metadata, retention=dispositions)
         scope = self._scope()
-        scope_key = (scope["run_id"], scope["execution_id"])
-        with self._write() as connection:
-            coverage_receipt = None
-            if observation.coverage is not None:
-                coverage_receipt = self._coverage_receipt(
-                    connection, observation.coverage, source_id=source_id, family=family, input_id=observation.input_id,
-                    loss_count=observation.loss_count, sampled=observation.sampled,
-                )
-                details["coverage"] = coverage_receipt
-            elif (observation.input_id is not None or observation.sampled is not False
-                  or type(observation.loss_count) is not int or observation.loss_count != 0):
-                raise ValueError("a coverage receipt requires a coverage handle")
+        if observation.coverage is not None:
+            details["coverage"] = self._prepare_coverage_receipt(scope, observation)
+        elif (observation.input_id is not None or observation.sampled is not False
+              or type(observation.loss_count) is not int or observation.loss_count != 0):
+            raise ValueError("a coverage receipt requires a coverage handle")
+        artifact = None
+        if observation.payload is not MISSING:
+            payload_fields = {}
+            artifact = policy.prepare_artifact(scope, "payload", observation.payload, dispositions=payload_fields)
+            if payload_fields:
+                details["payload_retention"] = payload_fields
+        row = {
+            **scope, "event_id": uuid4().hex, "family": family, "kind": kind,
+            "event_version": version, "source_id": source_id, "source_event_id": observation.source_event_id,
+            "component": component, "provenance": provenance, "witness_class": witness_class,
+            "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": observed_ns,
+            "payload_ref": None if artifact is None else artifact["artifact_id"], "details_json": json_text(details),
+        }
+        size = len(json_text((row, artifact)).encode("utf-8"))
+        recorder = self._recorder
+        with recorder._state_lock:
+            if not self._accepting:
+                raise RuntimeError("Record behavior inside its scenario context.")
+            submission = recorder._writer.admit(self._execution_id, size, partial(self._persist_source_event, row, artifact))
+        return submission if defer else submission.result()
 
-            payload_ref = None
-            if observation.payload is not MISSING:
-                payload_fields = {}
-                payload_ref = policy.artifact(connection, scope, "payload", observation.payload, dispositions=payload_fields)
-                if payload_fields:
-                    details["payload_retention"] = payload_fields
-            identity = (family, kind, version, component, provenance, witness_class)
+    def _persist_source_event(self, row: dict, artifact: dict | None) -> BehaviorEvent:
+        scope_key = (row["run_id"], row["execution_id"])
+        details = parse_original_arguments(row["details_json"])
+        coverage_receipt = details.get("coverage")
+        identity = tuple(row[name] for name in ("family", "kind", "event_version", "component", "provenance", "witness_class"))
+        event_id, payload_ref = row["event_id"], row["payload_ref"]
+        with self._recorder._write(report_storage_loss=False) as connection:
+            if coverage_receipt is not None:
+                coverage = BehaviorCoverage(coverage_receipt["coverage_id"], *scope_key)
+                receipt_scope(connection, self._scope(), coverage, row["source_id"], row["family"])
+            if artifact is not None:
+                insert_row(connection, "artifacts", artifact)
             existing = connection.execute(
                 "SELECT event_id, payload_ref, family, kind, event_version, component, provenance, witness_class, "
                 "details_json FROM events "
                 "WHERE run_id=? AND execution_id=? AND source_id=? AND source_event_id=?",
-                (*scope_key, source_id, observation.source_event_id),
+                (*scope_key, row["source_id"], row["source_event_id"]),
             ).fetchone()
             if existing is not None:
                 stored = parse_original_arguments(existing[-1])
@@ -508,7 +632,6 @@ class _Scenario:
                 source_details = {field: stored[field] for field in source_fields if field in stored}
                 if existing[2:-1] != identity or canonical_bytes(source_details) != canonical_bytes(details):
                     raise ValueError("the source occurrence is already recorded with different metadata")
-            if existing is not None:
                 event_id, previous_payload = existing[:2]
                 if (payload_ref is None) != (previous_payload is None):
                     raise ValueError("the source occurrence is already recorded with a different payload")
@@ -526,17 +649,9 @@ class _Scenario:
                         (*scope_key, payload_ref),
                     )
             else:
-                event_id = uuid4().hex
-                observed_at = _now()
-                insert_row(connection, "events", {
-                    **scope, "event_id": event_id, "family": family, "kind": kind,
-                    "event_version": version, "source_id": source_id, "source_event_id": observation.source_event_id,
-                    "component": component, "provenance": provenance, "witness_class": witness_class,
-                    "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
-                    "payload_ref": payload_ref, "details_json": json_text(details),
-                })
+                insert_row(connection, "events", row)
                 if coverage_receipt is not None:
-                    self._record_coverage_arrival(connection, coverage_receipt, observed_at)
+                    self._record_coverage_arrival(connection, coverage_receipt, row["observed_at"])
         return BehaviorEvent(event_id, *scope_key)
 
     def record_object(self, object_type: str) -> BehaviorObject:
@@ -853,19 +968,19 @@ class _Scenario:
             close_coverage(connection, self._scope(), coverage, witness_id,
                            loss_count=loss_count, sampled=sampled, reason=reason)
 
-    def _coverage_receipt(
+    def _prepare_coverage_receipt(
         self,
-        connection: sqlite3.Connection,
-        coverage: BehaviorCoverage,
-        *,
-        source_id: str,
-        family: str,
-        input_id: str | None,
-        loss_count: int = 0,
-        sampled: bool = False,
+        scope: dict[str, str],
+        observation: BehaviorObservation,
     ) -> dict[str, str | int | bool | None]:
-        identifier = receipt_scope(connection, self._scope(), coverage, source_id, family)
-        input_id = self._recorder._retention.control(input_id, "coverage input ID", nullable=True, nonempty=True)
+        coverage = observation.coverage
+        if coverage is None:
+            raise ValueError("a coverage receipt requires a coverage handle")
+        identifier = validate_control(coverage_id(coverage, scope), "coverage ID", nonempty=True)
+        input_id = self._recorder._retention.control(
+            observation.input_id, "coverage input ID", nullable=True, nonempty=True,
+        )
+        loss_count, sampled = observation.loss_count, observation.sampled
         validate_coverage_limits(loss_count, sampled)
         if input_id is None:
             return {"coverage_id": identifier, "input_id": None, "loss_count": loss_count, "sampled": sampled}
@@ -909,15 +1024,18 @@ class _Scenario:
     @contextmanager
     def _operation(self, name: str) -> Iterator[_Wait]:
         self._recorder._retention.control(name, "operation name", nonempty=True)
-        operation_id = uuid4().hex
+        operation_id: str | None = uuid4().hex
         started_at, started_ns = _now(), time.monotonic_ns()
-        with self._write() as connection:
-            start = self._event(connection, "function.start", operation_id, name, started_at, started_ns)
-            insert_row(connection, "operations", {
-                "run_id": self._recorder._run_id, "execution_id": self._execution_id,
-                "operation_id": operation_id, "kind": "function", "start_event_id": start,
-                "started_at": started_at,
-            })
+        try:
+            with self._write() as connection:
+                start = self._event(connection, "function.start", operation_id, name, started_at, started_ns)
+                insert_row(connection, "operations", {
+                    "run_id": self._recorder._run_id, "execution_id": self._execution_id,
+                    "operation_id": operation_id, "kind": "function", "start_event_id": start,
+                    "started_at": started_at,
+                })
+        except sqlite3.Error:
+            operation_id = None
 
         wait = _Wait(self, operation_id, name, started_ns)
         native_error: BaseException | None = None
@@ -928,12 +1046,14 @@ class _Scenario:
             raise
         finally:
             wait._active = False
-            try:
-                self._finish_operation(operation_id, name, started_ns, native_error, wait._cutoff_event_id)
-            except Exception:
-                self._recorder._capture_failed = True
-                if native_error is None:
-                    raise
+            if operation_id is not None:
+                try:
+                    self._finish_operation(operation_id, name, started_ns, native_error, wait._cutoff_event_id)
+                except sqlite3.Error:
+                    pass
+                except Exception:
+                    if native_error is None:
+                        raise
 
     def _finish_operation(
         self, operation_id: str, name: str, started_ns: int,
@@ -972,20 +1092,24 @@ class _Scenario:
 class _Wait:
     """One wait scope that can witness one cutoff while it is active."""
 
-    def __init__(self, scenario: _Scenario, operation_id: str, name: str, started_ns: int) -> None:
+    def __init__(self, scenario: _Scenario, operation_id: str | None, name: str, started_ns: int) -> None:
         self._scenario = scenario
         self._operation_id = operation_id
         self._name = name
         self._started_ns = started_ns
         self._active = True
+        self._cutoff_reported = False
         self._cutoff_event_id: str | None = None
 
     def cutoff(self, kind: CutoffKind, *, unfinished: bool) -> None:
         """Report a timeout or deadline at which the application witnessed unfinished work."""
         if type(kind) is not str or kind not in CUTOFF_EVENT_KINDS or unfinished is not True:
             raise ValueError("a cutoff requires a timeout or deadline with witnessed unfinished work")
-        if not self._active or self._cutoff_event_id is not None:
+        if not self._active or self._cutoff_reported:
             raise ValueError("report a cutoff once, while this wait is active")
+        if self._operation_id is None:
+            self._cutoff_reported = True
+            return
         observed_ns, observed_at = time.monotonic_ns(), _now()
         with self._scenario._write() as connection:
             event_id = self._scenario._event(
@@ -1003,3 +1127,4 @@ class _Wait:
             if updated != 1:
                 raise RuntimeError("The recorded wait is no longer running.")
         self._cutoff_event_id = event_id
+        self._cutoff_reported = True

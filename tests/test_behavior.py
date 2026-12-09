@@ -2545,3 +2545,405 @@ def test_coverage_reason_is_categorized_and_preserves_terminal_witness(tmp_path,
         "reported-a": "completion_reported_incomplete", "reported-b": "completion_reported_incomplete",
         "healthy": None, "sampled": "sampled",
     }] * 2
+
+
+def test_behavior_concurrent_threads_persist_independent_source_witnesses(tmp_path):
+    from threading import Barrier
+
+    from evidattice.behavior import BehaviorProducer
+
+    recording = tmp_path / "concurrent.sqlite"
+    rendezvous = Barrier(2, timeout=5)
+    application = BehaviorProducer(
+        "alpha-app", "alpha-source", "business", "fixture.reported", "alpha", component="fixture",
+    )
+    test = BehaviorProducer(
+        "beta-test", "beta-source", "check", "fixture.checked", "beta", mode="test", component="fixture",
+    )
+    with BehaviorRecorder(recording, producers=(application, test)) as recorder:
+        def record(scenario_id, producer, reading):
+            with recorder.scenario(scenario_id) as execution:
+                rendezvous.wait()
+                event = execution.submit_event(producer, source_event_id="shared-occurrence")
+                assert execution.submit_event(producer, source_event_id="shared-occurrence") == event
+                execution.measure("reading", reading, value_type="int")
+                return execution.execution_id, event.event_id
+
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            alpha = threads.submit(record, "alpha", application, 11)
+            beta = threads.submit(record, "beta", test, 22)
+            alpha_execution, alpha_event = alpha.result(timeout=10)
+            beta_execution, beta_event = beta.result(timeout=10)
+
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute(
+            "SELECT s.scenario_id, s.execution_id, e.event_id, e.source_id, e.source_event_id, "
+            "       e.kind, e.witness_class FROM scenario_executions s "
+            "JOIN events e ON (e.run_id,e.execution_id)=(s.run_id,s.execution_id) "
+            "WHERE e.family IN ('business','check') ORDER BY s.scenario_id"
+        ).fetchall() == [
+            ("alpha", alpha_execution, alpha_event, "alpha-source", "shared-occurrence",
+             "fixture.reported", "app_reported"),
+            ("beta", beta_execution, beta_event, "beta-source", "shared-occurrence",
+             "fixture.checked", "test_reported"),
+        ]
+        assert reader.execute(
+            "SELECT s.scenario_id, m.value_int, e.source_id, e.witness_class "
+            "FROM scenario_executions s "
+            "JOIN measurements m ON (m.run_id,m.execution_id)=(s.run_id,s.execution_id) "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id,e.source_id)="
+            "                 (m.run_id,m.execution_id,m.witness_event_id,m.source_id) "
+            "ORDER BY s.scenario_id"
+        ).fetchall() == [("alpha", 11, "application", "app_reported"), ("beta", 22, "application", "app_reported")]
+
+
+@pytest.mark.parametrize("phase", ["entry", "finish"])
+@pytest.mark.parametrize("native_outcome", ["return", "raise"])
+def test_behavior_operation_storage_failure_preserves_native_outcome(tmp_path, phase, native_outcome):
+    class NativeFailure(Exception):
+        pass
+
+    recording = tmp_path / "operation-storage-failure.sqlite"
+    failure = NativeFailure("application exception")
+    expected_value = object()
+    body_ran = []
+    with BehaviorRecorder(recording) as recorder:
+        with recorder.scenario("native-result") as execution:
+            with closing(sqlite3.connect(recording)) as fault:
+                if phase == "entry":
+                    fault.execute(
+                        "CREATE TRIGGER inject_start_failure BEFORE INSERT ON operations "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic operation start storage failure'); END"
+                    )
+                else:
+                    fault.execute(
+                        "CREATE TRIGGER inject_finish_failure BEFORE UPDATE OF status ON operations "
+                        "WHEN NEW.status IN ('returned', 'exception') "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic operation finish storage failure'); END"
+                    )
+                fault.commit()
+
+            def application():
+                with execution.operation("ordinary work"):
+                    body_ran.append(True)
+                    if native_outcome == "raise":
+                        raise failure
+                    return expected_value
+
+            if native_outcome == "return":
+                assert application() is expected_value
+            else:
+                with pytest.raises(NativeFailure) as raised:
+                    application()
+                assert raised.value is failure
+            assert body_ran == [True]
+
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT close_state FROM runs").fetchall() == [("incomplete",)]
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        expected_events = [] if phase == "entry" else [("function.start",)]
+        expected_operations = [] if phase == "entry" else [("incomplete", None, None)]
+        assert reader.execute("SELECT kind FROM events").fetchall() == expected_events
+        assert reader.execute("SELECT status, native_outcome, end_event_id FROM operations").fetchall() == expected_operations
+
+
+def test_behavior_active_scope_cannot_certify_close_then_healthy_file_stays_immutable(tmp_path):
+    recording = tmp_path / "early-close.sqlite"
+    recorder = BehaviorRecorder(recording)
+    try:
+        with recorder.scenario("active") as execution:
+            execution.measure("committed", 42, value_type="int")
+            with pytest.raises(RuntimeError, match="Exit all behavior scenarios"):
+                recorder.close()
+            with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                assert reader.execute("SELECT close_state, ended_at FROM runs").fetchall() == [("open", None)]
+                assert reader.execute("SELECT ended_at FROM scenario_executions").fetchall() == [(None,)]
+            execution.measure("after-early-close", 43, value_type="int")
+    finally:
+        recorder.close()
+
+    assert list(tmp_path.iterdir()) == [recording]
+    before = recording.read_bytes()
+    recorder.close()
+    with pytest.raises(RuntimeError):
+        execution.measure("after-successful-close", 44, value_type="int")
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        assert reader.execute("SELECT value_int FROM measurements ORDER BY value_int").fetchall() == [(42,), (43,)]
+    assert recording.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [recording]
+
+
+@pytest.mark.parametrize("phase", ["recording", "finalization"])
+def test_behavior_abrupt_interruption_preserves_committed_facts_without_clean_close(tmp_path, phase):
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from evidattice import behavior
+
+    recording = tmp_path / "interrupted.sqlite"
+    child = subprocess.run(
+        [sys.executable, "-IB", "-c", """
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from evidattice import behavior
+
+recording, phase, installed_source, expected_sqlite = sys.argv[1:]
+if sys.flags.optimize or Path(behavior.__file__).resolve() != Path(installed_source):
+    raise RuntimeError("the child did not load the selected installed behavior recorder")
+if sqlite3.sqlite_version != expected_sqlite:
+    raise RuntimeError("the child did not load the selected SQLite runtime")
+
+
+def interrupt():
+    print(phase, flush=True)
+    os._exit(73)
+
+
+if phase == "finalization":
+    def stop_during_finalization(connection, **_):
+        if connection.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+            raise RuntimeError("the file reached a different finalization boundary")
+        interrupt()
+
+    behavior.finalize_connection = stop_during_finalization
+
+with behavior.BehaviorRecorder(recording) as recorder:
+    with recorder.scenario("interrupted") as execution:
+        execution.measure("committed", 42, value_type="int")
+        if phase == "recording":
+            with execution.operation("unfinished work"):
+                interrupt()
+""", str(recording), phase, str(Path(behavior.__file__).resolve()), sqlite3.sqlite_version],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert (child.returncode, child.stdout.strip(), child.stderr) == (73, phase, "")
+
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute(
+            "SELECT s.scenario_id, m.value_int, e.source_id, e.witness_class "
+            "FROM scenario_executions s "
+            "JOIN measurements m ON (m.run_id,m.execution_id)=(s.run_id,s.execution_id) "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id,e.source_id)="
+            "                 (m.run_id,m.execution_id,m.witness_event_id,m.source_id)"
+        ).fetchall() == [("interrupted", 42, "application", "app_reported")]
+        state, ended_at = reader.execute("SELECT close_state, ended_at FROM runs").fetchone()
+        if phase == "recording":
+            assert (state, ended_at) == ("open", None)
+            assert reader.execute("SELECT ended_at FROM scenario_executions").fetchall() == [(None,)]
+            assert reader.execute("SELECT status, end_event_id FROM operations").fetchall() == [("running", None)]
+        else:
+            assert state in {"open", "incomplete"}
+            assert reader.execute("SELECT native_outcome FROM scenario_executions").fetchall() == [("returned",)]
+
+
+@pytest.mark.parametrize(
+    "limits, reason", [
+        ({"max_pending_items": 1}, "queue_items"),
+        ({"max_pending_items": 32, "max_pending_bytes": 4096}, "queue_bytes"),
+    ],
+)
+def test_behavior_admission_bounds_inflight_retained_work(tmp_path, monkeypatch, limits, reason):
+    import gc
+    import tracemalloc
+
+    from evidattice import behavior
+
+    path = tmp_path / "bounded.sqlite"
+    blocked, release = Event(), Event()
+    insert = behavior.insert_row
+
+    def stall(connection, table, row, **kwargs):
+        if table == "events" and row["source_event_id"] == "inflight":
+            blocked.set()
+            release.wait(3)
+        return insert(connection, table, row, **kwargs)
+
+    monkeypatch.setattr(behavior, "insert_row", stall)
+    body = {"keep": "a" * 2500, "private": "not approved"}
+    dropped = 160
+    with BehaviorRecorder(path, tier="T2", allow_members={"payload": ["/keep"]}, **limits) as recorder:
+        with recorder.scenario("bounded") as execution:
+            def submit(occurrence, payload):
+                return execution.business_event(
+                    "fixture.reported", source_id="source", source_event_id=occurrence,
+                    component="fixture", payload=payload, defer=True,
+                )
+
+            execution.business_event(
+                "fixture.reported", source_id="source", source_event_id="previous", component="fixture",
+            )
+            admitted = submit("inflight", body)
+            try:
+                assert blocked.wait(5)
+                pending = admitted.state
+                body["keep"] = "mutated"
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                    visible = reader.execute("SELECT source_event_id FROM events ORDER BY source_event_id").fetchall()
+                rejections = 0
+                gc.collect()
+                tracemalloc.start()
+                try:
+                    before = tracemalloc.get_traced_memory()[0]
+                    for index in range(dropped):
+                        receipt = submit(f"lost-{index}", {"keep": f"{index:04}" * 625})
+                        rejections += not receipt.accepted and receipt.state == "rejected" and receipt.reason == reason
+                    gc.collect()
+                    retained_bytes = tracemalloc.get_traced_memory()[0] - before
+                finally:
+                    tracemalloc.stop()
+                assert (pending, visible, rejections) == ("pending", [("previous",)], dropped)
+                assert retained_bytes < 262_144
+                assert recorder.loss_counts == {reason: dropped}
+            finally:
+                release.set()
+            assert admitted.accepted and admitted.result(5).event_id
+            assert admitted.state == "committed"
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        state, policy = reader.execute("SELECT close_state, policy_json FROM runs").fetchone()
+        assert (state, json.loads(policy)["capture_loss"]) == ("incomplete", {reason: dropped})
+        assert reader.execute("SELECT source_event_id FROM events ORDER BY source_event_id").fetchall() == [
+            ("inflight",), ("previous",),
+        ]
+        assert reader.execute("SELECT body_text FROM artifacts").fetchall() == [
+            (json.dumps({"keep": "a" * 2500}, separators=(",", ":")),),
+        ]
+
+
+def test_behavior_admitted_fact_can_fail_atomically_before_commit(tmp_path, monkeypatch):
+    from evidattice import behavior
+    from evidattice import RecorderError
+
+    path = tmp_path / "precommit.sqlite"
+    blocked, release = Event(), Event()
+    insert = behavior.insert_row
+    inside_artifacts = []
+
+    def stall_after_artifact(connection, table, row, **kwargs):
+        if table == "events" and row["source_event_id"] == "failed":
+            inside_artifacts[:] = connection.execute("SELECT body_text FROM artifacts ORDER BY body_text").fetchall()
+            blocked.set()
+            release.wait(3)
+        return insert(connection, table, row, **kwargs)
+
+    monkeypatch.setattr(behavior, "insert_row", stall_after_artifact)
+    with BehaviorRecorder(path, tier="T2", allow_fields=["payload"]) as recorder:
+        with recorder.scenario("rollback") as execution:
+            def submit(occurrence, *, defer=False):
+                return execution.business_event(
+                    "fixture.reported", source_id="source", source_event_id=occurrence,
+                    component="fixture", payload={"fact": occurrence}, defer=defer,
+                )
+
+            previous = submit("valid")
+            with closing(sqlite3.connect(path)) as fault:
+                fault.execute(
+                    "CREATE TRIGGER inject_event_failure BEFORE INSERT ON events WHEN NEW.source_event_id='failed' "
+                    "BEGIN SELECT RAISE(ABORT, 'synthetic fact storage failure'); END"
+                )
+                fault.commit()
+            admitted = submit("failed", defer=True)
+            try:
+                assert blocked.wait(5)
+                assert admitted.accepted and admitted.state == "pending"
+                assert inside_artifacts == [('{"fact":"failed"}',), ('{"fact":"valid"}',)]
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                    assert reader.execute("SELECT event_id FROM events").fetchall() == [(previous.event_id,)]
+                    assert reader.execute("SELECT body_text FROM artifacts").fetchall() == [('{"fact":"valid"}',)]
+            finally:
+                release.set()
+            with pytest.raises(RecorderError, match="storage_error"):
+                admitted.result(5)
+            assert admitted.accepted and admitted.state == "failed" and admitted.reason == "storage_error"
+            assert recorder.loss_counts == {"storage_error": 1}
+            following = submit("following")
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        state, policy = reader.execute("SELECT close_state, policy_json FROM runs").fetchone()
+        assert (state, json.loads(policy)["capture_loss"]) == ("incomplete", {"storage_error": 1})
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute(
+            "SELECT event_id, source_id, source_event_id, witness_class, a.body_text FROM events e "
+            "JOIN artifacts a ON (e.run_id,e.execution_id,e.payload_ref)=(a.run_id,a.execution_id,a.artifact_id) "
+            "ORDER BY e.source_event_id"
+        ).fetchall() == [
+            (following.event_id, "source", "following", "app_reported", '{"fact":"following"}'),
+            (previous.event_id, "source", "valid", "app_reported", '{"fact":"valid"}'),
+        ]
+        assert reader.execute("SELECT count(*) FROM artifacts").fetchone() == (2,)
+
+
+def test_behavior_waiting_fact_freezes_retained_input_and_replays_after_scope_drains(tmp_path, monkeypatch):
+    from evidattice import behavior
+
+    path = tmp_path / "queued-freeze.sqlite"
+    blocked, release = Event(), Event()
+    insert = behavior.insert_row
+
+    def stall(connection, table, row, **kwargs):
+        if table == "events" and row["source_event_id"] == "first":
+            blocked.set()
+            if not release.wait(5):
+                raise RuntimeError("the queued caller did not release the fixture writer")
+        return insert(connection, table, row, **kwargs)
+
+    monkeypatch.setattr(behavior, "insert_row", stall)
+    body = {"kept": {"values": [7]}, "ignored": "excluded-payload-value"}
+    metadata = {"label": ["admitted"], "password": "excluded-source-value"}
+    with BehaviorRecorder(
+        path, tier="T2", allow_fields=["source_metadata"], allow_members={"payload": ["/kept"]},
+        max_pending_items=3,
+    ) as recorder:
+        with recorder.scenario("queued-freeze") as execution:
+            def submit(occurrence, **fields):
+                return execution.business_event(
+                    "fixture.reported", source_id="source", source_event_id=occurrence,
+                    component="fixture", defer=True, **fields,
+                )
+
+            first = submit("first")
+            try:
+                assert blocked.wait(5)
+                queued = submit("queued", payload=body, source_metadata=metadata)
+                assert first.state == queued.state == "pending"
+                body["kept"]["values"][0] = 9
+                metadata["label"][0] = "after-admission"
+                replay = submit(
+                    "queued", payload={"kept": {"values": [7]}, "ignored": "irrelevant-replay-value"},
+                    source_metadata={"label": ["admitted"], "password": "irrelevant-replay-source"},
+                )
+                assert replay.accepted and replay.state == "pending"
+            finally:
+                release.set()
+        assert first.state == queued.state == replay.state == "committed"
+        assert queued.result(5) == replay.result(5)
+        assert recorder.loss_counts == {}
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        close_state, policy = reader.execute("SELECT close_state, policy_json FROM runs").fetchone()
+        assert (close_state, json.loads(policy)["capture_loss"]) == ("clean", {})
+        assert reader.execute("SELECT source_event_id FROM events ORDER BY source_event_id").fetchall() == [
+            ("first",), ("queued",),
+        ]
+        event_id, details, retained = reader.execute(
+            "SELECT e.event_id, e.details_json, a.body_text FROM events e "
+            "JOIN artifacts a ON (e.run_id,e.execution_id,e.payload_ref)=(a.run_id,a.execution_id,a.artifact_id)"
+        ).fetchone()
+        assert event_id == queued.result(5).event_id
+        assert json.loads(retained) == {"kept": {"values": [7]}}
+        assert json.loads(details)["metadata"] == {"label": ["admitted"]}
+        assert reader.execute("SELECT count(*) FROM artifacts").fetchone() == (1,)
+    persisted = path.read_bytes()
+    assert b"excluded-payload-value" not in persisted
+    assert b"excluded-source-value" not in persisted
