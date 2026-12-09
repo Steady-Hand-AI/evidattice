@@ -27,6 +27,15 @@ class _CoverageCompletion:
 
 
 @dataclass(slots=True)
+class _CoverageAttempt:
+    """Writer admission while a coverage completion transaction is unresolved."""
+
+    pending: int = 0
+    lost: int = 0
+    rolled_back: bool | None = None
+
+
+@dataclass(slots=True)
 class _CoverageCapture:
     """Account for downstream capture loss on a declared population."""
 
@@ -37,6 +46,7 @@ class _CoverageCapture:
     lost: int = 0
     stored: int = 0
     accepting: bool = True
+    attempt: _CoverageAttempt | None = None
     completion: _CoverageCompletion | None = None
     needs_refresh: bool = False
 

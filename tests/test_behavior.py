@@ -3437,3 +3437,218 @@ def test_behavior_settled_deferred_storage_loss_is_visible_before_scenario_exit(
             assert reader.execute("SELECT count(*) FROM events").fetchone() == (4,)
             assert reader.execute("SELECT count(*) FROM artifacts").fetchone() == (4,)
     assert read_coverage(backup) == expected_coverage
+
+
+@pytest.mark.parametrize("during_completion", [True, False], ids=["during-write", "after-rollback"])
+@pytest.mark.parametrize("outcome", ["event-first", "retry-first", "queue_items", "queue_bytes", "storage_error"])
+def test_behavior_coverage_completion_rollback_preserves_concurrent_receipt(tmp_path, monkeypatch, during_completion, outcome):
+    from evidattice import RecorderError, behavior
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    start, end = "2026-01-01T00:00:00+00:00", "2026-01-01T00:01:00+00:00"
+    now = "2026-01-01T00:00:30+00:00"
+    monkeypatch.setattr(behavior, "_now", lambda: now)
+    source, recording, backup = (tmp_path / name for name in ("source.sqlite", "coverage.sqlite", "live-backup.sqlite"))
+    occurrences = (
+        ("affected-input", "affected", "slot"), ("healthy-input", "healthy", "slot"),
+        ("affected-terminal", "affected", None), ("healthy-terminal", "healthy", None),
+        ("affected-late", "affected", "slot"), ("holding", None, None),
+    )
+    with closing(sqlite3.connect(source)) as fixture, fixture:
+        fixture.execute("CREATE TABLE receipts (occurrence TEXT PRIMARY KEY, population TEXT, slot TEXT)")
+        fixture.executemany("INSERT INTO receipts VALUES (?, ?, ?)", occurrences)
+
+    populations, requested = {}, None
+    capacity = outcome in ("queue_items", "queue_bytes")
+    limit = {"queue_items": {"max_pending_items": 1}, "queue_bytes": {"max_pending_bytes": 4096}}
+    writable = outcome in ("event-first", "retry-first")
+
+    def observe():
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+            occurrence, population, slot = reader.execute(
+                "SELECT occurrence,population,slot FROM receipts WHERE occurrence=?", (requested,),
+            ).fetchone()
+        payload = {"fixture": occurrence}
+        if outcome == "queue_bytes" and occurrence in ("holding", "affected-late"):
+            payload["large"] = "x" * 2200
+        return BehaviorObservation(occurrence, coverage=populations.get(population), input_id=slot, payload=payload)
+
+    completion_writing, release_completion, writer_waiting, release_writer = Event(), Event(), Event(), Event()
+    producer = BehaviorProducer("receipt-reader", "fixture-source", "db", "fixture.receipt", "ledger",
+                                mode="observe", observer=observe)
+    with BehaviorRecorder(recording, tier="T2", allow_fields=["payload"], producers=[producer],
+                          **limit.get(outcome, {})) as recorder:
+        with recorder.scenario("ledger") as execution:
+            def emit(occurrence, *, defer=False):
+                nonlocal requested
+                requested = occurrence
+                return execution.observe_event(producer, defer=defer)
+
+            for population in ("affected", "healthy"):
+                populations[population] = execution.declare_coverage(
+                    source_id="fixture-source", family="db", population={"population": population},
+                    predicate={"kind": "receipt"}, window_start=start, window_end=end,
+                    terminal_barrier="sealed", expected_inputs=["slot"],
+                )
+            surviving = {name: emit(name) for name in ("affected-input", "healthy-input")}
+            now = end
+            surviving.update((name, emit(name)) for name in ("affected-terminal", "healthy-terminal"))
+            execution.complete_coverage(populations["healthy"], witness=surviving["healthy-terminal"])
+            now = "2026-01-01T00:01:01+00:00"
+            affected = populations["affected"]
+            witness = surviving["affected-terminal"]
+
+            def fail_first_completion(coverage_id):
+                if coverage_id != affected.coverage_id or completion_writing.is_set():
+                    return 0
+                completion_writing.set()
+                if not release_completion.wait(10):
+                    raise RuntimeError("the test did not release the failed completion")
+                return 1
+
+            # The AFTER trigger pauses a real, already modified transaction.
+            # An independent reader must still see the old row until commit.
+            connection = recorder._connection
+            connection.create_function("fixture_fail_first_completion", 1, fail_first_completion)
+            connection.execute(
+                "CREATE TEMP TRIGGER rollback_completion AFTER UPDATE OF completion_event_id ON coverage "
+                "WHEN NEW.completion_event_id IS NOT NULL AND fixture_fail_first_completion(NEW.coverage_id) "
+                "BEGIN SELECT RAISE(ABORT, 'fixture completion rollback'); END"
+            )
+            if outcome == "storage_error":
+                connection.execute(
+                    "CREATE TEMP TRIGGER rollback_occurrence AFTER INSERT ON events "
+                    "WHEN NEW.source_event_id='affected-late' "
+                    "BEGIN SELECT RAISE(ABORT, 'fixture occurrence rollback'); END"
+                )
+
+            persist = execution._persist_source_event
+
+            def before_transaction(row, *args, **kwargs):
+                if row["source_event_id"] == ("holding" if capacity else "affected-late"):
+                    writer_waiting.set()
+                    assert release_writer.wait(10)
+                return persist(row, *args, **kwargs)
+
+            monkeypatch.setattr(execution, "_persist_source_event", before_transaction)
+            receipt = None
+            try:
+                holding = emit("holding", defer=True) if capacity else None
+                if holding is not None:
+                    assert writer_waiting.wait(5)
+                    assert holding.accepted and holding.state == "pending"
+                with ThreadPoolExecutor(max_workers=1) as threads:
+                    old_attempt = threads.submit(execution.complete_coverage, affected, witness=witness)
+                    try:
+                        assert completion_writing.wait(5)
+                        with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                            assert reader.execute(
+                                "SELECT completion_event_id,status FROM coverage WHERE coverage_id=?",
+                                (affected.coverage_id,),
+                            ).fetchone() == (None, "unknown")
+                        if during_completion:
+                            receipt = emit("affected-late", defer=True)
+                    finally:
+                        release_completion.set()
+                    with pytest.raises(sqlite3.IntegrityError, match="fixture completion rollback"):
+                        old_attempt.result(5)
+                with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                    assert reader.execute(
+                        "SELECT completion_event_id,status FROM coverage WHERE coverage_id=?",
+                        (affected.coverage_id,),
+                    ).fetchone() == (None, "unknown")
+                if not during_completion:
+                    receipt = emit("affected-late", defer=True)
+                if capacity:
+                    assert not receipt.accepted and receipt.state == "rejected" and receipt.reason == outcome
+                else:
+                    assert writer_waiting.wait(5)
+                    assert receipt.accepted and receipt.state == "pending"
+
+                if outcome != "event-first":
+                    execution.complete_coverage(affected, witness=witness)
+                    if not capacity:
+                        assert receipt.state == "pending"
+                        with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                            assert reader.execute(
+                                "SELECT completion_event_id FROM coverage WHERE coverage_id=?", (affected.coverage_id,),
+                            ).fetchone() == (witness.event_id,)
+                            assert reader.execute(
+                                "SELECT count(*) FROM events WHERE source_event_id='affected-late'"
+                            ).fetchone() == (0,)
+                release_writer.set()
+                if holding is not None:
+                    surviving["holding"] = holding.result(5)
+                if not capacity:
+                    try:
+                        surviving["affected-late"] = receipt.result(5)
+                    except (RecorderError, ValueError):
+                        pass
+                if outcome == "event-first":
+                    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader:
+                        assert reader.execute(
+                            "SELECT e.source_event_id,c.completion_event_id FROM events e JOIN coverage c ON "
+                            "(e.run_id,e.execution_id)=(c.run_id,c.execution_id) AND c.coverage_id=? "
+                            "WHERE e.source_event_id='affected-late'", (affected.coverage_id,),
+                        ).fetchone() == ("affected-late", None)
+                    execution.complete_coverage(affected, witness=witness)
+                live_losses = recorder.loss_counts
+                with (
+                    closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as reader,
+                    closing(sqlite3.connect(backup)) as snapshot,
+                ):
+                    reader.backup(snapshot)
+                    assert snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+            finally:
+                release_writer.set()
+
+    scoped_loss, reason = (0, "late_inputs") if writable else (1, "lost_inputs")
+    failure_count = 2 if outcome == "storage_error" else 1
+    expected_losses = {"storage_error": failure_count}
+    if capacity:
+        expected_losses[outcome] = 1
+    expected_state = ("committed", None) if writable else ("rejected" if capacity else "failed", outcome)
+    expected_occurrences = {"affected-input", "affected-terminal", "healthy-input", "healthy-terminal"}
+    if capacity:
+        expected_occurrences.add("holding")
+    if writable:
+        expected_occurrences.add("affected-late")
+    readbacks = []
+    for db in (backup, recording):
+        assert not list(tmp_path.glob(db.name + "-*"))
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+            readbacks.append(reader.execute(
+                "SELECT json_extract(c.population_json,'$.population'),c.status,c.loss_count,c.reason, "
+                "c.execution_id,c.source_id,c.family,c.available_inputs_json,e.source_event_id,e.event_id,e.witness_class "
+                "FROM coverage c JOIN events e ON (c.run_id,c.execution_id,c.completion_event_id)="
+                "(e.run_id,e.execution_id,e.event_id) ORDER BY 1"
+            ).fetchall())
+            facts = reader.execute(
+                "SELECT e.source_event_id,e.event_id,e.source_id,e.family,e.witness_class, "
+                "json_extract(e.details_json,'$.coverage.coverage_id'),json_extract(a.body_text,'$.fixture') "
+                "FROM events e JOIN artifacts a ON (e.run_id,e.execution_id,e.payload_ref)="
+                "(a.run_id,a.execution_id,a.artifact_id) ORDER BY e.source_event_id"
+            ).fetchall()
+            assert reader.execute("SELECT count(*) FROM events").fetchone() == (len(facts),)
+            assert reader.execute("SELECT count(*) FROM artifacts").fetchone() == (len(facts),)
+            if db == recording:
+                state, policy = reader.execute("SELECT close_state,policy_json FROM runs").fetchone()
+                assert (state, json.loads(policy)["capture_loss"]) == ("incomplete", expected_losses)
+        assert facts == [
+            (name, surviving[name].event_id, "fixture-source", "db", "boundary_adapter",
+             None if population is None else populations[population].coverage_id, name)
+            for name, population, _ in sorted(occurrences) if name in surviving
+        ]
+
+    assert (receipt.state, receipt.reason, live_losses, [[row[:4] for row in rows] for rows in readbacks]) == (
+        *expected_state, expected_losses, [[("affected", "partial", scoped_loss, reason), ("healthy", "complete", 0, None)]] * 2,
+    )
+    assert surviving.keys() == expected_occurrences
+    assert readbacks == [[
+        (population, status, loss, coverage_reason, execution.execution_id, "fixture-source", "db", '["slot"]',
+         f"{population}-terminal", surviving[f"{population}-terminal"].event_id, "boundary_adapter")
+        for population, status, loss, coverage_reason in (
+            ("affected", "partial", scoped_loss, reason), ("healthy", "complete", 0, None),
+        )
+    ]] * 2

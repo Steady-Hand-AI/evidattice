@@ -1141,3 +1141,147 @@ print(json.dumps({"prefix":sys.prefix,"package":evidattice.__file__,"cli":evidat
     check.equal(observed["version"], "0.5.25", msg="The subprocess exercises this release version.")
     check.equal(importlib.metadata.version("evidattice"), observed["version"],
                 msg="The direct Python test and isolated CLI probe identify the same installed version.")
+
+
+@pytest.fixture
+def stored_coverage_directory(tmp_path, monkeypatch):
+    from evidattice import behavior as capture
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    directory = tmp_path / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(tmp_path, directory)
+    recording = directory / "newer-behavior.sqlite"
+    start, end = "2026-01-01T00:00:00+00:00", "2026-01-01T00:01:00+00:00"
+    now = "2026-01-01T00:00:30+00:00"
+    monkeypatch.setattr(capture, "_now", lambda: now)
+    observation = None
+    producer = BehaviorProducer(
+        "fixture-observer", "fixture-source", "db", "fixture.receipt", "coverage selection",
+        mode="observe", observer=lambda: observation,
+    )
+    with BehaviorRecorder(recording, producers=[producer]) as recorder:
+        with recorder.scenario("coverage selection") as execution:
+            scopes = {
+                name: execution.declare_coverage(
+                    source_id="fixture-source", family="db", population={"name": name}, predicate={},
+                    window_start=start, window_end=end, terminal_barrier="sealed", expected_inputs=["seat"],
+                )
+                for name in ("affected", "neighbor")
+            }
+
+            def emit(occurrence, population=None, slot=None):
+                nonlocal observation
+                observation = BehaviorObservation(occurrence, coverage=scopes.get(population), input_id=slot)
+                return execution.observe_event(producer)
+
+            input_receipt = emit("first-input", "affected", "seat")
+            now = end
+            terminals = {name: emit(f"{name}-terminal", name) for name in scopes}
+            late_receipt = emit("late-fixture")
+            for name, scope in scopes.items():
+                execution.complete_coverage(scope, witness=terminals[name])
+    os.utime(recording, (300, 300))
+    return directory, legacy, recording, {
+        "affected": scopes["affected"].coverage_id,
+        "input_event": input_receipt.event_id,
+        "late_event": late_receipt.event_id,
+        "terminal": terminals["affected"].event_id,
+        "neighbor_terminal": terminals["neighbor"].event_id,
+    }
+
+
+def test_stored_coverage_valid_partial_neighbor_remains_profile_eligible(stored_coverage_directory):
+    directory, legacy, recording, _ = stored_coverage_directory
+    cwd = directory.parent
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute(
+            "SELECT json_extract(population_json,'$.name'),status,loss_count,reason FROM coverage ORDER BY 1"
+        ).fetchall() == [("affected", "complete", 0, None), ("neighbor", "partial", 0, "missing_inputs")]
+    explicit_output = cwd / "explicit-v7-copy.sqlite"
+    for result in (_installed(cwd, "gate", recording), _installed(cwd, "snapshot", recording, explicit_output)):
+        assert (result.returncode, result.stderr) == (3, "")
+        assert json.loads(result.stdout)["error"]["code"] == "incompatible_profile"
+    assert not explicit_output.exists()
+    selected_legacy = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(cwd, "gate", directory)
+    assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, selected_legacy, "pass")
+    output = cwd / "healthy-legacy-copy.sqlite"
+    snapshot = _installed(cwd, "snapshot", directory, output)
+    assert (snapshot.returncode, snapshot.stderr) == (0, selected_legacy)
+    assert inspect.runs(output)["data"] == inspect.runs(legacy)["data"]
+    assert not list(cwd.glob(".evidattice-snapshot-*"))
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize("change", [
+    pytest.param("UPDATE coverage SET loss_count=1 WHERE coverage_id=:affected", id="positive-loss"),
+    pytest.param("UPDATE coverage SET sampling_json=json_object('sampled',json('true')) "
+                 "WHERE coverage_id=:affected", id="sampled"),
+    pytest.param("UPDATE coverage SET available_inputs_json='[]' WHERE coverage_id=:affected", id="unavailable-slot"),
+    pytest.param("UPDATE events SET details_json=json_remove(details_json,'$.coverage') "
+                 "WHERE event_id=:input_event", id="missing-observed-receipt"),
+    pytest.param("UPDATE events SET details_json=json_set(details_json,'$.coverage',"
+                 "json_object('coverage_id',:affected,'input_id','seat')) WHERE event_id=:late_event",
+                 id="late-observed-receipt"),
+    pytest.param("UPDATE coverage SET completion_event_id=:neighbor_terminal WHERE coverage_id=:affected",
+                 id="neighbor-terminal"),
+    pytest.param("UPDATE events SET provenance='declared',witness_class='app_reported' WHERE event_id=:terminal",
+                 id="application-terminal"),
+])
+def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage_directory, live_wal, change):
+    directory, legacy, recording, identifiers = stored_coverage_directory
+    cwd = directory.parent
+
+    def semantic_rows(connection):
+        return (
+            connection.execute(
+                "SELECT coverage_id,status,loss_count,sampling_json,available_inputs_json,completion_event_id "
+                "FROM coverage ORDER BY coverage_id"
+            ).fetchall(),
+            connection.execute(
+                "SELECT event_id,provenance,witness_class,details_json FROM events ORDER BY event_id"
+            ).fetchall(),
+        )
+
+    with closing(sqlite3.connect(recording)) as writer:
+        writer.execute("PRAGMA foreign_keys=ON")
+        if live_wal:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+        healthy = semantic_rows(writer)
+        assert writer.execute(change, identifiers).rowcount == 1
+        writer.commit()
+        assert semantic_rows(writer) != healthy
+        assert writer.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+        assert writer.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        sources = [recording, legacy]
+        if live_wal:
+            wal = recording.with_name(recording.name + "-wal")
+            assert wal.stat().st_size > 0
+            sources.append(wal)
+            os.utime(recording, (100, 100))
+            os.utime(wal, (300, 300))
+            with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as main:
+                assert semantic_rows(main) == healthy
+        else:
+            os.utime(recording, (300, 300))
+
+        before = {path: path.read_bytes() for path in sources}
+        selected = "Selected recording: " + json.dumps(str(recording)) + "\n"
+        for label, source, notice in (("explicit", recording, ""), ("mixed", directory, selected)):
+            output = cwd / f"refused-{label}.sqlite"
+            for args in (("gate", source), ("snapshot", source, output)):
+                result = _installed(cwd, *args)
+                envelope = json.loads(result.stdout)
+                error = envelope["error"] or {}
+                observed = (
+                    result.returncode, result.stderr, envelope["ok"], envelope["scope"], envelope["data"],
+                    error.get("code"), error.get("reason"),
+                )
+                expected = (3, notice, False, {}, None, "recording_unreadable", "storage_failure")
+                check.equal(observed, expected, msg=f"{label} {args[0]}")
+            check.equal(list(cwd.glob(f"{output.name}*")), [], msg=f"{label} destination")
+            check.equal(list(cwd.glob(".evidattice-snapshot-*")), [], msg=f"{label} staging")
+        assert {path: path.read_bytes() for path in sources} == before

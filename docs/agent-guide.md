@@ -114,6 +114,8 @@ Losing an observation for a declared coverage population counts against that pop
 
 Calling `complete_coverage` while observations are still queued can leave the population partial with reason `pending_observations`. The writer reconciles those admitted observations against the terminal receipt before releasing their outcomes, so a late fact or storage loss can be read before the scenario exits.
 
+If coverage completion rolls back, observations submitted during that transaction remain associated with the population. Retry with the same terminal witness to reconcile those observations and any recorded losses.
+
 ```python
 from decimal import Decimal
 

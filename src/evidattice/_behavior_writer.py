@@ -9,7 +9,7 @@ import sqlite3
 from threading import Condition, Thread
 from typing import Generic, Literal, TypeVar
 
-from ._behavior_coverage import _CoverageCapture
+from ._behavior_coverage import _CoverageAttempt, _CoverageCapture
 from ._recorder import _ordinary_capacity_reason
 from ._types import RecorderError
 
@@ -78,9 +78,10 @@ class BehaviorSubmission(Generic[_Fact]):
 class _Work(Generic[_Fact]):
     scope: str
     size: int
-    write: Callable[[], _Fact]
+    write: Callable[[bool], _Fact]
     completion: Future[_Fact | _Failure]
     coverage: _CoverageCapture | None
+    attempt: _CoverageAttempt | None
     settle_coverage: Callable[[], None] | None
 
 
@@ -106,24 +107,26 @@ class _BehaviorWriter(Generic[_Fact]):
         self._thread.start()
 
     def admit(
-        self, scope: str, size: int, write: Callable[[], _Fact], *, coverage: _CoverageCapture | None = None,
+        self, scope: str, size: int, write: Callable[[bool], _Fact], *, coverage: _CoverageCapture | None = None,
         settle_coverage: Callable[[], None] | None = None,
     ) -> BehaviorSubmission[_Fact]:
         with self._condition:
             if self._closed:
                 return BehaviorSubmission(None, "closed")
+            attempt = coverage.attempt if coverage is not None else None
+            intake = attempt if attempt is not None else coverage
             reason = _ordinary_capacity_reason(
                 items=self._items + 1, item_limit=self._max_items,
                 used_bytes=self._bytes + size, byte_limit=self._max_bytes,
             )
             if reason is not None:
-                self._note_loss(reason, coverage)
+                self._note_loss(reason, intake)
                 return BehaviorSubmission(None, reason)
             completion: Future[_Fact | _Failure] = Future()
-            self._queue.append(_Work(scope, size, write, completion, coverage, settle_coverage))
+            self._queue.append(_Work(scope, size, write, completion, coverage, attempt, settle_coverage))
             self._scope_items[scope] = self._scope_items.get(scope, 0) + 1
-            if coverage is not None:
-                coverage.pending += 1
+            if intake is not None:
+                intake.pending += 1
             self._items += 1
             self._bytes += size
             self._condition.notify_all()
@@ -153,7 +156,17 @@ class _BehaviorWriter(Generic[_Fact]):
         with self._condition:
             return coverage.pending, coverage.lost
 
-    def _note_loss(self, reason: _LossReason, coverage: _CoverageCapture | None = None) -> None:
+    def resolve_coverage_attempt(
+        self, coverage: _CoverageCapture, attempt: _CoverageAttempt, *, rolled_back: bool,
+    ) -> None:
+        with self._condition:
+            if rolled_back:
+                coverage.pending += attempt.pending
+                coverage.lost = min(coverage.lost + attempt.lost, _MAX_COUNT)
+            attempt.rolled_back = rolled_back
+            self._condition.notify_all()
+
+    def _note_loss(self, reason: _LossReason, coverage: _CoverageCapture | _CoverageAttempt | None = None) -> None:
         self._loss_counts[reason] = min(self._loss_counts[reason] + 1, _MAX_COUNT)
         if coverage is not None:
             coverage.lost = min(coverage.lost + 1, _MAX_COUNT)
@@ -165,13 +178,19 @@ class _BehaviorWriter(Generic[_Fact]):
                 if not self._queue:
                     return
                 work = self._queue.popleft()
-            result = self._write(work)
+                coverage = work.coverage
+                attempt = work.attempt
+                if attempt is not None:
+                    self._condition.wait_for(lambda: attempt.rolled_back is not None)
+                    if not attempt.rolled_back:
+                        coverage = None
+            result = self._write(work, coverage is not None)
             with self._condition:
                 if isinstance(result, _Failure) and result.reason != "invalid_fact":
-                    self._note_loss(result.reason, work.coverage)
-                if work.coverage is not None:
-                    work.coverage.pending -= 1
-            if work.settle_coverage is not None:
+                    self._note_loss(result.reason, coverage)
+                if coverage is not None:
+                    coverage.pending -= 1
+            if coverage is not None and work.settle_coverage is not None:
                 try:
                     work.settle_coverage()
                 except BaseException:
@@ -186,13 +205,13 @@ class _BehaviorWriter(Generic[_Fact]):
                 self._items -= 1
                 self._bytes -= work.size
                 work.completion.set_result(result)
-                del work, result
+                del work, result, coverage, attempt
                 self._condition.notify_all()
 
     @staticmethod
-    def _write(work: _Work[_Fact]) -> _Fact | _Failure:
+    def _write(work: _Work[_Fact], admitted_before_completion: bool) -> _Fact | _Failure:
         try:
-            return work.write()
+            return work.write(admitted_before_completion)
         except sqlite3.Error:
             return _Failure("storage_error")
         except ValueError as error:

@@ -25,6 +25,7 @@ from ._behavior_authority import (
 )
 from ._behavior_coverage import (
     BehaviorCoverage,
+    _CoverageAttempt,
     _CoverageCapture,
     _CoverageCompletion,
     close_coverage,
@@ -627,6 +628,11 @@ class _Scenario:
         }
         size = len(json_text((row, artifact)).encode("utf-8"))
         recorder = self._recorder
+        persist_source = self._persist_source_event
+
+        def persist(admitted_before_completion: bool) -> BehaviorEvent:
+            return persist_source(row, artifact, admitted_before_completion=admitted_before_completion)
+
         with recorder._state_lock:
             if not self._accepting:
                 raise RuntimeError("Record behavior inside its scenario context.")
@@ -640,9 +646,7 @@ class _Scenario:
                     capture = declared
                     settle = partial(self._settle_coverage, identifier, capture)
             submission = recorder._writer.admit(
-                self._execution_id, size,
-                partial(self._persist_source_event, row, artifact, admitted_before_completion=capture is not None),
-                coverage=capture, settle_coverage=settle,
+                self._execution_id, size, persist, coverage=capture, settle_coverage=settle,
             )
         return submission if defer else submission.result()
 
@@ -1019,19 +1023,27 @@ class _Scenario:
                         declared = self._coverage_captures.get(identifier)
                         if declared is not None and declared.accepting:
                             capture = declared
-                            # Only observations admitted before this completion can affect its verdict.
-                            capture.accepting = False
+                            capture.attempt = _CoverageAttempt()
                     pending, lost = recorder._writer.coverage_state(capture) if capture is not None else (0, 0)
                     close_coverage(connection, scope, coverage, completion, capture_loss=lost, pending=pending)
             except BaseException:
                 if capture is not None:
-                    with recorder._state_lock:
-                        capture.accepting = True
+                    self._resolve_coverage_attempt(capture, rolled_back=True)
                 raise
             if capture is not None:
                 capture.completion = completion
                 capture.stored = lost
                 capture.needs_refresh = pending > 0
+                self._resolve_coverage_attempt(capture, rolled_back=False)
+
+    def _resolve_coverage_attempt(self, capture: _CoverageCapture, *, rolled_back: bool) -> None:
+        recorder = self._recorder
+        with recorder._state_lock:
+            attempt = capture.attempt
+            assert attempt is not None
+            capture.attempt = None
+            capture.accepting = rolled_back
+            recorder._writer.resolve_coverage_attempt(capture, attempt, rolled_back=rolled_back)
 
     def _settle_coverage(self, identifier: str, capture: _CoverageCapture) -> None:
         # Update the population before the writer releases this receipt. Never hold

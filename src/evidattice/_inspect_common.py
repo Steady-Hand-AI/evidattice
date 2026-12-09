@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 
+from ._behavior_coverage import utc_instant
 from ._behavior_values import CUTOFF_EVENT_KINDS, validate_stored_definition, validate_stored_measurement
 from ._logging import emit
 from ._storage import read_schema
@@ -477,6 +478,74 @@ def _verify_behavior_measurements(connection, check_deadline):
                               "The behavior recording contains an invalid measurement or metric definition.") from error
 
 
+def _stored_coverage_slots(encoded):
+    slots = parse_original_arguments(encoded)
+    if type(slots) is not list or any(type(slot) is not str or not slot for slot in slots):
+        raise ValueError("coverage inputs must be slot identifiers")
+    unique = set(slots)
+    if len(unique) != len(slots):
+        raise ValueError("coverage inputs must be distinct")
+    return unique
+
+
+def _verify_complete_coverage_claim(connection, row, check_deadline):
+    available = _stored_coverage_slots(row["available_inputs_json"])
+    sampling = parse_original_arguments(row["sampling_json"])
+    if (row["loss_count"] != 0 or type(sampling) is not dict or sampling.get("sampled", False) is not False
+            or _stored_coverage_slots(row["expected_inputs_json"]) != available):
+        raise ValueError("complete coverage requires every expected input without loss or sampling")
+    start, end = utc_instant(row["window_start"]), utc_instant(row["window_end"])
+    if start >= end:
+        raise ValueError("coverage requires a nonempty observation window")
+
+    scope = tuple(row[name] for name in ("run_id", "execution_id", "source_id", "family", "coverage_id"))
+    receipts = (
+        "FROM events WHERE run_id=? AND execution_id=? AND source_id=? AND family=? "
+        "AND provenance='observed' AND witness_class='boundary_adapter' "
+        "AND json_extract(details_json, '$.coverage.coverage_id')=?"
+    )
+    with closing(connection.execute(
+        f"SELECT event_id,observed_at,monotonic_ns,details_json {receipts} "
+        "AND json_type(details_json, '$.coverage.input_id') IS 'null' LIMIT 2", scope,
+    )) as terminal_receipts:
+        terminal = terminal_receipts.fetchone()
+        if terminal is None or terminal["event_id"] != row["completion_event_id"] or terminal_receipts.fetchone():
+            raise ValueError("complete coverage requires one scoped boundary terminal receipt")
+    terminal_detail = parse_original_arguments(terminal["details_json"])["coverage"]
+    terminal_loss = terminal_detail.get("loss_count")
+    terminal_ns = terminal["monotonic_ns"]
+    if (terminal_ns is None or utc_instant(terminal["observed_at"]) < end
+            or type(terminal_loss) is not int or terminal_loss != 0 or terminal_detail.get("sampled") is not False):
+        raise ValueError("the terminal receipt does not substantiate complete coverage")
+
+    with closing(connection.execute(
+        f"SELECT json_extract(details_json, '$.coverage.input_id'),observed_at,monotonic_ns {receipts} "
+        "AND json_type(details_json, '$.coverage.input_id') IS 'text'", scope,
+    )) as inputs:
+        for slot, observed_at, observed_ns in inputs:
+            check_deadline()
+            if observed_ns is None or observed_ns >= terminal_ns or not start <= utc_instant(observed_at) < end:
+                raise ValueError("complete coverage contains a late input receipt")
+            if slot not in available:
+                raise ValueError("complete coverage contains an unexpected or duplicate input receipt")
+            available.remove(slot)
+    if available:
+        raise ValueError("complete coverage contains an unwitnessed available input")
+
+
+def _verify_behavior_coverage(connection, check_deadline):
+    try:
+        check_deadline()
+        with closing(connection.execute("SELECT * FROM coverage WHERE status='complete'")) as rows:
+            for row in rows:
+                check_deadline()
+                _verify_complete_coverage_claim(connection, row, check_deadline)
+    except (ValueError, RecursionError) as error:
+        check_deadline()
+        raise InspectionError("recording_unreadable", "storage_failure",
+                              "The behavior recording contains a contradictory complete coverage claim.") from error
+
+
 def _verify_behavior_schema(connection, check_deadline):
     expected = _behavior_schema_objects()
     names = tuple(name for _, name in expected)
@@ -504,6 +573,7 @@ def _verify_behavior_schema(connection, check_deadline):
         _verify_cutoff_endpoints(connection, check_deadline)
         _verify_cutoff_outcomes(connection)
         _verify_behavior_measurements(connection, check_deadline)
+        _verify_behavior_coverage(connection, check_deadline)
     finally:
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
 
