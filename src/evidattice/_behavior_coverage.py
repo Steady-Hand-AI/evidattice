@@ -18,6 +18,18 @@ class BehaviorCoverage:
     _execution_id: str
 
 
+@dataclass(slots=True)
+class _CoverageCapture:
+    """Account for downstream capture loss on a declared population."""
+
+    source_id: str
+    family: str
+    lost: int = 0  # Updated under the writer's condition.
+    stored: int = 0
+    completed: bool = False
+
+
+_MAX_LOSS = 2**63 - 1
 _FAMILIES = {
     "lifecycle", "check", "measurement", "http", "db", "messaging", "state", "business", "function",
 }
@@ -47,7 +59,7 @@ def coverage_json(value) -> str:
 
 
 def validate_coverage_limits(loss_count: int, sampled: bool) -> None:
-    if type(loss_count) is not int or not 0 <= loss_count < 2**63 or type(sampled) is not bool:
+    if type(loss_count) is not int or not 0 <= loss_count <= _MAX_LOSS or type(sampled) is not bool:
         raise ValueError("coverage loss must be a nonnegative count and sampled must be boolean")
 
 
@@ -101,6 +113,7 @@ def close_coverage(
     witness_id: str,
     *,
     loss_count: int,
+    capture_loss: int,
     sampled: bool,
     reason: str | None,
 ) -> None:
@@ -158,6 +171,7 @@ def close_coverage(
             on_time[slot] += 1
 
     available = [slot for slot in expected if slot in on_time]
+    loss_count = min(_MAX_LOSS, loss_count + capture_loss)
     if terminal_count > 1:
         reason = "conflicting_terminal_receipts"
     elif terminal_at < end:
@@ -179,4 +193,15 @@ def close_coverage(
         "UPDATE coverage SET available_inputs_json=?, completion_event_id=?, status=?, loss_count=?, "
         "sampling_json=?, reason=? WHERE run_id=? AND execution_id=? AND coverage_id=?",
         (coverage_json(available), witness_id, status, loss_count, coverage_json({"sampled": sampled}), reason, *key),
+    )
+
+
+def record_capture_loss(connection: Connection, scope: dict[str, str], identifier: str, count: int) -> None:
+    """Persist losses that were still pending at coverage completion."""
+    connection.execute(
+        "UPDATE coverage SET loss_count=loss_count+min(?, ?-loss_count), "
+        "status=CASE WHEN status='complete' THEN 'partial' ELSE status END, "
+        "reason=CASE WHEN reason IN ('conflicting_terminal_receipts','window_not_closed','sampled') "
+        "THEN reason ELSE 'lost_inputs' END WHERE run_id=? AND execution_id=? AND coverage_id=?",
+        (count, _MAX_LOSS, scope["run_id"], scope["execution_id"], identifier),
     )

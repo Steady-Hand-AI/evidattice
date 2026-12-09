@@ -2947,3 +2947,237 @@ def test_behavior_waiting_fact_freezes_retained_input_and_replays_after_scope_dr
     persisted = path.read_bytes()
     assert b"excluded-payload-value" not in persisted
     assert b"excluded-source-value" not in persisted
+
+
+@pytest.mark.parametrize("phase", ["scenario", "timeout", "deadline"])
+@pytest.mark.parametrize("native_outcome", ["returned", "exception"])
+@pytest.mark.parametrize("storage_fault", [False, True], ids=["healthy", "storage-error"])
+def test_behavior_storage_failure_at_scenario_or_cutoff_preserves_native_result(
+    tmp_path, phase, native_outcome, storage_fault,
+):
+    class NativeFailure(Exception):
+        pass
+
+    path = tmp_path / "scenario-or-cutoff.sqlite"
+    expected = object()
+    native_error = NativeFailure("original application failure")
+    body_ran = []
+
+    def work():
+        body_ran.append(True)
+        if native_outcome == "exception":
+            raise native_error
+        return expected
+
+    with BehaviorRecorder(path, tier="T2", allow_fields=["payload"]) as recorder:
+        with recorder.scenario("prior") as prior:
+            committed = prior.business_event(
+                "fixture.committed", source_id="fixture-source", source_event_id="prior-occurrence",
+                component="fixture", payload={"saved": 42},
+            )
+
+        if storage_fault:
+            with closing(sqlite3.connect(path)) as fault, fault:
+                if phase == "scenario":
+                    fault.execute(
+                        "CREATE TRIGGER inject_scenario_failure AFTER INSERT ON scenario_executions "
+                        "WHEN NEW.scenario_id='probe' "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic scenario storage failure'); END"
+                    )
+                else:
+                    fault.execute(
+                        "CREATE TRIGGER inject_cutoff_failure AFTER UPDATE OF status ON operations "
+                        "WHEN NEW.status='timeout' "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic cutoff storage failure'); END"
+                    )
+
+        def application():
+            with recorder.scenario("probe") as execution:
+                if phase == "scenario":
+                    return work()
+                with execution.wait("ordinary wait") as wait:
+                    try:
+                        return work()
+                    finally:
+                        wait.cutoff(phase, unfinished=True)
+
+        if native_outcome == "returned":
+            assert application() is expected
+        else:
+            with pytest.raises(NativeFailure) as raised:
+                application()
+            assert raised.value is native_error
+        assert body_ran == [True]
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        state, policy = reader.execute("SELECT close_state, policy_json FROM runs").fetchone()
+        assert (state, json.loads(policy)["capture_loss"]) == (
+            ("incomplete", {"storage_error": 1}) if storage_fault else ("clean", {})
+        )
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute(
+            "SELECT e.event_id,e.source_id,e.source_event_id,e.witness_class,a.body_text "
+            "FROM events e JOIN artifacts a ON (a.run_id,a.execution_id,a.artifact_id)="
+            "(e.run_id,e.execution_id,e.payload_ref)"
+        ).fetchall() == [(committed.event_id, "fixture-source", "prior-occurrence", "app_reported", '{"saved":42}')]
+
+        scenarios = reader.execute(
+            "SELECT scenario_id, native_outcome FROM scenario_executions ORDER BY scenario_id"
+        ).fetchall()
+        assert scenarios == (
+            [("prior", "returned")] if storage_fault and phase == "scenario"
+            else [("prior", "returned"), ("probe", native_outcome)]
+        )
+        observed_operations = reader.execute(
+            "SELECT o.status,o.native_outcome,start.kind,finish.kind FROM operations o "
+            "JOIN events start ON (start.run_id,start.execution_id,start.event_id)="
+            "(o.run_id,o.execution_id,o.start_event_id) "
+            "LEFT JOIN events finish ON (finish.run_id,finish.execution_id,finish.event_id)="
+            "(o.run_id,o.execution_id,o.end_event_id)"
+        ).fetchall()
+        cutoff_events = reader.execute(
+            "SELECT kind, witness_class FROM events WHERE kind IN ('function.timeout','function.deadline')"
+        ).fetchall()
+        if phase == "scenario":
+            assert (observed_operations, cutoff_events) == ([], [])
+        elif storage_fault:
+            assert cutoff_events == []
+            assert observed_operations in (
+                [(native_outcome, native_outcome, "function.start", f"function.{native_outcome}")],
+                [("incomplete", None, "function.start", None)],
+            )
+        else:
+            assert observed_operations == [("timeout", native_outcome, "function.start", f"function.{phase}")]
+            assert cutoff_events == [(f"function.{phase}", "app_reported")]
+
+
+@pytest.mark.parametrize(
+    "limits, loss_reason",
+    [
+        ({"max_pending_items": 1}, "queue_items"),
+        ({"max_pending_items": 8, "max_pending_bytes": 4096}, "queue_bytes"),
+        ({}, "storage_error"),
+    ],
+    ids=["item-capacity", "byte-capacity", "storage-failure"],
+)
+def test_behavior_capture_loss_is_scoped_to_the_affected_coverage(tmp_path, monkeypatch, limits, loss_reason):
+    from evidattice import RecorderError, behavior
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    # Advance across the window deterministically. The worker, independent
+    # source and recording all exercise real SQLite operations.
+    start, end = "2026-01-01T00:00:00+00:00", "2026-01-01T00:01:00+00:00"
+    now = "2026-01-01T00:00:30+00:00"
+    monkeypatch.setattr(behavior, "_now", lambda: now)
+    source = tmp_path / "source.sqlite"
+    fixtures = [
+        ("affected-input", "affected", "receipt", 0),
+        ("healthy-input", "healthy", "receipt", 0),
+        ("holding", None, None, 2200),
+        ("lost", "affected", "receipt", 2200),
+        ("affected-terminal", "affected", None, 0),
+        ("healthy-terminal", "healthy", None, 0),
+    ]
+    with closing(sqlite3.connect(source)) as fixture, fixture:
+        fixture.execute("CREATE TABLE receipts (occurrence TEXT PRIMARY KEY, population TEXT, slot TEXT, size INT)")
+        fixture.executemany("INSERT INTO receipts VALUES (?, ?, ?, ?)", fixtures)
+
+    requested, populations = None, {}
+
+    def observe():
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+            occurrence, population, slot, size = reader.execute(
+                "SELECT occurrence, population, slot, size FROM receipts WHERE occurrence=?", (requested,),
+            ).fetchone()
+        return BehaviorObservation(
+            occurrence, coverage=populations.get(population), input_id=slot,
+            payload={"fixture": occurrence, "value": "v" * size},
+        )
+
+    producer = BehaviorProducer("receipt-reader", "fixture-source", "db", "fixture.receipt", "ledger",
+                                mode="observe", observer=observe)
+    recording = tmp_path / "coverage.sqlite"
+    blocked, release = Event(), Event()
+    hold_occurrence = "lost" if loss_reason == "storage_error" else "holding"
+    insert = behavior.insert_row
+
+    def stall(connection, table, row, **kwargs):
+        if table == "events" and row["source_event_id"] == hold_occurrence:
+            blocked.set()
+            assert release.wait(10)
+        return insert(connection, table, row, **kwargs)
+
+    monkeypatch.setattr(behavior, "insert_row", stall)
+    surviving = {}
+    with BehaviorRecorder(recording, tier="T2", allow_fields=["payload"], producers=[producer], **limits) as recorder:
+        with recorder.scenario("ledger") as execution:
+            def emit(occurrence, *, defer=False):
+                nonlocal requested
+                requested = occurrence
+                return execution.observe_event(producer, defer=defer)
+
+            for population in ("affected", "healthy"):
+                populations[population] = execution.declare_coverage(
+                    source_id="fixture-source", family="db", population={"population": population},
+                    predicate={"kind": "receipt"}, window_start=start, window_end=end,
+                    terminal_barrier="sealed", expected_inputs=["receipt"],
+                )
+                surviving[f"{population}-input"] = emit(f"{population}-input")
+
+            if loss_reason == "storage_error":
+                with closing(sqlite3.connect(recording)) as fault, fault:
+                    fault.execute(
+                        "CREATE TRIGGER inject_scoped_loss BEFORE INSERT ON events WHEN NEW.source_event_id='lost' "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic scoped SQLite failure'); END"
+                    )
+            held = emit(hold_occurrence, defer=True)
+            try:
+                assert blocked.wait(5)
+                assert held.accepted and held.state == "pending"
+                if loss_reason != "storage_error":
+                    dropped = emit("lost", defer=True)
+                    assert not dropped.accepted and dropped.state == "rejected" and dropped.reason == loss_reason
+            finally:
+                release.set()
+            if loss_reason == "storage_error":
+                with pytest.raises(RecorderError, match="storage_error"):
+                    held.result(5)
+                assert held.accepted and held.state == "failed" and held.reason == loss_reason
+            else:
+                surviving["holding"] = held.result(5)
+
+            assert recorder.loss_counts == {loss_reason: 1}
+            now = end
+            for population, coverage in populations.items():
+                occurrence = f"{population}-terminal"
+                surviving[occurrence] = emit(occurrence)
+                execution.complete_coverage(coverage, witness=surviving[occurrence])
+
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        state, policy = reader.execute("SELECT close_state, policy_json FROM runs").fetchone()
+        assert (state, json.loads(policy)["capture_loss"]) == ("incomplete", {loss_reason: 1})
+        assert reader.execute(
+            "SELECT e.source_event_id,e.event_id,e.execution_id,e.source_id,e.family,e.provenance,e.witness_class, "
+            "       json_extract(e.details_json,'$.coverage.coverage_id'), "
+            "       json_extract(e.details_json,'$.coverage.input_id'),json_extract(a.body_text,'$.fixture') "
+            "FROM events e JOIN artifacts a ON (e.run_id,e.execution_id,e.payload_ref)=(a.run_id,a.execution_id,a.artifact_id) "
+            "ORDER BY e.source_event_id"
+        ).fetchall() == [
+            (occurrence, surviving[occurrence].event_id, execution.execution_id, "fixture-source", "db", "observed",
+             "boundary_adapter", None if population is None else populations[population].coverage_id, slot, occurrence)
+            for occurrence, population, slot, _ in sorted(fixtures) if occurrence in surviving
+        ]
+        assert reader.execute("SELECT count(*) FROM events").fetchone() == (len(surviving),)
+        assert reader.execute("SELECT count(*) FROM artifacts").fetchone() == (len(surviving),)
+        assert reader.execute(
+            "SELECT coverage_id,execution_id,source_id,family,expected_inputs_json,available_inputs_json, "
+            "       completion_event_id,status,loss_count,reason "
+            "FROM coverage ORDER BY json_extract(population_json,'$.population')"
+        ).fetchall() == [
+            (populations[population].coverage_id, execution.execution_id, "fixture-source", "db", '["receipt"]',
+             '["receipt"]', surviving[f"{population}-terminal"].event_id, status, loss_count, reason)
+            for population, status, loss_count, reason in (
+                ("affected", "partial", 1, "lost_inputs"), ("healthy", "complete", 0, None),
+            )
+        ]

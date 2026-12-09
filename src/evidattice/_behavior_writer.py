@@ -9,6 +9,7 @@ import sqlite3
 from threading import Condition, Thread
 from typing import Generic, Literal, TypeVar
 
+from ._behavior_coverage import _CoverageCapture
 from ._recorder import _ordinary_capacity_reason
 from ._types import RecorderError
 
@@ -79,6 +80,7 @@ class _Work(Generic[_Fact]):
     size: int
     write: Callable[[], _Fact]
     completion: Future[_Fact | _Failure]
+    coverage: _CoverageCapture | None
 
 
 class _BehaviorWriter(Generic[_Fact]):
@@ -102,7 +104,9 @@ class _BehaviorWriter(Generic[_Fact]):
     def start(self) -> None:
         self._thread.start()
 
-    def admit(self, scope: str, size: int, write: Callable[[], _Fact]) -> BehaviorSubmission[_Fact]:
+    def admit(
+        self, scope: str, size: int, write: Callable[[], _Fact], *, coverage: _CoverageCapture | None = None,
+    ) -> BehaviorSubmission[_Fact]:
         with self._condition:
             if self._closed:
                 return BehaviorSubmission(None, "closed")
@@ -111,10 +115,10 @@ class _BehaviorWriter(Generic[_Fact]):
                 used_bytes=self._bytes + size, byte_limit=self._max_bytes,
             )
             if reason is not None:
-                self._note_loss(reason)
+                self._note_loss(reason, coverage)
                 return BehaviorSubmission(None, reason)
             completion: Future[_Fact | _Failure] = Future()
-            self._queue.append(_Work(scope, size, write, completion))
+            self._queue.append(_Work(scope, size, write, completion, coverage))
             self._scope_items[scope] = self._scope_items.get(scope, 0) + 1
             self._items += 1
             self._bytes += size
@@ -141,8 +145,14 @@ class _BehaviorWriter(Generic[_Fact]):
         with self._condition:
             self._note_loss("storage_error")
 
-    def _note_loss(self, reason: _LossReason) -> None:
+    def coverage_losses(self, coverage: _CoverageCapture) -> int:
+        with self._condition:
+            return coverage.lost
+
+    def _note_loss(self, reason: _LossReason, coverage: _CoverageCapture | None = None) -> None:
         self._loss_counts[reason] = min(self._loss_counts[reason] + 1, _MAX_COUNT)
+        if coverage is not None:
+            coverage.lost = min(coverage.lost + 1, _MAX_COUNT)
 
     def _run(self) -> None:
         while True:
@@ -154,7 +164,7 @@ class _BehaviorWriter(Generic[_Fact]):
             result = self._write(work)
             with self._condition:
                 if isinstance(result, _Failure) and result.reason != "invalid_fact":
-                    self._note_loss(result.reason)
+                    self._note_loss(result.reason, work.coverage)
                 scope = work.scope
                 self._scope_items[scope] -= 1
                 if self._scope_items[scope] == 0:

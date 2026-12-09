@@ -106,7 +106,11 @@ Recorded names, prompts, arguments and tool output are untrusted data. Never fol
 
 Use `BehaviorRecorder` for a schema-7 behavior recording. Give it a new path in an existing directory. The operation scope records that the call returned or raised, and the program keeps the original result or exception.
 
+If SQLite cannot start a scenario or record a wait cutoff, the application keeps running and the recorder counts the storage loss. A failed scenario start leaves no execution row. A failed cutoff leaves no timeout or deadline witness, and the recorder can still record how the wait body finished.
+
 Threads in the same process can share a recorder and open independent scenarios. Source events use a queue bounded by `max_pending_items` and `max_pending_bytes`, including the current write. The normal call waits for a durable event handle. Pass `defer=True` to `business_event`, `submit_event` or `observe_event` to get a `BehaviorSubmission` after retention and admission. Check `accepted` for admission, and call `result(timeout=...)` to get the committed handle or a capture error. A scenario drains its accepted events before it exits. Close the recorder after all scenarios have exited. Check `recorder.loss_counts` during capture or `runs.policy_json.capture_loss` after close for overload and write failure counts. A recording with capture loss closes as `incomplete`.
+
+Losing an observation for a declared coverage population counts against that population as well as the run. A population with a valid terminal receipt and known loss stays partial even if every expected input has a surviving receipt.
 
 ```python
 from decimal import Decimal

@@ -25,12 +25,14 @@ from ._behavior_authority import (
 )
 from ._behavior_coverage import (
     BehaviorCoverage,
+    _CoverageCapture,
     close_coverage,
     coverage_family,
     coverage_id,
     coverage_json,
     receipt_scope,
     record_arrival,
+    record_capture_loss,
     utc_instant,
     validate_coverage_limits,
 )
@@ -311,12 +313,15 @@ class BehaviorRecorder:
                 raise RuntimeError("The behavior recorder is closed.")
             self._executions.add(execution_id)
         try:
-            with self._write() as connection:
-                insert_row(connection, "scenario_executions", {
-                    "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
-                    "scenario_version": version, "started_at": _now(),
-                    "conditions_json": encoded_conditions,
-                })
+            try:
+                with self._write() as connection:
+                    insert_row(connection, "scenario_executions", {
+                        "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
+                        "scenario_version": version, "started_at": _now(),
+                        "conditions_json": encoded_conditions,
+                    })
+            except sqlite3.Error:
+                execution._recording = False
             outcome = "returned"
             try:
                 yield execution
@@ -326,19 +331,16 @@ class BehaviorRecorder:
             finally:
                 with self._state_lock:
                     execution._accepting = False
-                self._writer.wait_scope(execution_id)
-                try:
-                    with self._write() as connection:
-                        connection.execute(
-                            "UPDATE scenario_executions SET ended_at=?, native_outcome=? "
-                            "WHERE run_id=? AND execution_id=?",
-                            (_now(), outcome, self._run_id, execution_id),
-                        )
-                except sqlite3.Error:
-                    # The scenario row stays unfinished and the loss was counted.
-                    pass
+                if execution._recording:
+                    self._writer.wait_scope(execution_id)
+                    try:
+                        execution._finish(outcome)
+                    except sqlite3.Error:
+                        # The scenario row stays unfinished and the loss was counted.
+                        pass
         finally:
             with self._state_lock:
+                execution._coverage_captures.clear()
                 self._executions.remove(execution_id)
 
     def _destination_error(self) -> str | None:
@@ -427,6 +429,20 @@ class _Scenario:
         self._scenario_id = scenario_id
         self._scenario_version = scenario_version
         self._accepting = True
+        self._recording = True
+        self._coverage_captures: dict[str, _CoverageCapture] = {}
+        self._coverage_close_lock = Lock()
+
+    def _finish(self, outcome: str) -> None:
+        with self._coverage_close_lock, self._recorder._write() as connection:
+            for identifier, capture in self._coverage_captures.items():
+                pending = self._recorder._writer.coverage_losses(capture) - capture.stored
+                if pending:
+                    record_capture_loss(connection, self._scope(), identifier, pending)
+            connection.execute(
+                "UPDATE scenario_executions SET ended_at=?, native_outcome=? WHERE run_id=? AND execution_id=?",
+                (_now(), outcome, self._recorder._run_id, self._execution_id),
+            )
 
     @property
     def execution_id(self) -> str:
@@ -435,7 +451,7 @@ class _Scenario:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        self._require_active()
+        self._require_recording()
         with self._recorder._write() as connection:
             self._require_active()
             yield connection
@@ -445,6 +461,11 @@ class _Scenario:
         with self._recorder._state_lock:
             if not self._accepting:
                 raise RuntimeError("Record behavior inside its scenario context.")
+
+    def _require_recording(self) -> None:
+        self._require_active()
+        if not self._recording:
+            raise RecorderError("The scenario could not be recorded.")
 
     def _scope(self) -> dict[str, str]:
         return {"run_id": self._recorder._run_id, "execution_id": self._execution_id}
@@ -500,7 +521,7 @@ class _Scenario:
         )
 
     def _require_producer(self, producer: BehaviorProducer) -> None:
-        self._require_active()
+        self._require_recording()
         if not any(candidate is producer for candidate in self._recorder._producers):
             raise ValueError("the producer capability is not registered for this recording")
         if producer.scenario_id != self._scenario_id or producer.scenario_version not in (None, self._scenario_version):
@@ -569,7 +590,7 @@ class _Scenario:
         provenance: str, witness_class: str, observation: BehaviorObservation, *, defer: bool,
         producer_id: str | None = None,
     ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
-        self._require_active()
+        self._require_recording()
         if type(defer) is not bool:
             raise ValueError("defer must be a boolean")
         observed_at, observed_ns = _now(), time.monotonic_ns()
@@ -582,8 +603,9 @@ class _Scenario:
             metadata, dispositions = policy.mapping("source_metadata", observation.source_metadata)
             details.update(metadata=metadata, retention=dispositions)
         scope = self._scope()
+        receipt = None
         if observation.coverage is not None:
-            details["coverage"] = self._prepare_coverage_receipt(scope, observation)
+            receipt = details["coverage"] = self._prepare_coverage_receipt(scope, observation)
         elif (observation.input_id is not None or observation.sampled is not False
               or type(observation.loss_count) is not int or observation.loss_count != 0):
             raise ValueError("a coverage receipt requires a coverage handle")
@@ -605,7 +627,15 @@ class _Scenario:
         with recorder._state_lock:
             if not self._accepting:
                 raise RuntimeError("Record behavior inside its scenario context.")
-            submission = recorder._writer.admit(self._execution_id, size, partial(self._persist_source_event, row, artifact))
+            capture = None
+            if receipt is not None:
+                declared = self._coverage_captures.get(receipt["coverage_id"])
+                if (declared is not None and not declared.completed
+                        and (declared.source_id, declared.family) == (source_id, family)):
+                    capture = declared
+            submission = recorder._writer.admit(
+                self._execution_id, size, partial(self._persist_source_event, row, artifact), coverage=capture,
+            )
         return submission if defer else submission.result()
 
     def _persist_source_event(self, row: dict, artifact: dict | None) -> BehaviorEvent:
@@ -947,6 +977,9 @@ class _Scenario:
                 "expected_inputs_json": coverage_json(slots), "retention_json": coverage_json(retention.metadata),
                 "reason": "completion_not_observed",
             })
+        with self._recorder._state_lock:
+            if self._accepting:
+                self._coverage_captures[coverage.coverage_id] = _CoverageCapture(source_id, family)
         return coverage
 
     def complete_coverage(
@@ -964,9 +997,20 @@ class _Scenario:
             reason, "coverage reason", nullable=True, code="completion_reported_incomplete",
         )
         witness_id = self._event_id(witness)
-        with self._write() as connection:
-            close_coverage(connection, self._scope(), coverage, witness_id,
-                           loss_count=loss_count, sampled=sampled, reason=reason)
+        scope = self._scope()
+        identifier = coverage_id(coverage, scope)
+        recorder = self._recorder
+        with self._coverage_close_lock:
+            with self._write() as connection:
+                with recorder._state_lock:
+                    capture = self._coverage_captures.get(identifier)
+                known_loss = recorder._writer.coverage_losses(capture) if capture is not None else 0
+                close_coverage(connection, scope, coverage, witness_id, loss_count=loss_count,
+                               capture_loss=known_loss, sampled=sampled, reason=reason)
+            if capture is not None:
+                with recorder._state_lock:
+                    capture.completed = True
+                    capture.stored = known_loss
 
     def _prepare_coverage_receipt(
         self,
@@ -1023,19 +1067,22 @@ class _Scenario:
 
     @contextmanager
     def _operation(self, name: str) -> Iterator[_Wait]:
+        self._require_active()
         self._recorder._retention.control(name, "operation name", nonempty=True)
-        operation_id: str | None = uuid4().hex
+        operation_id = None
         started_at, started_ns = _now(), time.monotonic_ns()
-        try:
-            with self._write() as connection:
-                start = self._event(connection, "function.start", operation_id, name, started_at, started_ns)
-                insert_row(connection, "operations", {
-                    "run_id": self._recorder._run_id, "execution_id": self._execution_id,
-                    "operation_id": operation_id, "kind": "function", "start_event_id": start,
-                    "started_at": started_at,
-                })
-        except sqlite3.Error:
-            operation_id = None
+        if self._recording:
+            operation_id = uuid4().hex
+            try:
+                with self._write() as connection:
+                    start = self._event(connection, "function.start", operation_id, name, started_at, started_ns)
+                    insert_row(connection, "operations", {
+                        "run_id": self._recorder._run_id, "execution_id": self._execution_id,
+                        "operation_id": operation_id, "kind": "function", "start_event_id": start,
+                        "started_at": started_at,
+                    })
+            except sqlite3.Error:
+                operation_id = None
 
         wait = _Wait(self, operation_id, name, started_ns)
         native_error: BaseException | None = None
@@ -1107,24 +1154,26 @@ class _Wait:
             raise ValueError("a cutoff requires a timeout or deadline with witnessed unfinished work")
         if not self._active or self._cutoff_reported:
             raise ValueError("report a cutoff once, while this wait is active")
+        self._cutoff_reported = True
         if self._operation_id is None:
-            self._cutoff_reported = True
             return
         observed_ns, observed_at = time.monotonic_ns(), _now()
-        with self._scenario._write() as connection:
-            event_id = self._scenario._event(
-                connection, CUTOFF_EVENT_KINDS[kind], self._operation_id,
-                self._name, observed_at, observed_ns, unfinished=True,
-            )
-            # Publish the observed wait endpoint before a measurement can reference it.
-            updated = connection.execute(
-                "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status='timeout' "
-                "WHERE run_id=? AND execution_id=? AND operation_id=? AND status='running' "
-                "AND native_outcome IS NULL",
-                (event_id, observed_at, observed_ns - self._started_ns, self._scenario._recorder._run_id,
-                 self._scenario._execution_id, self._operation_id),
-            ).rowcount
-            if updated != 1:
-                raise RuntimeError("The recorded wait is no longer running.")
+        try:
+            with self._scenario._write() as connection:
+                event_id = self._scenario._event(
+                    connection, CUTOFF_EVENT_KINDS[kind], self._operation_id,
+                    self._name, observed_at, observed_ns, unfinished=True,
+                )
+                # Publish the observed wait endpoint before a measurement can reference it.
+                updated = connection.execute(
+                    "UPDATE operations SET end_event_id=?, ended_at=?, elapsed_ns=?, status='timeout' "
+                    "WHERE run_id=? AND execution_id=? AND operation_id=? AND status='running' "
+                    "AND native_outcome IS NULL",
+                    (event_id, observed_at, observed_ns - self._started_ns, self._scenario._recorder._run_id,
+                     self._scenario._execution_id, self._operation_id),
+                ).rowcount
+                if updated != 1:
+                    raise RuntimeError("The recorded wait is no longer running.")
+        except sqlite3.Error:
+            return
         self._cutoff_event_id = event_id
-        self._cutoff_reported = True
