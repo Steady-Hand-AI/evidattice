@@ -1155,3 +1155,262 @@ def test_relationship_submission_rejects_invalid_references_without_partial_writ
             (first_id, first.event_id, order.object_id, "subject"),
             (second_id, second.event_id, order.object_id, "same run"),
         ]
+
+
+def _stage1_vocabulary_bytes():
+    from importlib.resources import files
+
+    return files("evidattice").joinpath("stage1_vocabulary.json").read_bytes()
+
+
+def test_stage1_vocabulary_resource_is_frozen():
+    resource = _stage1_vocabulary_bytes()
+    assert sha256(resource).hexdigest() == "476691679a9a22f4e87689849c26220c1298480118b5871e8d77a1cdb6ea41d4"
+    vocabulary = json.loads(resource)
+    assert type(vocabulary["schema_version"]) is int and vocabulary["schema_version"] == vocabulary["stage"] == 1
+    assert set(vocabulary["source_families"]) == {"events", "operations", "measurements", "object_states"}
+    assert vocabulary["scope"]["grain"] == ["execution", "canonical_object"]
+    assert vocabulary["definitions"]["identity"] == ["namespace", "metric_key", "metric_version"]
+    assert set(vocabulary["aggregates"]) == {
+        "count", "distinct_count", "sum", "min", "max", "value", "state", "first", "last",
+    }
+    assert vocabulary["filters"]["truth"] == ["T", "F", "U"]
+
+
+def test_stage1_selectors_recover_committed_counts_and_four_families(tmp_path):
+    ledger = tmp_path / "ledger.sqlite"
+    recording = tmp_path / "behavior.sqlite"
+    count_statement = "SELECT count(*) FROM ledger"
+    expected = {}
+    with closing(sqlite3.connect(ledger, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE ledger (marker INTEGER PRIMARY KEY)")
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader, \
+                BehaviorRecorder(recording) as recorder:
+            for committed_count in (0, 2):
+                with recorder.scenario("read committed ledger") as execution:
+                    with execution.operation("ledger count"):
+                        writer.execute("BEGIN")
+                        writer.executemany("INSERT INTO ledger VALUES (?)", ((n,) for n in range(committed_count)))
+                        writer.execute("COMMIT")
+                        writer.execute("BEGIN")
+                        writer.execute("INSERT INTO ledger VALUES (-1)")
+                        assert writer.execute(count_statement).fetchone() == (committed_count + 1,)
+                        assert reader.execute(count_statement).fetchone() == (committed_count,)
+                        writer.execute("ROLLBACK")
+                        observed_count, = reader.execute(count_statement).fetchone()
+                    assert observed_count == committed_count
+                    execution.measure("committed-rows", observed_count, namespace="ledger", value_type="int",
+                                      scale="count", unit="row")
+                    event = execution.business_event(
+                        "ledger.counted", source_id="ledger-observer",
+                        source_event_id=f"read-{committed_count}", component="ledger",
+                    )
+                    item = execution.record_object("ledger")
+                    execution.state(item, event, phase="after", projection="row-count")
+                    expected[execution.execution_id] = committed_count, event.event_id, item.object_id
+
+    assert not list(tmp_path.glob("behavior.sqlite-*"))
+    vocabulary = json.loads(_stage1_vocabulary_bytes())
+    count_column = vocabulary["typed_storage"]["value"]["int"]
+    assert count_column == "value_int"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as stored:
+        run_id, close_state = stored.execute("SELECT run_id, close_state FROM runs").fetchone()
+        assert close_state == "clean"
+        definition, = stored.execute(
+            "SELECT definition_id FROM metric_definitions WHERE namespace=? AND metric_key=? AND metric_version=? "
+            "AND value_type=? AND scale=? AND unit=? AND grain=?",
+            ("ledger", "committed-rows", 1, "int", "count", "row", "execution"),
+        ).fetchone()
+
+        def read_family(family, selectors, execution_id):
+            assert set(selectors) <= vocabulary["source_families"][family].keys()
+            columns = ", ".join(count_column if selector == "value" else selector for selector in selectors)
+            return stored.execute(
+                f"SELECT {columns} FROM {family} WHERE run_id=? AND execution_id=?", (run_id, execution_id),
+            ).fetchall()
+
+        for execution_id, (count, event_id, object_id) in expected.items():
+            measurement, = read_family(
+                "measurements",
+                ("definition_id", "subject_id", "grain", "value_type", "status", "value", "origin",
+                 "source_id", "witness_event_id"),
+                execution_id,
+            )
+            assert measurement[:7] == (definition, execution_id, "execution", "int", "present", count, "declared")
+            assert type(measurement[5]) is int
+            events = {event[0]: event[1:] for event in read_family(
+                "events", ("event_id", "family", "kind", "source_id", "witness_class"), execution_id,
+            )}
+            assert events[event_id] == ("business", "ledger.counted", "ledger-observer", "app_reported")
+            assert events[measurement[8]] == ("measurement", "measurement.recorded", measurement[7], "app_reported")
+
+            operation, = read_family(
+                "operations", ("kind", "status", "native_outcome", "start_event_id", "end_event_id"), execution_id,
+            )
+            assert operation[:3] == ("function", "returned", "returned")
+            assert events[operation[3]][:2] == ("function", "function.start")
+            assert events[operation[4]][:2] == ("function", "function.returned")
+            assert read_family(
+                "object_states", ("object_id", "event_id", "phase", "projection", "state_ref"), execution_id,
+            ) == [(object_id, event_id, "after", "row-count", None)]
+
+
+def test_metric_admissibility_comparison_context():
+    from dataclasses import replace
+
+    from evidattice._metric_admissibility import (
+        ApprovedUnitConversion, MetricDefinition, MetricOperand, metric_admissible,
+    )
+
+    provider = MetricDefinition(
+        namespace="provider", metric_key="effects", metric_version=1, value_type="int",
+        scale="count", unit="1", dimension="occurrences", grain="execution",
+        cardinality="occurrences", population="settled-effects", source="provider-receipt",
+        witness="boundary", retention="count-only",
+    )
+    left = MetricOperand(provider, 2)
+    later = replace(provider, metric_version=2)
+    assert metric_admissible("historical", "equality", left, MetricOperand(later, 3))
+    for incompatible in (
+        replace(later, metric_key="refunds"),
+        replace(later, namespace="app"),
+        replace(later, cardinality="distinct"),
+        replace(later, population="all-effects"),
+        replace(later, witness="app-reported"),
+        replace(later, retention="different-policy"),
+        replace(later, aggregation="additive"),
+    ):
+        assert not metric_admissible("historical", "equality", left, MetricOperand(incompatible, 2))
+
+    ledger = replace(provider, namespace="app", metric_key="resulting-rows",
+                     population="committed-ledger", source="ledger-readback", witness="app-reported")
+    right = MetricOperand(ledger, 2)
+    applicable = {"target_grain": "execution", "applicable": True}
+    assert metric_admissible("cross_metric", "equality", left, right, **applicable)
+    assert not metric_admissible("historical", "equality", left, right)
+    assert not metric_admissible("cross_metric", "equality", left, right, target_grain="execution")
+    assert not metric_admissible("cross_metric", "equality", left, right, applicable=True)
+    assert not metric_admissible("cross_metric", "equality", left, right, target_grain="canonical_object", applicable=True)
+    for incompatible in (
+        MetricOperand(replace(ledger, grain="canonical_object"), 2),
+        MetricOperand(replace(ledger, dimension="currency"), 2),
+        MetricOperand(replace(ledger, scale="ratio"), 2),
+        MetricOperand(replace(ledger, value_type="bool", scale="nominal"), True),
+    ):
+        assert not metric_admissible("cross_metric", "equality", left, incompatible, **applicable)
+
+    milliseconds = replace(provider, metric_key="elapsed", scale="ratio", dimension="time",
+                           unit="ms", is_duration=True)
+    seconds = replace(milliseconds, metric_version=2, unit="s")
+    minute_def = replace(seconds, unit="min")
+    duration = MetricOperand(milliseconds, 2_000)
+    original = MetricOperand(seconds, 2)
+    convert_seconds = ApprovedUnitConversion(source_unit="s", target_unit="ms", dimension="time")
+    convert_minutes = ApprovedUnitConversion(source_unit="min", target_unit="ms", dimension="time")
+    wrong_dimension = ApprovedUnitConversion(source_unit="s", target_unit="ms", dimension="money")
+    assert metric_admissible("historical", "difference", duration, original, conversion=convert_seconds)
+    assert metric_admissible("cross_metric", "ordering", duration, original, conversion=convert_seconds, **applicable)
+    assert not metric_admissible("historical", "difference", duration, original)
+    assert not metric_admissible("historical", "difference", duration, original, conversion=convert_minutes)
+    assert not metric_admissible("historical", "difference", duration, original, conversion=wrong_dimension)
+    assert not metric_admissible("historical", "difference", original, duration, conversion=convert_seconds)
+    conflicting_version = MetricOperand(replace(seconds, metric_version=milliseconds.metric_version), 2)
+    assert not metric_admissible("historical", "difference", duration, conflicting_version,
+                                 conversion=convert_seconds)
+    assert not metric_admissible("cross_metric", "equality", duration, conflicting_version,
+                                 conversion=convert_seconds, **applicable)
+    assert not metric_admissible("historical", "difference", duration, MetricOperand(minute_def, 1),
+                                 conversion=convert_seconds)
+    assert not metric_admissible("historical", "difference", duration,
+                                 MetricOperand(replace(seconds, population="other-barrier"), 2),
+                                 conversion=convert_seconds)
+
+    status = replace(ledger, metric_key="result-status", value_type="text", scale="nominal", dimension="category")
+    status_value = MetricOperand(status, "settled")
+    predicates = {"right_operation": "membership", "rows_aligned": True}
+    assert metric_admissible("conditional", "ordering", duration, status_value, **predicates)
+    assert not metric_admissible("conditional", "ordering", duration, status_value, right_operation="membership")
+    assert not metric_admissible("conditional", "ordering", duration, status_value,
+                                 right_operation="ordering", rows_aligned=True)
+    assert not metric_admissible("conditional", "ordering", duration, status_value, rows_aligned=True)
+    assert not metric_admissible("conditional", "ordering", duration, status_value,
+                                 right_operation="distinct_count", rows_aligned=True)
+    assert not metric_admissible("conditional", "ordering", duration,
+                                 MetricOperand(replace(status, grain="canonical_object"), "settled"), **predicates)
+
+
+def test_metric_admissibility_scale_operations():
+    from dataclasses import replace
+
+    from evidattice._metric_admissibility import MetricDefinition, MetricOperand, metric_admissible
+
+    nominal = MetricDefinition(
+        namespace="app", metric_key="recorded", metric_version=1, value_type="bool",
+        scale="nominal", unit="1", dimension="category", grain="execution",
+        cardinality="occurrences", population="committed", source="recorder",
+        witness="app-reported", retention="typed-value",
+    )
+
+    def admit(operation, definition, a, b, **context):
+        return metric_admissible("historical", operation, MetricOperand(definition, a),
+                                 MetricOperand(definition, b), **context)
+
+    assert admit("equality", nominal, True, False)
+    assert admit("membership", nominal, True, False)
+    assert admit("distinct_count", nominal, True, False)
+    assert admit("frequency", nominal, True, False)
+    assert admit("change", nominal, True, False)
+    for operation in ("ordering", "difference", "sum", "ratio", "average"):
+        assert not admit(operation, nominal, True, False)
+    assert not admit("equality", nominal, True, 0)
+    assert not admit("ordering", replace(nominal, value_type="int"), 1, 2)
+
+    ordinal = replace(nominal, value_type="text", scale="ordinal", ordinal_order=("low", "medium", "high"))
+    for operation in ("equality", "ordering", "rank", "quantile"):
+        assert admit(operation, ordinal, "low", "high")
+    for operation in ("difference", "sum", "ratio", "average"):
+        assert not admit(operation, ordinal, "low", "high")
+    assert not admit("ordering", replace(ordinal, ordinal_order=()), "low", "high")
+    assert not admit("ordering", ordinal, "unranked", "high")
+
+    interval = replace(nominal, value_type="decimal", scale="interval", unit="points", dimension="score")
+    for operation in ("ordering", "difference"):
+        assert admit(operation, interval, Decimal("9.25"), Decimal("10.00"))
+    for operation in ("sum", "ratio"):
+        assert not admit(operation, interval, Decimal("9.25"), Decimal("10.00"))
+    assert not admit("difference", interval, Decimal("NaN"), Decimal("10.00"))
+
+    ratio = replace(interval, scale="ratio", unit="kg", dimension="mass")
+    assert admit("ratio", ratio, Decimal("0"), Decimal("2.5"))
+    assert not admit("ratio", ratio, Decimal("2.5"), Decimal("-0"))
+    assert not admit("sum", ratio, Decimal("2.5"), Decimal("5"))
+    assert admit("sum", replace(ratio, aggregation="additive"), Decimal("2.5"), Decimal("5"))
+
+    count = replace(nominal, value_type="int", scale="count", dimension="occurrences")
+    assert admit("sum", count, 2**63, 4, disjoint=True)
+    assert admit("sum", replace(count, cardinality="distinct"), 2, 4, disjoint=True)
+    assert not admit("sum", count, 2, 4)
+    assert admit("difference", count, 2, 4)
+    assert admit("ratio", count, 0, 4)
+    assert not admit("ratio", count, 4, 0)
+    assert not admit("difference", count, -1, 4)
+    assert not admit("ratio", count, 4, True)
+
+    observed = MetricOperand(count, 4)
+    for status in ("missing", "redacted", "truncated", "invalid", "not_collected", "not_applicable"):
+        unavailable = MetricOperand(count, None, status=status)
+        assert not metric_admissible("historical", "ratio", observed, unavailable)
+        assert not metric_admissible("historical", "difference", unavailable, observed)
+        assert metric_admissible("historical", "presence", observed, unavailable)
+    duration = replace(ratio, dimension="time", unit="ms", is_duration=True)
+    exact_duration = MetricOperand(duration, Decimal("20.5"))
+    censored_duration = MetricOperand(duration, None, status="censored")
+    assert not metric_admissible("historical", "ratio", exact_duration, censored_duration)
+    assert not metric_admissible("historical", "difference", censored_duration, exact_duration)
+    assert metric_admissible("historical", "presence", exact_duration, censored_duration)
+    assert not metric_admissible("historical", "presence", observed, MetricOperand(count, None, status="censored"))
+    assert not admit("difference", count, None, 4)
+    null = replace(nominal, value_type="null")
+    assert admit("is_null", null, None, None)
+    assert not admit("equality", null, None, None)
+    assert admit("equality", replace(null, null_category=True), None, None)

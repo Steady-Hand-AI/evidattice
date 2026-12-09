@@ -89,11 +89,16 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 59)
+        self.assertEqual(len(wheel_members), 61)
         self.assertIn("evidattice/behavior.py", wheel_members)
         self.assertIn("evidattice/py.typed", wheel_members)
         self.assertIn("evidattice/schema_behavior.sql", wheel_members)
-        self.assertGreater(len(result["sdist"]["members"]), 140)
+        sdist_members = {entry["path"] for entry in result["sdist"]["members"]}
+        self.assertGreater(len(sdist_members), 140)
+        for name in ("_metric_admissibility.py", "stage1_vocabulary.json"):
+            with self.subTest(name=name):
+                self.assertIn(f"evidattice/{name}", wheel_members)
+                self.assertIn(f"evidattice-0.5.25/src/evidattice/{name}", sdist_members)
 
     def test_unlisted_source_files_are_rejected(self):
         source = self.source_copy()

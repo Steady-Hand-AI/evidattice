@@ -102,6 +102,7 @@ src/evidattice/_inspect_slice.py
 src/evidattice/_inspect_text.py
 src/evidattice/_logging.py
 src/evidattice/_mcp_inspect.py
+src/evidattice/_metric_admissibility.py
 src/evidattice/_proxy.py
 src/evidattice/_recorder.py
 src/evidattice/_recording_path.py
@@ -132,6 +133,7 @@ src/evidattice/integrations/mcp_session_legacy.py
 src/evidattice/integrations/mcp_session_legacy.pyi
 src/evidattice/integrations/openai_chat.py
 src/evidattice/py.typed
+src/evidattice/stage1_vocabulary.json
 src/evidattice/testing.py
 src/evidattice/testing.pyi
 tests/__init__.py
