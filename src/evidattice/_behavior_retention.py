@@ -90,7 +90,7 @@ class BehaviorRetention:
             field: sorted(values) for field, values in self._values.items() if _TIER[tier] >= _FIELDS[field]
         }
         policy = canonical_bytes({"settings": self._settings(), "eligible_values": eligible_values})
-        self.policy_id = "behavior-retention-v2:" + sha256(policy).hexdigest()
+        self.policy_id = "behavior-retention-v3:" + sha256(policy).hexdigest()
 
     def _member_grants(self, config: Mapping[str, Iterable[str]] | None) -> dict[str, frozenset[str]]:
         if config is None:
@@ -140,7 +140,7 @@ class BehaviorRetention:
         return grants
 
     def _settings(self) -> dict:
-        settings = {"version": 2, "tier": self._tier, "allow_fields": sorted(self._allowed),
+        settings = {"version": 3, "tier": self._tier, "allow_fields": sorted(self._allowed),
                     "max_field_bytes": self._max_bytes}
         if self._members:
             settings["allow_members"] = {field: sorted(paths) for field, paths in self._members.items()}
@@ -167,15 +167,11 @@ class BehaviorRetention:
         return value
 
     def reason(
-        self, value: str | None, field: str, *, nullable: bool = False, t0_reason: str | None = None,
+        self, value: str | None, field: str, *, nullable: bool = False, code: str | None = None,
     ) -> str | None:
-        """Retain a bounded explanation or a fixed disposition for denied text."""
-        if t0_reason is not None and self._tier == "T0":
-            validate_control(value, field, nullable=nullable, nonempty=True)
-            return None if value is None else t0_reason
-        if type(value) is str and self.is_private(value):
-            return "private_field"
-        return self.control(value, field, nullable=nullable, nonempty=True)
+        """Validate caller text and return only the supplied structural reason code."""
+        validate_control(value, field, nullable=nullable, nonempty=True)
+        return None if value is None else code
 
     def _clean(self, value, *, reserved: str | None = None, member_paths: frozenset[str] | None = None):
         fields: dict[str, dict[str, str]] = {}

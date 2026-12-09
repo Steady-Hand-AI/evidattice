@@ -506,7 +506,7 @@ def test_live_censored_directory_selects_legacy_and_retained_backup_stays_health
         backed_up_bound = observer.execute(value_query).fetchall()
         backed_up_outcomes = observer.execute(outcome_query).fetchall()
         assert observer.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert pending_bound == finished_bound == backed_up_bound == [(None, None, None, "0.01", 1, "still pending")]
+    assert pending_bound == finished_bound == backed_up_bound == [(None, None, None, "0.01", 1, "cutoff_observed")]
     assert pending_outcome[0] is None and backed_up_outcomes == [pending_outcome]
     assert finished_outcome[0] == "returned" and type(finished_outcome[1]) is int and finished_outcome[1] >= 10_000_000
     assert completed is False

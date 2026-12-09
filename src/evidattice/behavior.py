@@ -58,6 +58,9 @@ EventRelation = Literal["parent", "retry", "message", "causal"]
 StatePhase = Literal["before", "after"]
 CheckOutcome = Literal["pass", "fail", "unknown", "not_applicable", "skip"]
 CorrelationScope = Literal["execution", "suite_run"]
+_MEASUREMENT_REASON_CODES = {
+    status: f"{status}_measurement" for status in get_args(MeasurementStatus) if status != "present"
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,7 +644,7 @@ class _Scenario:
         expected: _JSONValue | _Missing = MISSING, label: str | _Missing = MISSING, reason: str | None = None,
         actual_status: FieldStatus = "present", expected_status: FieldStatus = "present",
     ) -> BehaviorEvent:
-        """Record an application-reported check, without computing or judging it."""
+        """Record an application-reported check, omitting optional reason text."""
         if type(outcome) is not str or outcome not in get_args(CheckOutcome):
             raise ValueError("unsupported behavior check outcome")
         if label is not MISSING and type(label) is not str:
@@ -738,7 +741,7 @@ class _Scenario:
 
         Pass None explicitly for a present null. For an unavailable value,
         omit the value and supply a reason. Invalid input raises ValueError.
-        T0 stores a fixed explanation for a missing measurement.
+        Unavailable measurements retain a status-based reason code at every tier.
         Use duration=True for exact or unavailable samples of a duration
         metric shared with measure_censored. Its default scale is ratio.
         """
@@ -748,7 +751,7 @@ class _Scenario:
         policy.control(unit, "metric unit", nonempty=True)
         reason = policy.reason(
             reason, "measurement reason", nullable=True,
-            t0_reason="missing_measurement" if status == "missing" else None,
+            code=_MEASUREMENT_REASON_CODES.get(status) if type(status) is str else None,
         )
         if value_type == "text" and status == "present" and type(value) is str and policy.is_private(value):
             value, status, reason = MISSING, "redacted", "private_field"
@@ -773,14 +776,14 @@ class _Scenario:
         version: int = 1,
         scale: MetricScale = "ratio",
     ) -> None:
-        """Record a time-to-completion lower bound from this scenario's witnessed cutoff."""
+        """Record a time-to-completion lower bound and a witnessed cutoff reason."""
         if type(cutoff) is not _Wait or cutoff._scenario is not self or cutoff._cutoff_event_id is None:
             raise ValueError("a censored duration requires a witnessed cutoff from this scenario")
         policy = self._recorder._retention
         policy.control(key, "metric key", nonempty=True)
         policy.control(namespace, "metric namespace", nonempty=True)
         policy.control(unit, "metric unit", nonempty=True)
-        reason = policy.reason(reason, "measurement reason")
+        reason = policy.reason(reason, "measurement reason", code="cutoff_observed")
         with self._write() as connection:
             record_censored_duration(
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
@@ -840,9 +843,11 @@ class _Scenario:
         sampled: bool = False,
         reason: str | None = None,
     ) -> None:
-        """Reconcile trusted scoped receipts against the declared input inventory."""
+        """Reconcile trusted receipts and keep a provided incomplete reason categorical."""
         validate_coverage_limits(loss_count, sampled)
-        reason = self._recorder._retention.reason(reason, "coverage reason", nullable=True)
+        reason = self._recorder._retention.reason(
+            reason, "coverage reason", nullable=True, code="completion_reported_incomplete",
+        )
         witness_id = self._event_id(witness)
         with self._write() as connection:
             close_coverage(connection, self._scope(), coverage, witness_id,

@@ -146,7 +146,7 @@ def test_behavior_facts_reopen_from_main_file_only(tmp_path, stable_link):
             "null", "missing", "missing_measurement", None, None, None, "null", "null", "null",
         )
         assert measurement(2, "label")[:9] == (
-            "text", "redacted", "policy withheld", None, None, None, "null", "null", "null",
+            "text", "redacted", "redacted_measurement", None, None, None, "null", "null", "null",
         )
         for key in ("flag", "reference", "label"):
             assert measurement(1, key)[-1] == measurement(2, key)[-1]
@@ -323,7 +323,7 @@ def test_external_behavior_preserves_writer_value_boundaries(external_behavior_s
         "decimal-max": ("decimal", "present", None, None, None, "9" * 1024 + "0" * 1024),
         "decimal-min": ("decimal", "present", None, None, None, "0." + "0" * 1023 + "1"),
         "missing": ("int", "missing", "missing_measurement", None, None, None),
-        **{status: ("int", status, "π" * 128, None, None, None) for status in
+        **{status: ("int", status, f"{status}_measurement", None, None, None) for status in
            ("redacted", "truncated", "invalid", "not_collected", "not_applicable")},
         "zz-count": ("int", "present", None, 1, None, None),
     }
@@ -378,7 +378,7 @@ def test_external_behavior_accepts_definition_with_matching_semantic_digest(tmp_
                  id="decimal-coefficient-out-of-range"),
     pytest.param("measurements", "missing", "reason = NULL", True, id="unavailable-no-reason"),
     pytest.param("measurements", "redacted", "reason = ''", True, id="unavailable-empty-reason"),
-    pytest.param("measurements", "truncated", "reason = reason || 'π'", True, id="unavailable-long-reason"),
+    pytest.param("measurements", "truncated", "reason = printf('%0257d', 0)", True, id="unavailable-long-reason"),
     pytest.param("measurements", "invalid", "value_int = 0", False, id="unavailable-with-value"),
     pytest.param("metric_definitions", "zz-count", "unit = 'seconds'", True, id="unit-under-stale-digest"),
     pytest.param("metric_definitions", "real", "scale = 'ratio'", True, id="scale-under-stale-digest"),
@@ -540,7 +540,7 @@ def test_behavior_records_witnessed_duration_from_live_wait(tmp_path, native_out
             "SELECT m.run_id, m.execution_id, m.subject_id, d.namespace, d.metric_version, d.is_duration, "
             "m.is_duration, m.reason, m.witness_event_id, m.censor_event_id, m.source_id, m.censor_source_id "
             "FROM measurements m JOIN metric_definitions d USING (definition_id) WHERE m.status = 'censored'"
-        )} == {(run_id, execution_id, execution_id, "worker", 2, 1, 1, "unfinished at deadline",
+        )} == {(run_id, execution_id, execution_id, "worker", 2, 1, 1, "cutoff_observed",
                 event_id, event_id, "application", "application")}
         assert reader.execute(
             "SELECT m.status, m.value_type, m.value_int, m.censor_event_id "
@@ -744,7 +744,7 @@ def test_duration_statuses_share_one_typed_definition(
             "WHERE d.metric_key = 'completion' ORDER BY m.rowid"
         ).fetchall()
         present = ("present", value_type, 1, *exact_columns, None, None, None, None, None)
-        censored = ("censored", value_type, 1, None, None, None, *bound_columns, 0, "worker still running")
+        censored = ("censored", value_type, 1, None, None, None, *bound_columns, 0, "cutoff_observed")
         missing = ("missing", value_type, 1, None, None, None, None, None, None, None, "missing_measurement")
         assert rows == ([present, censored, missing] if exact_first else [censored, present, missing])
         assert reader.execute(
@@ -928,7 +928,7 @@ def test_cutoff_accepts_pending_backup_and_exception_without_retained_name(tmp_p
                 "SELECT status, value_real, censor_lower_real, reason FROM measurements ORDER BY rowid"
             ).fetchall()
             assert measurements == ([
-                ("present", 0.0078125, None, None), ("censored", None, 0.015625, "still running"),
+                ("present", 0.0078125, None, None), ("censored", None, 0.015625, "cutoff_observed"),
                 ("missing", None, None, "missing_measurement"),
             ] if measured else [])
             assert reader.execute("SELECT count(*) FROM metric_definitions").fetchone() == (int(measured),)
@@ -2007,9 +2007,9 @@ def test_capture_private_fields_discard_denied_data_before_storage(tmp_path, cap
                 "JOIN artifacts AS expected ON c.expected_ref=expected.artifact_id "
                 "JOIN artifacts AS label ON json_extract(e.details_json,'$.label_ref')=label.artifact_id",
             ).fetchall()
-            assert check == [("private_field", 1, "private_field", "private_field")]
+            assert check == [(None, 1, "private_field", "private_field")]
             assert db.execute("SELECT status, value_text, reason FROM measurements ORDER BY rowid").fetchall() == [
-                ("missing", None, "private_field"), ("redacted", None, "private_field"),
+                ("missing", None, "missing_measurement"), ("redacted", None, "private_field"),
             ]
             assert db.execute("SELECT native_outcome, exception_type FROM operations").fetchall() == [("exception", None)]
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
@@ -2257,3 +2257,291 @@ def test_capture_exact_value_grants_keep_permitted_and_withhold_unknown(tmp_path
             assert (disposition["status"], disposition["reason"]) == ("not_collected", "value_not_allowed")
     if omitted_ids:
         assert len(set(omitted_ids)) == 2
+
+
+def _measurement_reason_fingerprints(reason):
+    encoded = reason.encode("utf-8")
+    digest = sha256(encoded)
+    return encoded, digest.digest(), digest.hexdigest().encode("ascii")
+
+
+def _measurement_reason_exposures(files, fingerprints):
+    return sorted(path.name for path in files if any(value in path.read_bytes() for value in fingerprints))
+
+
+@pytest.mark.parametrize("tier", [None, "T0", "T1", "T2"], ids=["default", "T0", "T1", "T2"])
+def test_behavior_measurement_discards_unapproved_reasons(tmp_path, capfdbinary, caplog, tier):
+    reason = "the delivery worksheet lists a projected count of about seventy"
+    fingerprints = _measurement_reason_fingerprints(reason)
+    statuses = ("missing", "redacted", "truncated", "invalid", "not_collected", "not_applicable")
+    exact = 2**53 + 1
+    expected_values = [("present", exact, "integer"), *((status, None, "null") for status in sorted(statuses))]
+    expected_reasons = [("present", None), *((status, f"{status}_measurement") for status in sorted(statuses))]
+    exposures = {}
+    reopened_reasons = []
+    options = {} if tier is None else {"tier": tier}
+    for attempt in range(2):
+        recording = tmp_path / f"measurement-{attempt}.sqlite"
+        with BehaviorRecorder(recording, **options) as recorder:
+            with recorder.scenario("typed measurement") as execution:
+                execution.measure("present", exact, value_type="int", reason=reason)
+                for status in statuses:
+                    execution.measure(status, value_type="int", status=status, reason=reason)
+                live_files = sorted(tmp_path.glob(recording.name + "*"))
+                assert {path.name for path in live_files} == {
+                    recording.name, recording.name + "-wal", recording.name + "-shm",
+                }
+                exposed = _measurement_reason_exposures(live_files, fingerprints)
+                if exposed:
+                    exposures[f"live-{attempt}"] = exposed
+
+        portable_dir = tmp_path / f"measurement-closed-{attempt}"
+        portable_dir.mkdir()
+        portable = portable_dir / recording.name
+        shutil.copyfile(recording, portable)
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            rows = reader.execute(
+                "SELECT d.metric_key, m.status, m.value_int, typeof(m.value_int), m.reason "
+                "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+                "ORDER BY d.metric_key != 'present', d.metric_key"
+            ).fetchall()
+            assert [key for key, *_ in rows] == [status for status, *_ in expected_values]
+            assert [row[1:4] for row in rows] == expected_values
+            assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert list(portable_dir.iterdir()) == [portable]
+        if _measurement_reason_exposures([portable], fingerprints):
+            exposures[f"closed-{attempt}"] = [portable.name]
+        reopened_reasons.append([(status, stored_reason) for _, status, _, _, stored_reason in rows])
+
+    output = capfdbinary.readouterr()
+    diagnostics = output.out + output.err + caplog.text.encode("utf-8")
+    assert not exposures, f"unapproved measurement reason or digest reached SQLite files: {exposures}"
+    assert not any(value in diagnostics for value in fingerprints)
+    assert reopened_reasons == [expected_reasons, expected_reasons]
+
+
+def test_behavior_witnessed_timeout_discards_unapproved_reason(tmp_path, capfdbinary, caplog):
+    reason = "the delivery worksheet includes an estimate for the afternoon truck"
+    fingerprints = _measurement_reason_fingerprints(reason)
+    lower = 2**53 + 1
+    exposures = {}
+    reopened_reasons = []
+    cutoff_ids = []
+    for attempt in range(2):
+        recording = tmp_path / f"timeout-{attempt}.sqlite"
+        with _blocked_local_task() as (future, _), BehaviorRecorder(recording) as recorder:
+            with recorder.scenario("witnessed bound") as execution:
+                with pytest.raises(TimeoutError) as raised:
+                    with execution.wait("worker") as wait:
+                        try:
+                            future.result(timeout=0.02)
+                        except TimeoutError as error:
+                            native_error = error
+                            assert future.running() and not future.done()
+                            wait.cutoff("timeout", unfinished=True)
+                            execution.measure_censored(
+                                "elapsed", lower, value_type="int", unit="as", inclusive=True,
+                                reason=reason, cutoff=wait,
+                            )
+                            raise
+                assert raised.value is native_error
+                live_files = sorted(tmp_path.glob(recording.name + "*"))
+                assert {path.name for path in live_files} == {
+                    recording.name, recording.name + "-wal", recording.name + "-shm",
+                }
+                exposed = _measurement_reason_exposures(live_files, fingerprints)
+                if exposed:
+                    exposures[f"live-{attempt}"] = exposed
+
+        portable_dir = tmp_path / f"timeout-closed-{attempt}"
+        portable_dir.mkdir()
+        portable = portable_dir / recording.name
+        shutil.copyfile(recording, portable)
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            (measurement,) = reader.execute(
+                "SELECT d.metric_key, d.value_type, m.status, m.value_int, m.censor_lower_int, "
+                "typeof(m.censor_lower_int), m.censor_inclusive, m.censor_event_id, m.witness_event_id, "
+                "e.kind, e.source_id, e.witness_class, o.status, o.native_outcome, o.exception_type, m.reason "
+                "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+                "JOIN events e ON (e.run_id,e.execution_id,e.event_id) = (m.run_id,m.execution_id,m.censor_event_id) "
+                "JOIN operations o ON (o.run_id,o.execution_id,o.end_event_id) = (e.run_id,e.execution_id,e.event_id)"
+            ).fetchall()
+            assert measurement[:7] == ("elapsed", "int", "censored", None, lower, "integer", 1)
+            assert measurement[7] and measurement[7] == measurement[8]
+            cutoff_ids.append(measurement[7])
+            assert measurement[9:15] == (
+                "function.timeout", "application", "app_reported", "timeout", "exception", "TimeoutError",
+            )
+            reopened_reasons.append(measurement[-1])
+            assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert list(portable_dir.iterdir()) == [portable]
+        if _measurement_reason_exposures([portable], fingerprints):
+            exposures[f"closed-{attempt}"] = [portable.name]
+
+    output = capfdbinary.readouterr()
+    diagnostics = output.out + output.err + caplog.text.encode("utf-8")
+    assert not exposures, f"unapproved cutoff reason or digest reached SQLite files: {exposures}"
+    assert not any(value in diagnostics for value in fingerprints)
+    assert reopened_reasons == ["cutoff_observed", "cutoff_observed"]
+    assert len(set(cutoff_ids)) == 2
+
+
+def _r17_reason_markers(*reasons):
+    return tuple(
+        marker
+        for reason in reasons
+        for marker in (
+            reason.encode("utf-8"),
+            sha256(reason.encode("utf-8")).digest(),
+            sha256(reason.encode("utf-8")).hexdigest().encode("ascii"),
+        )
+    )
+
+
+def _r17_recording_reason_leaks(path, markers):
+    return [
+        part.name
+        for part in (path, path.with_suffix(path.suffix + "-wal"), path.with_suffix(path.suffix + "-shm"))
+        if part.exists() and any(marker in part.read_bytes() for marker in markers)
+    ]
+
+
+def _r17_diagnostic_reason_leaks(capsys, caplog, markers):
+    captured = capsys.readouterr()
+    diagnostics = (captured.out + captured.err + caplog.text).encode("utf-8")
+    return sum(marker in diagnostics for marker in markers)
+
+
+def test_check_reason_omits_unapproved_text_and_keeps_witness(tmp_path, capsys, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="evidattice")
+    reasons = (
+        "The next dashboard draft still needs a final regional count.",
+        "The afternoon inventory count has not been entered.",
+    )
+    markers = _r17_reason_markers(*reasons)
+    leaks = {}
+    observations = []
+    for index, options in enumerate(({}, {"tier": "T2"})):
+        recording = tmp_path / f"checked-{index}.sqlite"
+        with BehaviorRecorder(recording, **options) as recorder:
+            with recorder.scenario("check-reason-privacy") as execution:
+                reported = [
+                    (execution.check("review", outcome="fail", reason=reasons[0]), "review", "fail"),
+                    (execution.check("inventory", outcome="unknown", reason=reasons[1]), "inventory", "unknown"),
+                    (execution.check("healthy", outcome="pass"), "healthy", "pass"),
+                ]
+                assert recording.with_suffix(".sqlite-wal").is_file()
+                leaks[f"live-{index}"] = _r17_recording_reason_leaks(recording, markers)
+
+        portable = tmp_path / f"checked-main-only-{index}.sqlite"
+        shutil.copyfile(recording, portable)
+        assert not list(tmp_path.glob(recording.name + "-*"))
+        leaks[f"closed-{index}"] = _r17_recording_reason_leaks(portable, markers)
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            rows = reader.execute(
+                "SELECT c.assertion_id, c.outcome, c.reason, c.event_id, e.kind, e.source_id, "
+                "e.provenance, e.witness_class FROM checks c JOIN events e "
+                "ON (c.run_id, c.execution_id, c.event_id) = (e.run_id, e.execution_id, e.event_id)"
+            ).fetchall()
+        by_assertion = {row[0]: row[1:] for row in rows}
+        assert len(rows) == len(by_assertion) == len(reported)
+        for event, assertion_id, outcome in reported:
+            result, reason, event_id, kind, source, provenance, witness = by_assertion[assertion_id]
+            assert (result, event_id, kind, source, provenance, witness) == (
+                outcome, event.event_id, "check.recorded", "application", "declared", "app_reported",
+            )
+            observations.append(reason)
+
+    assert not any(leaks.values()), f"check reason markers found in recording files: {leaks}"
+    assert _r17_diagnostic_reason_leaks(capsys, caplog, markers) == 0
+    assert observations == [None] * 6
+
+
+def test_coverage_reason_is_categorized_and_preserves_terminal_witness(tmp_path, capsys, caplog):
+    from datetime import datetime, timedelta, timezone
+    import logging
+
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    caplog.set_level(logging.DEBUG, logger="evidattice")
+    reasons = (
+        "The controller had to set aside the late alphabetical review.",
+        "The office count is still awaiting an afternoon handoff.",
+    )
+    markers = _r17_reason_markers(*reasons)
+    sink = tmp_path / "reason-fixture-receipts.sqlite"
+    scopes_and_reasons = (
+        ("reported-a", reasons[0]), ("reported-b", reasons[1]), ("healthy", None), ("sampled", reasons[0]),
+    )
+    with closing(sqlite3.connect(sink)) as writer:
+        writer.execute("CREATE TABLE terminal (name TEXT PRIMARY KEY, ordinal INTEGER, sampled INTEGER)")
+        writer.executemany("INSERT INTO terminal VALUES (?, ?, ?)", [
+            (name, ordinal, name == "sampled") for ordinal, (name, _) in enumerate(scopes_and_reasons)
+        ])
+        writer.commit()
+
+    now = datetime.now(timezone.utc)
+    leaks = {}
+    observations = []
+    for index, options in enumerate(({}, {"tier": "T1"})):
+        def observe_terminal():
+            with closing(sqlite3.connect(sink.as_uri() + "?mode=ro", uri=True)) as reader:
+                ordinal, sampled = reader.execute(
+                    "SELECT ordinal, sampled FROM terminal WHERE name=?", (name,),
+                ).fetchone()
+            return BehaviorObservation(f"terminal-{ordinal}", coverage=scope, sampled=bool(sampled))
+
+        producer = BehaviorProducer(
+            "reason-reader", "reason-fixture", "business", "fixture.terminal", "coverage-reason-privacy",
+            mode="observe", observer=observe_terminal,
+        )
+        recording = tmp_path / f"covered-{index}.sqlite"
+        with BehaviorRecorder(recording, producers=(producer,), **options) as recorder:
+            with recorder.scenario("coverage-reason-privacy") as execution:
+                expected_receipts = {}
+                for ordinal, (name, reason) in enumerate(scopes_and_reasons):
+                    scope = execution.declare_coverage(
+                        source_id="reason-fixture", family="business", population={"name": name},
+                        predicate={"sealed": True}, window_start=now - timedelta(minutes=2),
+                        window_end=now - timedelta(minutes=1), terminal_barrier=f"{name}-sealed",
+                        expected_inputs=(),
+                    )
+                    witness = execution.observe_event(producer)
+                    execution.complete_coverage(scope, witness=witness, reason=reason)
+                    expected_receipts[scope.coverage_id] = (name, witness.event_id, f"terminal-{ordinal}")
+                assert recording.with_suffix(".sqlite-wal").is_file()
+                leaks[f"live-{index}"] = _r17_recording_reason_leaks(recording, markers)
+
+        portable = tmp_path / f"covered-main-only-{index}.sqlite"
+        shutil.copyfile(recording, portable)
+        assert not list(tmp_path.glob(recording.name + "-*"))
+        leaks[f"closed-{index}"] = _r17_recording_reason_leaks(portable, markers)
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+            rows = reader.execute(
+                "SELECT c.coverage_id, c.status, c.reason, c.completion_event_id, e.source_event_id, "
+                "e.kind, e.source_id, e.provenance, e.witness_class, e.details_json "
+                "FROM coverage c JOIN events e ON (c.run_id, c.execution_id, c.completion_event_id) "
+                "= (e.run_id, e.execution_id, e.event_id)"
+            ).fetchall()
+        assert len(rows) == len(expected_receipts)
+        result = {}
+        for row in rows:
+            identifier, status, reason, event_id, occurrence, kind, source, provenance, witness, details = row
+            name, expected_event_id, expected_occurrence = expected_receipts[identifier]
+            assert (event_id, occurrence, kind, source, provenance, witness) == (
+                expected_event_id, expected_occurrence, "fixture.terminal", "reason-fixture", "observed",
+                "boundary_adapter",
+            )
+            assert json.loads(details)["coverage"]["coverage_id"] == identifier
+            assert status == ("complete" if name == "healthy" else "partial")
+            result[name] = reason
+        observations.append(result)
+
+    assert not any(leaks.values()), f"coverage reason markers found in recording files: {leaks}"
+    assert _r17_diagnostic_reason_leaks(capsys, caplog, markers) == 0
+    assert observations == [{
+        "reported-a": "completion_reported_incomplete", "reported-b": "completion_reported_incomplete",
+        "healthy": None, "sampled": "sampled",
+    }] * 2
