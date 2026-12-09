@@ -1,6 +1,8 @@
 """Shared eligibility for typed metric operations across analysis contexts."""
 
 from dataclasses import dataclass, replace
+from decimal import Decimal
+from math import isfinite
 from typing import Literal, TypeAlias, get_args
 
 from ._behavior_values import (
@@ -18,6 +20,7 @@ from ._values import MISSING, validate_control
 MetricContext: TypeAlias = Literal["historical", "cross_metric", "conditional"]
 MetricGrain: TypeAlias = Literal["execution", "canonical_object"]
 MetricStatus: TypeAlias = MeasurementStatus | Literal["censored"]
+RealTolerance: TypeAlias = int | float | Decimal
 MetricOperation: TypeAlias = Literal[
     "equality", "membership", "ordering", "presence", "is_null", "difference", "sum",
     "ratio", "distinct_count", "frequency", "change", "rank", "quantile",
@@ -79,6 +82,24 @@ class ApprovedUnitConversion:
     dimension: str
 
 
+@dataclass(frozen=True)
+class HistoricalCompatibility:
+    """A declared semantic compatibility basis for an unordered version pair of one metric."""
+
+    namespace: str
+    metric_key: str
+    versions: tuple[int, int]
+
+    def covers(self, namespace: str, metric_key: str, version: int, other_version: int) -> bool:
+        return (
+            (self.namespace, self.metric_key) == (namespace, metric_key)
+            and type(self.versions) is tuple
+            and len(self.versions) == 2
+            and all(type(number) is int for number in self.versions)
+            and self.versions in ((version, other_version), (other_version, version))
+        )
+
+
 def _validate_operand(operand: MetricOperand) -> None:
     definition = operand.definition
     _validate_definition_fields(definition.namespace, definition.metric_key, definition.metric_version,
@@ -121,7 +142,17 @@ def _validate_operand(operand: MetricOperand) -> None:
         raise ValueError("value is outside the declared category order")
 
 
-def _allows(operand: MetricOperand, operation: MetricOperation, *, disjoint: bool) -> bool:
+def _valid_tolerance(tolerance: RealTolerance | None) -> bool:
+    if type(tolerance) is int:
+        return tolerance >= 0
+    if type(tolerance) is float:
+        return isfinite(tolerance) and tolerance >= 0
+    return type(tolerance) is Decimal and tolerance.is_finite() and tolerance >= 0
+
+
+def _allows(
+    operand: MetricOperand, operation: MetricOperation, *, disjoint: bool, tolerance: RealTolerance | None
+) -> bool:
     if operation in _PRESENCE_OPERATIONS:
         return True
     if operand.status != "present":
@@ -129,6 +160,8 @@ def _allows(operand: MetricOperand, operation: MetricOperation, *, disjoint: boo
     definition = operand.definition
     if definition.value_type == "null":
         return definition.null_category and operation in _CATEGORICAL_OPERATIONS
+    if operation == "equality" and definition.value_type == "real":
+        return _valid_tolerance(tolerance)
     if operation in _EQUALITY_OPERATIONS:
         return True
     if definition.scale == "nominal":
@@ -158,11 +191,19 @@ def metric_admissible(
     right_operation: MetricOperation | None = None,
     disjoint: bool = False,
     conversion: ApprovedUnitConversion | None = None,
+    compatibility: HistoricalCompatibility | None = None,
+    tolerance: RealTolerance | None = None,
+    right_tolerance: RealTolerance | None = None,
 ) -> bool:
     """Decide eligibility without evaluating a predicate or converting a value.
 
     Cross-metric rules supply the target grain and evidence of applicability.
     Conditional analysis supplies row alignment and the operation on each column.
+    Historical comparisons across versions require a basis for that metric and
+    pair or an approved conversion needed for the operands' different units.
+    Real equality requires a finite, nonnegative tolerance in the left unit
+    for a historical or cross-metric pair. For conditional comparisons,
+    tolerance and right_tolerance apply independently in each column's unit.
     A count sum requires disjoint occurrence IDs or disjoint distinct keys,
     according to cardinality. A conversion, when needed, is directional from
     the right unit to the left unit. Presence and null predicates can be
@@ -187,17 +228,23 @@ def metric_admissible(
             and operation in _FILTER_OPERATIONS
             and right_operation is not None
             and right_operation in _FILTER_OPERATIONS
-            and _allows(left, operation, disjoint=False)
-            and _allows(right, right_operation, disjoint=False)
+            and _allows(left, operation, disjoint=False, tolerance=tolerance)
+            and _allows(right, right_operation, disjoint=False, tolerance=right_tolerance)
         )
 
     if (first.dimension, first.value_type, first.scale) != (second.dimension, second.value_type, second.scale):
         return False
-    if first.unit != second.unit and conversion != ApprovedUnitConversion(second.unit, first.unit, first.dimension):
+    needs_conversion = first.unit != second.unit
+    if needs_conversion and conversion != ApprovedUnitConversion(second.unit, first.unit, first.dimension):
         return False
     if context == "historical":
         if first != replace(second, metric_version=first.metric_version, unit=first.unit):
             return False
+        if first.metric_version != second.metric_version and not needs_conversion:
+            if not isinstance(compatibility, HistoricalCompatibility) or not compatibility.covers(
+                first.namespace, first.metric_key, first.metric_version, second.metric_version
+            ):
+                return False
     elif context == "cross_metric":
         if target_grain is None or applicable is not True:
             return False
@@ -209,7 +256,7 @@ def metric_admissible(
         return False
 
     return (
-        _allows(left, operation, disjoint=disjoint)
-        and _allows(right, operation, disjoint=disjoint)
+        _allows(left, operation, disjoint=disjoint, tolerance=tolerance)
+        and _allows(right, operation, disjoint=disjoint, tolerance=tolerance)
         and (operation != "ratio" or right.value != 0)
     )

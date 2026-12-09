@@ -1259,7 +1259,7 @@ def test_metric_admissibility_comparison_context():
     from dataclasses import replace
 
     from evidattice._metric_admissibility import (
-        ApprovedUnitConversion, MetricDefinition, MetricOperand, metric_admissible,
+        ApprovedUnitConversion, HistoricalCompatibility, MetricDefinition, MetricOperand, metric_admissible,
     )
 
     provider = MetricDefinition(
@@ -1270,7 +1270,23 @@ def test_metric_admissibility_comparison_context():
     )
     left = MetricOperand(provider, 2)
     later = replace(provider, metric_version=2)
-    assert metric_admissible("historical", "equality", left, MetricOperand(later, 3))
+    later_operand = MetricOperand(later, 3)
+    assert not metric_admissible("historical", "equality", left, later_operand)
+
+    assert metric_admissible("historical", "equality", left, MetricOperand(provider, 3))
+    compatibility = HistoricalCompatibility("provider", "effects", (1, 2))
+    assert metric_admissible("historical", "equality", left, later_operand, compatibility=compatibility)
+    assert metric_admissible("historical", "equality", later_operand, left, compatibility=compatibility)
+    assert not metric_admissible("historical", "equality", left, later_operand,
+                                 conversion=ApprovedUnitConversion("1", "1", "occurrences"))
+    for unrelated in (
+        replace(compatibility, namespace="app"),
+        replace(compatibility, metric_key="refunds"),
+        replace(compatibility, versions=(1, 3)),
+        replace(compatibility, versions=(True, 2)),
+        replace(compatibility, versions=(Decimal("sNaN"), 2)),
+    ):
+        assert not metric_admissible("historical", "equality", left, later_operand, compatibility=unrelated)
     for incompatible in (
         replace(later, metric_key="refunds"),
         replace(later, namespace="app"),
@@ -1280,7 +1296,8 @@ def test_metric_admissibility_comparison_context():
         replace(later, retention="different-policy"),
         replace(later, aggregation="additive"),
     ):
-        assert not metric_admissible("historical", "equality", left, MetricOperand(incompatible, 2))
+        assert not metric_admissible("historical", "equality", left, MetricOperand(incompatible, 2),
+                                     compatibility=compatibility)
 
     ledger = replace(provider, namespace="app", metric_key="resulting-rows",
                      population="committed-ledger", source="ledger-readback", witness="app-reported")
@@ -1414,3 +1431,58 @@ def test_metric_admissibility_scale_operations():
     assert admit("is_null", null, None, None)
     assert not admit("equality", null, None, None)
     assert admit("equality", replace(null, null_category=True), None, None)
+
+
+def test_metric_admissibility_requires_tolerance_for_real_equality():
+    from dataclasses import replace
+
+    from evidattice._metric_admissibility import MetricDefinition, MetricOperand, metric_admissible
+
+    real = MetricDefinition(
+        namespace="app", metric_key="score", metric_version=1, value_type="real",
+        scale="ratio", unit="points", dimension="score", grain="execution",
+        cardinality="occurrences", population="committed", source="recorder",
+        witness="app-reported", retention="typed-value",
+    )
+    left = MetricOperand(real, 0.1 + 0.2)
+    right = MetricOperand(real, 0.3)
+    assert not metric_admissible("historical", "equality", left, right)
+
+    cross = MetricOperand(replace(real, metric_key="reported-score"), 0.3)
+    exact = replace(real, metric_key="exact-score", value_type="decimal")
+    decimal_left = MetricOperand(exact, Decimal("0.1") + Decimal("0.2"))
+    decimal_right = MetricOperand(exact, Decimal("0.3"))
+    applicable = {"target_grain": "execution", "applicable": True}
+    aligned = {"rows_aligned": True, "right_operation": "equality"}
+
+    assert not metric_admissible("cross_metric", "equality", left, cross, **applicable)
+    assert not metric_admissible("conditional", "equality", left, decimal_right, **aligned)
+    assert not metric_admissible("conditional", "equality", decimal_left, right, **aligned)
+
+    for invalid in (-0.01, float("inf"), -float("inf"), float("nan"), True, "0.01", Decimal("Infinity"), Decimal("NaN")):
+        assert not metric_admissible("historical", "equality", left, right, tolerance=invalid)
+        assert not metric_admissible("cross_metric", "equality", left, cross, tolerance=invalid, **applicable)
+        assert not metric_admissible("conditional", "equality", left, decimal_right, tolerance=invalid, **aligned)
+        assert not metric_admissible("conditional", "equality", decimal_left, right, right_tolerance=invalid, **aligned)
+
+    for valid in (0, 0.01, Decimal("0.01")):
+        assert metric_admissible("historical", "equality", left, right, tolerance=valid)
+        assert metric_admissible("cross_metric", "equality", left, cross, tolerance=valid, **applicable)
+        assert metric_admissible("conditional", "equality", left, decimal_right, tolerance=valid, **aligned)
+        assert metric_admissible("conditional", "equality", decimal_left, right, right_tolerance=valid, **aligned)
+        assert not metric_admissible("conditional", "equality", left, cross, tolerance=valid, **aligned)
+        assert not metric_admissible("conditional", "equality", left, cross, right_tolerance=valid, **aligned)
+        assert metric_admissible("conditional", "equality", left, cross, tolerance=valid, right_tolerance=valid, **aligned)
+
+    missing_real = MetricOperand(real, None, status="missing")
+    assert metric_admissible("historical", "equality", decimal_left, decimal_right)
+    assert metric_admissible("historical", "presence", left, missing_real)
+    assert not metric_admissible("historical", "equality", left, missing_real, tolerance=0.01)
+    assert not metric_admissible("conditional", "equality", decimal_left, missing_real, right_tolerance=0.01, **aligned)
+    assert not metric_admissible("historical", "equality", left, MetricOperand(real, float("inf")), tolerance=0.01)
+
+    default_scale = replace(real, scale="nominal")
+    default_left = MetricOperand(default_scale, left.value)
+    default_right = MetricOperand(default_scale, right.value)
+    assert not metric_admissible("historical", "equality", default_left, default_right)
+    assert metric_admissible("historical", "equality", default_left, default_right, tolerance=0)
