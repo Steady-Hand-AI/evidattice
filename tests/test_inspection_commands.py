@@ -1250,8 +1250,6 @@ def test_stored_coverage_valid_partial_neighbor_remains_profile_eligible(stored_
 ])
 def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage_directory, live_wal, change):
     directory, legacy, recording, identifiers = stored_coverage_directory
-    cwd = directory.parent
-
     def semantic_rows(connection):
         return (
             connection.execute(
@@ -1263,6 +1261,11 @@ def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage
             ).fetchall(),
         )
 
+    _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)
+
+
+def _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows):
+    cwd = directory.parent
     with closing(sqlite3.connect(recording)) as writer:
         writer.execute("PRAGMA foreign_keys=ON")
         if live_wal:
@@ -1295,8 +1298,10 @@ def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage
                 result = _installed(cwd, *args)
                 envelope = json.loads(result.stdout)
                 error = envelope["error"] or {}
+                data = envelope["data"]
                 observed = (
-                    result.returncode, result.stderr, envelope["ok"], envelope["scope"], envelope["data"],
+                    result.returncode, result.stderr, envelope["ok"], envelope["scope"],
+                    None if data is None else ("published data", data.get("status")),
                     error.get("code"), error.get("reason"),
                 )
                 expected = (3, notice, False, {}, None, "recording_unreadable", "storage_failure")
@@ -1304,3 +1309,151 @@ def test_stored_coverage_contradiction_refuses_gate_and_snapshot(stored_coverage
             check.equal(list(cwd.glob(f"{output.name}*")), [], msg=f"{label} destination")
             check.equal(list(cwd.glob(".evidattice-snapshot-*")), [], msg=f"{label} staging")
         assert {path: path.read_bytes() for path in sources} == before
+
+
+def _ordinary_operation_directory(tmp_path, monkeypatch, state):
+    from types import SimpleNamespace
+
+    from evidattice import behavior as capture
+
+    class WithheldNativeFailure(Exception):
+        pass
+
+    directory = tmp_path / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(tmp_path, directory)
+    recording = directory / "newer-behavior.sqlite"
+    native = tmp_path / "active-source.sqlite" if state == "running" else recording
+    clock_ns = 10
+    monkeypatch.setattr(capture, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(capture, "time", SimpleNamespace(
+        monotonic=capture.time.monotonic, monotonic_ns=lambda: clock_ns,
+    ))
+
+    with BehaviorRecorder(native, deny_values=["WithheldNativeFailure"]) as recorder:
+        with recorder.scenario("synthetic scenario") as execution:
+            execution.business_event(
+                "function.returned", source_id="custom-business", source_event_id="custom-v2",
+                component="fixture", version=2,
+            )
+            if state == "incomplete":
+                with recorder._write() as connection:
+                    connection.execute(
+                        "CREATE TEMP TRIGGER fail_ordinary_finish AFTER UPDATE OF status ON main.operations "
+                        "WHEN NEW.status='returned' "
+                        "BEGIN SELECT RAISE(ABORT, 'synthetic operation finish failure'); END"
+                    )
+            clock_ns = 100
+            with execution.operation("same work"):
+                if state == "running":
+                    with (
+                        closing(sqlite3.connect(native.as_uri() + "?mode=ro", uri=True)) as source,
+                        closing(sqlite3.connect(recording)) as destination,
+                    ):
+                        source.backup(destination)
+                        assert destination.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+                clock_ns = 110
+            if state == "settled":
+                clock_ns = 100
+                with execution.operation("same work"):
+                    clock_ns = 110
+                clock_ns = 100
+                with pytest.raises(WithheldNativeFailure):
+                    with execution.operation("same work"):
+                        clock_ns = 110
+                        raise WithheldNativeFailure("synthetic application failure")
+            elif state == "incomplete":
+                assert recorder.loss_counts == {"storage_error": 1}
+    os.utime(recording, (300, 300))
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        operations = reader.execute(
+            "SELECT operation_id,start_event_id,end_event_id FROM operations ORDER BY rowid"
+        ).fetchall()
+    labels = ("first", "peer", "exception") if state == "settled" else ("first",)
+    assert len(operations) == len(labels)
+    parameters = {
+        f"{label}_{field}": value
+        for label, operation in zip(labels, operations)
+        for field, value in zip(("operation", "start", "end"), operation)
+    }
+    return directory, legacy, recording, parameters
+
+
+@pytest.mark.parametrize("state", ["settled", "running", "incomplete"])
+def test_ordinary_operation_valid_profile_does_not_shadow_legacy(tmp_path, monkeypatch, state):
+    directory, legacy, recording, _ = _ordinary_operation_directory(tmp_path, monkeypatch, state)
+    expected = {
+        "settled": ("clean", [
+            ("returned", "returned", None, "function.start", "function.returned"),
+            ("returned", "returned", None, "function.start", "function.returned"),
+            ("exception", "exception", None, "function.start", "function.exception"),
+        ]),
+        "running": ("open", [("running", None, None, "function.start", None)]),
+        "incomplete": ("incomplete", [("incomplete", None, None, "function.start", None)]),
+    }
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        state_row = reader.execute("SELECT close_state FROM runs").fetchone()[0]
+        operations = reader.execute(
+            "SELECT o.status,o.native_outcome,o.exception_type,s.kind,e.kind FROM operations o "
+            "JOIN events s ON (s.run_id,s.execution_id,s.event_id)=(o.run_id,o.execution_id,o.start_event_id) "
+            "LEFT JOIN events e ON (e.run_id,e.execution_id,e.event_id)=(o.run_id,o.execution_id,o.end_event_id) "
+            "ORDER BY o.rowid"
+        ).fetchall()
+        assert (state_row, operations) == expected[state]
+        assert reader.execute(
+            "SELECT kind,event_version FROM events WHERE family='business' AND source_id='custom-business'"
+        ).fetchall() == [("function.returned", 2)]
+
+    before = {path: path.read_bytes() for path in (recording, legacy)}
+    explicit_copy = tmp_path / "explicit-v7.sqlite"
+    for command in (_installed(tmp_path, "gate", recording), _installed(tmp_path, "snapshot", recording, explicit_copy)):
+        result = json.loads(command.stdout)
+        assert (command.returncode, command.stderr, result["ok"], result["data"]) == (3, "", False, None)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("incompatible_profile", "behavior_recording")
+    assert not list(tmp_path.glob(f"{explicit_copy.name}*"))
+    notice = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(tmp_path, "gate", directory)
+    assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, notice, "pass")
+    snapshot_file = tmp_path / "older-copy.sqlite"
+    snapshot = _installed(tmp_path, "snapshot", directory, snapshot_file)
+    assert (snapshot.returncode, snapshot.stderr) == (0, notice)
+    assert inspect.runs(snapshot_file)["data"] == inspect.runs(legacy)["data"]
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize(("state", "change"), [
+    pytest.param("settled", "UPDATE operations SET start_event_id=:peer_start WHERE operation_id=:first_operation",
+                 id="borrowed-same-outcome-start"),
+    pytest.param("settled", "UPDATE operations SET end_event_id=:peer_end WHERE operation_id=:first_operation",
+                 id="borrowed-same-outcome-end"),
+    pytest.param("settled", "UPDATE events SET details_json=json_set(details_json,'$.operation_id',:peer_operation) "
+                 "WHERE event_id=:first_start", id="start-records-peer-id"),
+    pytest.param("settled", "UPDATE events SET details_json=json_set(details_json,'$.operation_id',:peer_operation) "
+                 "WHERE event_id=:first_end", id="end-records-peer-id"),
+    pytest.param("settled", "UPDATE operations SET native_outcome='exception' WHERE operation_id=:first_operation",
+                 id="returned-labeled-exception"),
+    pytest.param("settled", "UPDATE operations SET native_outcome='returned' WHERE operation_id=:exception_operation",
+                 id="exception-labeled-returned"),
+    pytest.param("settled", "UPDATE operations SET native_outcome=NULL WHERE operation_id=:first_operation",
+                 id="settled-outcome-absent"),
+    pytest.param("settled", "UPDATE events SET kind='function.exception' WHERE event_id=:first_end",
+                 id="wrong-terminal-kind"),
+    pytest.param("settled", "UPDATE operations SET exception_type='FixtureFailure' WHERE operation_id=:first_operation",
+                 id="exception-type-on-return"),
+    pytest.param("running", "UPDATE operations SET native_outcome='returned' WHERE operation_id=:first_operation",
+                 id="running-claims-settled"),
+    pytest.param("incomplete", "UPDATE operations SET native_outcome='exception' WHERE operation_id=:first_operation",
+                 id="incomplete-claims-settled"),
+])
+def test_ordinary_operation_contradiction_refuses_gate_and_snapshot(tmp_path, monkeypatch, live_wal, state, change):
+    directory, legacy, recording, identifiers = _ordinary_operation_directory(tmp_path, monkeypatch, state)
+
+    def semantic_rows(connection):
+        return (
+            connection.execute("SELECT * FROM operations ORDER BY operation_id").fetchall(),
+            connection.execute("SELECT * FROM events ORDER BY event_id").fetchall(),
+        )
+
+    _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)

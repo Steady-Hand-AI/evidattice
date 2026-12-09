@@ -435,6 +435,60 @@ def _verify_cutoff_endpoints(connection, check_deadline):
             raise InspectionError("recording_unreadable", "storage_failure", error)
 
 
+def _verify_ordinary_operation_endpoint(details_json, operation_id):
+    if details_json is None:
+        raise ValueError("the operation requires its scoped native endpoint")
+    details = parse_original_arguments(details_json)
+    if not isinstance(details, dict) or details.get("operation_id") != operation_id:
+        raise ValueError("the endpoint must identify its own operation")
+
+
+def _verify_ordinary_operations(connection, check_deadline):
+    # Ordinary kind names can also appear in custom events. Follow operation
+    # references instead of treating every event with those names as native.
+    try:
+        check_deadline()
+        with closing(connection.execute("""
+            SELECT operation.operation_id, operation.kind, operation.status,
+                   operation.native_outcome, operation.exception_type,
+                   started.details_json AS start_details,
+                   terminal.kind AS terminal_kind, terminal.details_json AS terminal_details
+            FROM operations AS operation
+            LEFT JOIN events AS started ON started.run_id = operation.run_id
+              AND started.execution_id = operation.execution_id AND started.event_id = operation.start_event_id
+              AND started.kind = 'function.start' AND started.family = 'function'
+              AND started.source_id = 'application' AND started.component = 'behavior' AND started.event_version = 1
+              AND started.provenance = 'observed' AND started.witness_class = 'app_reported'
+            LEFT JOIN events AS terminal ON terminal.run_id = operation.run_id
+              AND terminal.execution_id = operation.execution_id AND terminal.event_id = operation.end_event_id
+              AND terminal.family = started.family AND terminal.source_id = started.source_id
+              AND terminal.component = started.component AND terminal.event_version = started.event_version
+              AND terminal.provenance = started.provenance AND terminal.witness_class = started.witness_class
+            WHERE operation.status <> 'timeout'
+              AND (operation.kind = 'function' OR started.event_id IS NOT NULL)
+            """)) as operations:
+            for operation in operations:
+                check_deadline()
+                if operation["kind"] != "function":
+                    raise ValueError("the operation must agree with its native function start")
+                operation_id = operation["operation_id"]
+                _verify_ordinary_operation_endpoint(operation["start_details"], operation_id)
+                status, outcome = operation["status"], operation["native_outcome"]
+                exception_type = operation["exception_type"]
+                if status in ("running", "incomplete"):
+                    if outcome is not None or exception_type is not None:
+                        raise ValueError("an unsettled operation cannot claim a native outcome")
+                    continue
+                if (outcome != status or operation["terminal_kind"] != f"function.{status}"
+                        or (status == "returned" and exception_type is not None)):
+                    raise ValueError("the settled operation requires a matching native outcome")
+                _verify_ordinary_operation_endpoint(operation["terminal_details"], operation_id)
+    except (ValueError, RecursionError) as error:
+        check_deadline()
+        raise InspectionError("recording_unreadable", "storage_failure",
+                              "The behavior recording contains inconsistent ordinary operation evidence.") from error
+
+
 def _verify_measurement_cutoff(connection, measurement):
     event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
     if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
@@ -575,6 +629,7 @@ def _verify_behavior_schema(connection, check_deadline):
     try:
         _verify_cutoff_endpoints(connection, check_deadline)
         _verify_cutoff_outcomes(connection)
+        _verify_ordinary_operations(connection, check_deadline)
         _verify_behavior_measurements(connection, check_deadline)
         _verify_behavior_coverage(connection, check_deadline)
     finally:
