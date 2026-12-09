@@ -81,6 +81,7 @@ class _Work(Generic[_Fact]):
     write: Callable[[], _Fact]
     completion: Future[_Fact | _Failure]
     coverage: _CoverageCapture | None
+    settle_coverage: Callable[[], None] | None
 
 
 class _BehaviorWriter(Generic[_Fact]):
@@ -106,6 +107,7 @@ class _BehaviorWriter(Generic[_Fact]):
 
     def admit(
         self, scope: str, size: int, write: Callable[[], _Fact], *, coverage: _CoverageCapture | None = None,
+        settle_coverage: Callable[[], None] | None = None,
     ) -> BehaviorSubmission[_Fact]:
         with self._condition:
             if self._closed:
@@ -118,8 +120,10 @@ class _BehaviorWriter(Generic[_Fact]):
                 self._note_loss(reason, coverage)
                 return BehaviorSubmission(None, reason)
             completion: Future[_Fact | _Failure] = Future()
-            self._queue.append(_Work(scope, size, write, completion, coverage))
+            self._queue.append(_Work(scope, size, write, completion, coverage, settle_coverage))
             self._scope_items[scope] = self._scope_items.get(scope, 0) + 1
+            if coverage is not None:
+                coverage.pending += 1
             self._items += 1
             self._bytes += size
             self._condition.notify_all()
@@ -145,9 +149,9 @@ class _BehaviorWriter(Generic[_Fact]):
         with self._condition:
             self._note_loss("storage_error")
 
-    def coverage_losses(self, coverage: _CoverageCapture) -> int:
+    def coverage_state(self, coverage: _CoverageCapture) -> tuple[int, int]:
         with self._condition:
-            return coverage.lost
+            return coverage.pending, coverage.lost
 
     def _note_loss(self, reason: _LossReason, coverage: _CoverageCapture | None = None) -> None:
         self._loss_counts[reason] = min(self._loss_counts[reason] + 1, _MAX_COUNT)
@@ -165,6 +169,16 @@ class _BehaviorWriter(Generic[_Fact]):
             with self._condition:
                 if isinstance(result, _Failure) and result.reason != "invalid_fact":
                     self._note_loss(result.reason, work.coverage)
+                if work.coverage is not None:
+                    work.coverage.pending -= 1
+            if work.settle_coverage is not None:
+                try:
+                    work.settle_coverage()
+                except BaseException:
+                    # The fact outcome already settled. A provisional population can be retried at scope exit.
+                    with self._condition:
+                        self._note_loss("writer_error")
+            with self._condition:
                 scope = work.scope
                 self._scope_items[scope] -= 1
                 if self._scope_items[scope] == 0:

@@ -26,6 +26,7 @@ from ._behavior_authority import (
 from ._behavior_coverage import (
     BehaviorCoverage,
     _CoverageCapture,
+    _CoverageCompletion,
     close_coverage,
     coverage_family,
     coverage_id,
@@ -436,9 +437,11 @@ class _Scenario:
     def _finish(self, outcome: str) -> None:
         with self._coverage_close_lock, self._recorder._write() as connection:
             for identifier, capture in self._coverage_captures.items():
-                pending = self._recorder._writer.coverage_losses(capture) - capture.stored
-                if pending:
-                    record_capture_loss(connection, self._scope(), identifier, pending)
+                _, lost = self._recorder._writer.coverage_state(capture)
+                if capture.needs_refresh:
+                    self._refresh_coverage(connection, identifier, capture, pending=0, lost=lost)
+                elif lost > capture.stored:
+                    record_capture_loss(connection, self._scope(), identifier, lost - capture.stored)
             connection.execute(
                 "UPDATE scenario_executions SET ended_at=?, native_outcome=? WHERE run_id=? AND execution_id=?",
                 (_now(), outcome, self._recorder._run_id, self._execution_id),
@@ -628,17 +631,24 @@ class _Scenario:
             if not self._accepting:
                 raise RuntimeError("Record behavior inside its scenario context.")
             capture = None
+            settle = None
             if receipt is not None:
-                declared = self._coverage_captures.get(receipt["coverage_id"])
-                if (declared is not None and not declared.completed
+                identifier = receipt["coverage_id"]
+                declared = self._coverage_captures.get(identifier)
+                if (declared is not None and declared.accepting
                         and (declared.source_id, declared.family) == (source_id, family)):
                     capture = declared
+                    settle = partial(self._settle_coverage, identifier, capture)
             submission = recorder._writer.admit(
-                self._execution_id, size, partial(self._persist_source_event, row, artifact), coverage=capture,
+                self._execution_id, size,
+                partial(self._persist_source_event, row, artifact, admitted_before_completion=capture is not None),
+                coverage=capture, settle_coverage=settle,
             )
         return submission if defer else submission.result()
 
-    def _persist_source_event(self, row: dict, artifact: dict | None) -> BehaviorEvent:
+    def _persist_source_event(
+        self, row: dict, artifact: dict | None, *, admitted_before_completion: bool,
+    ) -> BehaviorEvent:
         scope_key = (row["run_id"], row["execution_id"])
         details = parse_original_arguments(row["details_json"])
         coverage_receipt = details.get("coverage")
@@ -681,7 +691,8 @@ class _Scenario:
             else:
                 insert_row(connection, "events", row)
                 if coverage_receipt is not None:
-                    self._record_coverage_arrival(connection, coverage_receipt, row["observed_at"])
+                    record_arrival(connection, self._scope(), coverage_receipt, row["observed_at"],
+                                   admitted_before_completion=admitted_before_completion)
         return BehaviorEvent(event_id, *scope_key)
 
     def record_object(self, object_type: str) -> BehaviorObject:
@@ -996,21 +1007,57 @@ class _Scenario:
         reason = self._recorder._retention.reason(
             reason, "coverage reason", nullable=True, code="completion_reported_incomplete",
         )
-        witness_id = self._event_id(witness)
+        completion = _CoverageCompletion(self._event_id(witness), loss_count, sampled, reason)
         scope = self._scope()
         identifier = coverage_id(coverage, scope)
         recorder = self._recorder
         with self._coverage_close_lock:
-            with self._write() as connection:
-                with recorder._state_lock:
-                    capture = self._coverage_captures.get(identifier)
-                known_loss = recorder._writer.coverage_losses(capture) if capture is not None else 0
-                close_coverage(connection, scope, coverage, witness_id, loss_count=loss_count,
-                               capture_loss=known_loss, sampled=sampled, reason=reason)
+            capture = None
+            try:
+                with self._write() as connection:
+                    with recorder._state_lock:
+                        declared = self._coverage_captures.get(identifier)
+                        if declared is not None and declared.accepting:
+                            capture = declared
+                            # Only observations admitted before this completion can affect its verdict.
+                            capture.accepting = False
+                    pending, lost = recorder._writer.coverage_state(capture) if capture is not None else (0, 0)
+                    close_coverage(connection, scope, coverage, completion, capture_loss=lost, pending=pending)
+            except BaseException:
+                if capture is not None:
+                    with recorder._state_lock:
+                        capture.accepting = True
+                raise
             if capture is not None:
-                with recorder._state_lock:
-                    capture.completed = True
-                    capture.stored = known_loss
+                capture.completion = completion
+                capture.stored = lost
+                capture.needs_refresh = pending > 0
+
+    def _settle_coverage(self, identifier: str, capture: _CoverageCapture) -> None:
+        # Update the population before the writer releases this receipt. Never hold
+        # the writer's admission condition while acquiring the SQLite write lock.
+        with self._coverage_close_lock:
+            if not capture.needs_refresh:
+                return
+            pending, lost = self._recorder._writer.coverage_state(capture)
+            if pending and lost == capture.stored:
+                return
+            try:
+                with self._recorder._write(report_storage_loss=False) as connection:
+                    self._refresh_coverage(connection, identifier, capture, pending=pending, lost=lost)
+            except sqlite3.Error:
+                # Keep the conservative verdict and retry with the scenario's closing transaction.
+                return
+            capture.stored = lost
+            capture.needs_refresh = pending > 0
+
+    def _refresh_coverage(
+        self, connection: sqlite3.Connection, identifier: str, capture: _CoverageCapture, *, pending: int, lost: int,
+    ) -> None:
+        scope = self._scope()
+        coverage = BehaviorCoverage(identifier, scope["run_id"], scope["execution_id"])
+        assert capture.completion is not None
+        close_coverage(connection, scope, coverage, capture.completion, capture_loss=lost, pending=pending, refresh=True)
 
     def _prepare_coverage_receipt(
         self,
@@ -1031,11 +1078,6 @@ class _Scenario:
         if loss_count or sampled:
             raise ValueError("coverage loss and sampling require a terminal receipt")
         return {"coverage_id": identifier, "input_id": input_id}
-
-    def _record_coverage_arrival(
-        self, connection: sqlite3.Connection, receipt: dict[str, str | int | bool | None], observed_at: str,
-    ) -> None:
-        record_arrival(connection, self._scope(), receipt, observed_at)
 
     def _event(
         self, connection: sqlite3.Connection, kind: str, operation_id: str,

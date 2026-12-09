@@ -112,6 +112,8 @@ Threads in the same process can share a recorder and open independent scenarios.
 
 Losing an observation for a declared coverage population counts against that population as well as the run. A population with a valid terminal receipt and known loss stays partial even if every expected input has a surviving receipt.
 
+Calling `complete_coverage` while observations are still queued can leave the population partial with reason `pending_observations`. The writer reconciles those admitted observations against the terminal receipt before releasing their outcomes, so a late fact or storage loss can be read before the scenario exits.
+
 ```python
 from decimal import Decimal
 

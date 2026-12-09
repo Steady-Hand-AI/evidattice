@@ -18,15 +18,27 @@ class BehaviorCoverage:
     _execution_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class _CoverageCompletion:
+    witness_id: str
+    loss_count: int
+    sampled: bool
+    reason: str | None
+
+
 @dataclass(slots=True)
 class _CoverageCapture:
     """Account for downstream capture loss on a declared population."""
 
     source_id: str
     family: str
-    lost: int = 0  # Updated under the writer's condition.
+    # Admission and settlement update these under the writer's condition.
+    pending: int = 0
+    lost: int = 0
     stored: int = 0
-    completed: bool = False
+    accepting: bool = True
+    completion: _CoverageCompletion | None = None
+    needs_refresh: bool = False
 
 
 _MAX_LOSS = 2**63 - 1
@@ -85,6 +97,7 @@ def receipt_scope(
 
 def record_arrival(
     connection: Connection, scope: dict[str, str], receipt: dict[str, str | int | bool | None], observed_at: str,
+    *, admitted_before_completion: bool,
 ) -> None:
     key = (scope["run_id"], scope["execution_id"], receipt["coverage_id"])
     start, end, expected_json, available_json, completion = connection.execute(
@@ -92,7 +105,10 @@ def record_arrival(
         "FROM coverage WHERE run_id=? AND execution_id=? AND coverage_id=?", key,
     ).fetchone()
     if completion is not None:
-        raise ValueError("coverage is already finalized")
+        if not admitted_before_completion:
+            raise ValueError("coverage is already finalized")
+        # The writer will reconcile the completed population after this transaction.
+        return
     slot = receipt["input_id"]
     if slot is None or not utc_instant(start) <= utc_instant(observed_at) < utc_instant(end):
         return
@@ -110,12 +126,11 @@ def close_coverage(
     connection: Connection,
     scope: dict[str, str],
     coverage: BehaviorCoverage,
-    witness_id: str,
+    completion: _CoverageCompletion,
     *,
-    loss_count: int,
     capture_loss: int,
-    sampled: bool,
-    reason: str | None,
+    pending: int,
+    refresh: bool = False,
 ) -> None:
     identifier = coverage_id(coverage, scope)
     key = (scope["run_id"], scope["execution_id"], identifier)
@@ -126,7 +141,11 @@ def close_coverage(
     if row is None:
         raise ValueError("coverage was not declared for this execution")
     source_id, family, start, end, expected_json, prior_witness = row
-    if prior_witness is not None:
+    witness_id = completion.witness_id
+    loss_count, sampled, reason = completion.loss_count, completion.sampled, completion.reason
+    if refresh and prior_witness != witness_id:
+        raise ValueError("coverage no longer has the recorded completion witness")
+    if not refresh and prior_witness is not None:
         raise ValueError("coverage is already finalized")
 
     scope_args = (scope["run_id"], scope["execution_id"], source_id, family, identifier)
@@ -188,6 +207,8 @@ def close_coverage(
         reason = "duplicate_inputs"
     elif available != expected:
         reason = "missing_inputs"
+    elif reason is None and pending:
+        reason = "pending_observations"
     status = "complete" if reason is None else "partial"
     connection.execute(
         "UPDATE coverage SET available_inputs_json=?, completion_event_id=?, status=?, loss_count=?, "
