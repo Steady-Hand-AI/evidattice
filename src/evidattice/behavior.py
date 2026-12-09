@@ -1,7 +1,7 @@
 """Record scoped application behavior into a portable SQLite file."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -126,8 +126,13 @@ class BehaviorRecorder:
     Supply a new recording file path in an existing directory. Use
     :meth:`scenario` to scope operations and explicit measurements. Configure
     producers at construction to authorize additional source occurrences.
-    T0 is the structural default. T1 and T2 retain fields explicitly selected
-    by allow_fields, subject to their tier and the UTF-8 byte limit.
+    T0 is the structural default. T1 and T2 retain explicitly selected fields
+    subject to their tier and the UTF-8 byte limit. Use allow_members to select
+    JSON Pointer paths in a named state projection or payload, and allow_values
+    to approve exact check labels or object correlation keys.
+    A member grant supersedes a whole-field grant for that field. A pointer to
+    a container selects its subtree, while a pointer to a leaf keeps the path
+    needed to reach it.
     A context manager closes the recording, or call :meth:`close` explicitly.
     """
 
@@ -143,8 +148,13 @@ class BehaviorRecorder:
         max_field_bytes: int = 4096,
         deny_values: Iterable[str] = (),
         producers: Iterable[BehaviorProducer] = (),
+        allow_members: Mapping[str, Iterable[str]] | None = None,
+        allow_values: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
-        self._retention = BehaviorRetention(tier, allow_fields, max_field_bytes, deny_values=deny_values)
+        self._retention = BehaviorRetention(
+            tier, allow_fields, max_field_bytes, deny_values=deny_values,
+            allow_members=allow_members, allow_values=allow_values,
+        )
         for name, value in (("project_id", project_id), ("suite_id", suite_id), ("build_id", build_id)):
             self._retention.control(value, name, nonempty=True)
         self._producers = _producer_registry(producers, self._retention)
@@ -391,18 +401,19 @@ class _Scenario:
         self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
         payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
     ) -> BehaviorEvent:
-        """Record an application-reported business occurrence outside configured sources.
+        """Record an application-reported occurrence when no producers are configured.
 
         Repeating the same source occurrence in this execution returns its
-        existing handle when the retained fact is unchanged.
+        existing handle when the retained fact is unchanged. With configured
+        producers, use submit_event or observe_event with the authorized capability.
         """
+        if self._recorder._producers:
+            raise ValueError("this source requires its configured producer capability")
         policy = self._recorder._retention
         policy.control(kind, "business event kind", nonempty=True)
         policy.control(source_id, "event source ID", nonempty=True)
         policy.control(component, "event component", nonempty=True)
         _validate_event_kind(kind, version)
-        if any(grant.source_id == source_id for grant in self._recorder._producers):
-            raise ValueError("this source requires its configured producer capability")
         return self._record_source_event(
             source_id, "business", kind, version, component, "declared", "app_reported",
             BehaviorObservation(source_event_id, payload=payload, source_metadata=source_metadata),
@@ -727,6 +738,7 @@ class _Scenario:
 
         Pass None explicitly for a present null. For an unavailable value,
         omit the value and supply a reason. Invalid input raises ValueError.
+        T0 stores a fixed explanation for a missing measurement.
         Use duration=True for exact or unavailable samples of a duration
         metric shared with measure_censored. Its default scale is ratio.
         """
@@ -734,7 +746,10 @@ class _Scenario:
         policy.control(key, "metric key", nonempty=True)
         policy.control(namespace, "metric namespace", nonempty=True)
         policy.control(unit, "metric unit", nonempty=True)
-        reason = policy.reason(reason, "measurement reason", nullable=True)
+        reason = policy.reason(
+            reason, "measurement reason", nullable=True,
+            t0_reason="missing_measurement" if status == "missing" else None,
+        )
         if value_type == "text" and status == "present" and type(value) is str and policy.is_private(value):
             value, status, reason = MISSING, "redacted", "private_field"
         with self._write() as connection:

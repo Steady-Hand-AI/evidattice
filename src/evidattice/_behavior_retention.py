@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from itertools import islice
 import json
@@ -11,7 +11,7 @@ from typing import Literal, TypeAlias
 from uuid import uuid4
 
 from ._storage import insert_row
-from ._values import MISSING, canonical_bytes, json_text, validate_control
+from ._values import MISSING, canonical_bytes, json_text, pointer_tokens, validate_control, validate_pointer
 
 BehaviorTier: TypeAlias = Literal["T0", "T1", "T2"]
 FieldStatus: TypeAlias = Literal[
@@ -28,6 +28,7 @@ _FIELDS = {
     "check.expected": 2,
     "check.label": 2,
 }
+_EXACT_VALUE_FIELDS = {"check.label", "object.key"}
 _ABSENT = {"missing", "not_applicable", "not_collected", "redacted", "truncated", "invalid"}
 _PRIVATE_NAMES = frozenset({
     "authorization", "proxyauthorization", "cookie", "setcookie", "password", "passwd", "passphrase",
@@ -59,6 +60,8 @@ class BehaviorRetention:
     def __init__(
         self, tier: BehaviorTier = "T0", allow_fields: Iterable[str] = (),
         max_field_bytes: int = 4096, deny_values: Iterable[str] = (),
+        *, allow_members: Mapping[str, Iterable[str]] | None = None,
+        allow_values: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         if type(tier) is not str or tier not in _TIER:
             raise ValueError("unsupported behavior retention tier")
@@ -80,13 +83,71 @@ class BehaviorRetention:
                 raise ValueError("unsupported behavior retention field")
         self._tier = tier
         self._allowed = frozenset(selectors)
+        self._members = self._member_grants(allow_members)
+        self._values = self._value_grants(allow_values)
         self._max_bytes = max_field_bytes
-        policy = canonical_bytes(self._settings())
-        self.policy_id = "behavior-retention-v1:" + sha256(policy).hexdigest()
+        eligible_values = {
+            field: sorted(values) for field, values in self._values.items() if _TIER[tier] >= _FIELDS[field]
+        }
+        policy = canonical_bytes({"settings": self._settings(), "eligible_values": eligible_values})
+        self.policy_id = "behavior-retention-v2:" + sha256(policy).hexdigest()
+
+    def _member_grants(self, config: Mapping[str, Iterable[str]] | None) -> dict[str, frozenset[str]]:
+        if config is None:
+            return {}
+        if not isinstance(config, Mapping) or len(config) > 128:
+            raise ValueError("behavior member grants must be a mapping of fields to paths")
+        grants = {}
+        remaining = 128
+        for field, members in config.items():
+            self.control(field, "retained member field", nonempty=True)
+            if field != "payload" and not (field.startswith("state.") and len(field) > len("state.")):
+                raise ValueError("behavior member grants require a named state projection or payload")
+            if not isinstance(members, Iterable) or isinstance(members, (str, bytes)):
+                raise ValueError("behavior member paths must be a collection")
+            paths = tuple(islice(members, remaining + 1))
+            if len(paths) > remaining:
+                raise ValueError("too many retained member paths")
+            remaining -= len(paths)
+            for path in paths:
+                validate_pointer(path, allow_root=False)
+                tokens = pointer_tokens(path)
+                if len(tokens) > _MAX_DEPTH:
+                    raise ValueError("behavior member path exceeds the nesting limit")
+                for token in tokens:
+                    self.control(token, "retained member key")
+            grants[field] = frozenset(paths)
+        return grants
+
+    def _value_grants(self, config: Mapping[str, Iterable[str]] | None) -> dict[str, frozenset[str]]:
+        if config is None:
+            return {}
+        if not isinstance(config, Mapping) or len(config) > len(_EXACT_VALUE_FIELDS):
+            raise ValueError("behavior value grants must map eligible fields to approved strings")
+        grants = {}
+        for field, values in config.items():
+            if field not in _EXACT_VALUE_FIELDS:
+                raise ValueError("behavior value grants require check.label or object.key")
+            if not isinstance(values, Iterable) or isinstance(values, (str, bytes)):
+                raise ValueError("approved behavior values must be a collection of strings")
+            choices = tuple(islice(values, 129))
+            if len(choices) > 128:
+                raise ValueError("too many approved behavior values")
+            for value in choices:
+                self.control(value, "approved behavior value", nonempty=field == "object.key",
+                             max_bytes=256 if field == "object.key" else _MAX_INPUT)
+            grants[field] = frozenset(choices)
+        return grants
 
     def _settings(self) -> dict:
-        return {"version": 1, "tier": self._tier, "allow_fields": sorted(self._allowed),
-                "max_field_bytes": self._max_bytes}
+        settings = {"version": 2, "tier": self._tier, "allow_fields": sorted(self._allowed),
+                    "max_field_bytes": self._max_bytes}
+        if self._members:
+            settings["allow_members"] = {field: sorted(paths) for field, paths in self._members.items()}
+        if self._values:
+            # Published metadata must not bypass a value's tier or byte limit.
+            settings["value_grant_counts"] = {field: len(values) for field, values in self._values.items()}
+        return settings
 
     @property
     def metadata(self) -> dict:
@@ -105,24 +166,39 @@ class BehaviorRetention:
             raise ValueError("private value is unavailable for a behavior identifier")
         return value
 
-    def reason(self, value: str | None, field: str, *, nullable: bool = False) -> str | None:
+    def reason(
+        self, value: str | None, field: str, *, nullable: bool = False, t0_reason: str | None = None,
+    ) -> str | None:
         """Retain a bounded explanation or a fixed disposition for denied text."""
+        if t0_reason is not None and self._tier == "T0":
+            validate_control(value, field, nullable=nullable, nonempty=True)
+            return None if value is None else t0_reason
         if type(value) is str and self.is_private(value):
             return "private_field"
         return self.control(value, field, nullable=nullable, nonempty=True)
 
-    def _clean(self, value, *, reserved: str | None = None):
+    def _clean(self, value, *, reserved: str | None = None, member_paths: frozenset[str] | None = None):
         fields: dict[str, dict[str, str]] = {}
         active: set[int] = set()
         remaining = _MAX_NODES
+        selected = member_paths or frozenset()
+        ancestors = {""}
+        for member in selected:
+            ancestors.update(member[:index] for index, char in enumerate(member) if char == "/")
 
-        def copy(item, path: str, depth: int):
+        def copy(item, path: str, depth: int, selecting: bool):
             nonlocal remaining
             if depth > _MAX_DEPTH or not remaining:
                 fields[path] = _disposition("truncated", "structure_limit")
                 return MISSING
             remaining -= 1
             kind = type(item)
+            if selecting:
+                if path in selected:
+                    selecting = False
+                elif path not in ancestors or kind not in (dict, list):
+                    fields[path] = _disposition("not_collected", "member_not_allowed")
+                    return MISSING
             if kind is str:
                 if len(item) > _MAX_INPUT:
                     fields[path] = _disposition("truncated", "byte_limit")
@@ -149,7 +225,7 @@ class BehaviorRetention:
                 if kind is list:
                     result = []
                     for index, child in enumerate(item):
-                        copied = copy(child, _pointer(path, str(index)), depth + 1)
+                        copied = copy(child, _pointer(path, str(index)), depth + 1, selecting)
                         # Index identity is preserved. The separate disposition distinguishes omission from null.
                         result.append(None if copied is MISSING else copied)
                     return result
@@ -169,14 +245,14 @@ class BehaviorRetention:
                         fields[_pointer(path, "@reserved")] = _disposition("invalid", "reserved_field")
                         continue
                     validate_control(key, "behavior JSON key")
-                    copied = copy(child, _pointer(path, key), depth + 1)
+                    copied = copy(child, _pointer(path, key), depth + 1, selecting)
                     if copied is not MISSING:
                         result[key] = copied
                 return result
             finally:
                 active.remove(id(item))
 
-        return copy(value, "", 0), fields
+        return copy(value, "", 0, member_paths is not None), fields
 
     def scope_value(self, value):
         """Freeze semantic scope data and refuse any omission or truncation."""
@@ -222,9 +298,19 @@ class BehaviorRetention:
             return MISSING, {"": _disposition("missing", "missing")}
         if _TIER[self._tier] < _FIELDS[field]:
             return MISSING, {"": _disposition("not_collected", "tier_not_enabled")}
-        if field != "conditions" and field not in self._allowed and selector not in self._allowed:
+        member_paths = self._members.get(selector or field)
+        if field in _EXACT_VALUE_FIELDS:
+            if type(value) is not str:
+                raise ValueError("behavior value grants apply to strings")
+            if len(value) <= _MAX_INPUT and self.is_private(value):
+                return MISSING, {"": _disposition("redacted", "private_field")}
+            if value not in self._values.get(field, ()):
+                return MISSING, {"": _disposition("not_collected", "value_not_allowed")}
+        elif (field != "conditions" and member_paths is None
+              and field not in self._allowed and selector not in self._allowed):
             return MISSING, {"": _disposition("not_collected", "field_not_allowed")}
-        cleaned, fields = self._clean(value, reserved="_retention" if field == "conditions" else None)
+        cleaned, fields = self._clean(value, reserved="_retention" if field == "conditions" else None,
+                                      member_paths=member_paths)
         return self._bounded(cleaned, fields), fields
 
     def conditions(self, value):
@@ -253,12 +339,13 @@ class BehaviorRetention:
         body = None if retained is MISSING else json_text(retained)
         data = b"" if body is None else body.encode("utf-8")
         statuses = {detail["status"] for detail in fields.values()}
+        redacted = "redacted" in statuses or any(detail["reason"] == "member_not_allowed" for detail in fields.values())
         insert_row(connection, "artifacts", {
             **scope, "artifact_id": artifact_id, "media_type": "application/json",
             "representation": "behavior-json/1", "policy_id": self.policy_id,
             "body_text": body, "stored_bytes": len(data),
             "stored_sha256": None if body is None else sha256(data).hexdigest(),
-            "redacted": int("redacted" in statuses), "truncated": int("truncated" in statuses),
+            "redacted": int(redacted), "truncated": int("truncated" in statuses),
             "omitted_reason": fields[""]["reason"] if body is None else None,
         })
         return artifact_id

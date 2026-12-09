@@ -143,7 +143,7 @@ def test_behavior_facts_reopen_from_main_file_only(tmp_path, stable_link):
             "null", "present", None, None, None, None, "null", "null", "null",
         )
         assert measurement(2, "reference")[:9] == (
-            "null", "missing", "not supplied", None, None, None, "null", "null", "null",
+            "null", "missing", "missing_measurement", None, None, None, "null", "null", "null",
         )
         assert measurement(2, "label")[:9] == (
             "text", "redacted", "policy withheld", None, None, None, "null", "null", "null",
@@ -322,8 +322,9 @@ def test_external_behavior_preserves_writer_value_boundaries(external_behavior_s
         "decimal": ("decimal", "present", None, None, None, "-9.000000000000000001"),
         "decimal-max": ("decimal", "present", None, None, None, "9" * 1024 + "0" * 1024),
         "decimal-min": ("decimal", "present", None, None, None, "0." + "0" * 1023 + "1"),
+        "missing": ("int", "missing", "missing_measurement", None, None, None),
         **{status: ("int", status, "π" * 128, None, None, None) for status in
-           ("missing", "redacted", "truncated", "invalid", "not_collected", "not_applicable")},
+           ("redacted", "truncated", "invalid", "not_collected", "not_applicable")},
         "zz-count": ("int", "present", None, 1, None, None),
     }
     assert type(values["flag"][3]) is int and type(values["large"][3]) is int
@@ -744,7 +745,7 @@ def test_duration_statuses_share_one_typed_definition(
         ).fetchall()
         present = ("present", value_type, 1, *exact_columns, None, None, None, None, None)
         censored = ("censored", value_type, 1, None, None, None, *bound_columns, 0, "worker still running")
-        missing = ("missing", value_type, 1, None, None, None, None, None, None, None, "telemetry unavailable")
+        missing = ("missing", value_type, 1, None, None, None, None, None, None, None, "missing_measurement")
         assert rows == ([present, censored, missing] if exact_first else [censored, present, missing])
         assert reader.execute(
             "SELECT count(DISTINCT m.definition_id), count(DISTINCT m.execution_id) FROM measurements m "
@@ -928,7 +929,7 @@ def test_cutoff_accepts_pending_backup_and_exception_without_retained_name(tmp_p
             ).fetchall()
             assert measurements == ([
                 ("present", 0.0078125, None, None), ("censored", None, 0.015625, "still running"),
-                ("missing", None, None, "not measured"),
+                ("missing", None, None, "missing_measurement"),
             ] if measured else [])
             assert reader.execute("SELECT count(*) FROM metric_definitions").fetchone() == (int(measured),)
 
@@ -1836,9 +1837,11 @@ def test_capture_tier_retention_per_field_and_native_outcomes(tmp_path):
         byte_control = {"k": "é" * 6}
         byte_control_json = json.dumps(byte_control, ensure_ascii=False, separators=(",", ":"))
         assert len(byte_control_json.encode()) == 20
+        full_label = "λ" * 18
         options = {} if tier == "T0" else {
             "tier": tier,
-            "allow_fields": ("state.ledger-summary", "check.actual", "check.expected", "check.label", "source_metadata"),
+            "allow_fields": ("state.ledger-summary", "check.actual", "check.expected", "source_metadata"),
+            "allow_values": {"check.label": (full_label,)},
             "max_field_bytes": 20,
         }
         native_failure = NativeFailure("synthetic detail")
@@ -1858,9 +1861,16 @@ def test_capture_tier_retention_per_field_and_native_outcomes(tmp_path):
                 item = execution.record_object("ledger")
                 execution.state(item, event, phase="after", projection="ledger-summary", value=False)
                 execution.state(item, event, phase="after", projection="unlisted", value="no projection permission")
-                execution.check("returned", outcome="pass", actual=None, expected=False, label="λ" * 18)
+                execution.check("returned", outcome="pass", actual=None, expected=False, label=full_label)
                 execution.check("availability", outcome="not_applicable", expected_status="not_applicable")
+                original_in_live_files = any(
+                    full_label.encode() in member.read_bytes() for member in tmp_path.glob(path.name + "*")
+                )
 
+        original_in_closed_file = full_label.encode() in path.read_bytes()
+        assert not original_in_live_files and not original_in_closed_file, (
+            f"unretained label bypassed {tier} in live storage or the closed recording"
+        )
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("SELECT status, native_outcome FROM operations ORDER BY rowid").fetchall() == [
                 ("returned", "returned"), ("exception", "exception"),
@@ -1920,8 +1930,8 @@ def test_capture_private_fields_discard_denied_data_before_storage(tmp_path, cap
     for index in range(2):
         path = tmp_path / f"recording-{index}.sqlite"
         with BehaviorRecorder(
-            path, tier="T2", allow_fields=("state", "check.actual", "check.expected", "check.label", "object.key",
-                                         "source_metadata", "payload"),
+            path, tier="T2", allow_fields=("state", "check.actual", "check.expected", "source_metadata", "payload"),
+            allow_values={"object.key": ("permitted-object",)},
             deny_values=(denied, f"unused-private-{index}"),
         ) as recorder:
             with recorder.scenario(
@@ -2011,3 +2021,239 @@ def test_capture_private_fields_discard_denied_data_before_storage(tmp_path, cap
         forbidden.decode() in caplog.text + captured.err + captured.out
         for forbidden in (*denied_bytes, *fingerprints)
     )
+
+
+def test_configured_recorder_admits_business_occurrences_only_via_producer(tmp_path):
+    from evidattice.behavior import BehaviorProducer
+
+    denied = "unlisted-fixture-source"
+    recording = tmp_path / "configured.sqlite"
+    grant = BehaviorProducer(
+        "fixture-importer", "configured-feed", "business", "record.received", "source-admission",
+        mode="import", component="fixture",
+    )
+    with BehaviorRecorder(recording, producers=(grant,)) as recorder:
+        with recorder.scenario("source-admission") as execution:
+            accepted = execution.submit_event(grant, source_event_id="configured-occurrence")
+            with pytest.raises(ValueError, match="producer capability"):
+                execution.business_event(
+                    "record.received", source_id=denied, source_event_id="unlisted-occurrence",
+                    component="fixture", payload={"marker": "unlisted-contribution"},
+                )
+            with pytest.raises(ValueError, match="producer capability"):
+                execution.business_event(
+                    "record.received", source_id=grant.source_id, source_event_id="borrowed-occurrence",
+                    component="fixture",
+                )
+
+    portable = tmp_path / "configured-main-only.sqlite"
+    shutil.copyfile(recording, portable)
+    with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        rows = db.execute(
+            "SELECT event_id, source_id, source_event_id, provenance, witness_class, "
+            "json_extract(details_json,'$.producer_id') FROM events"
+        ).fetchall()
+        assert rows == [
+            (accepted.event_id, "configured-feed", "configured-occurrence", "imported",
+             "external_import", "fixture-importer"),
+        ]
+        assert db.execute("SELECT count(*) FROM artifacts").fetchone() == (0,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    plain = tmp_path / "ordinary.sqlite"
+    with BehaviorRecorder(plain) as recorder:
+        with recorder.scenario("ordinary") as execution:
+            execution.business_event(
+                "record.received", source_id=denied, source_event_id="app-occurrence", component="fixture",
+            )
+    with closing(sqlite3.connect(plain.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("SELECT source_id, source_event_id, witness_class FROM events").fetchall() == [
+            (denied, "app-occurrence", "app_reported"),
+        ]
+
+
+def test_default_missing_measurement_uses_structural_reason_before_storage(tmp_path):
+    arbitrary_reason = "the delayed shipment belongs to synthetic invoice XR-91427"
+    denied = arbitrary_reason.encode("utf-8")
+    fingerprints = (denied, sha256(denied).digest(), sha256(denied).hexdigest().encode())
+    for attempt in range(2):
+        recording = tmp_path / f"missing-{attempt}.sqlite"
+        with BehaviorRecorder(recording) as recorder:
+            with recorder.scenario("measurement") as execution:
+                execution.measure("delayed-count", value_type="int", status="missing", reason=arbitrary_reason)
+                execution.measure("other-count", value_type="int", status="missing", reason="no sample")
+                with closing(sqlite3.connect(recording.as_uri() + "?mode=ro", uri=True)) as db:
+                    assert db.execute(
+                        "SELECT value_int, status, reason FROM measurements ORDER BY rowid"
+                    ).fetchall() == [
+                        (None, "missing", "missing_measurement"), (None, "missing", "missing_measurement"),
+                    ]
+                assert recording.with_name(recording.name + "-wal").is_file()
+                for live_file in tmp_path.glob(recording.name + "*"):
+                    assert all(value not in live_file.read_bytes() for value in fingerprints)
+        portable = tmp_path / f"missing-main-only-{attempt}.sqlite"
+        shutil.copyfile(recording, portable)
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            assert db.execute("SELECT status, reason FROM measurements").fetchall() == [
+                ("missing", "missing_measurement"), ("missing", "missing_measurement"),
+            ]
+        assert all(value not in portable.read_bytes() for value in fingerprints)
+
+
+@pytest.mark.parametrize(
+    ("tier", "field"),
+    [("T1", "state.ledger-summary"), ("T2", "payload")],
+    ids=["state-projection", "event-payload"],
+)
+def test_capture_selective_retention_preserves_only_granted_members(tmp_path, tier, field):
+    denied = "ordinary unapproved note for this fixture"
+    denied_nested = "ordinary unapproved nested comment"
+    content = {
+        "approved": 7,
+        "candidate_note": denied,
+        "group": {"~approved/total": False, "another": denied_nested},
+    }
+    forbidden = tuple(
+        item for value in (denied, denied_nested)
+        for item in (value.encode("utf-8"), sha256(value.encode("utf-8")).hexdigest().encode("ascii"))
+    )
+    source = tmp_path / "selective.sqlite"
+    # An explicit member grant narrows even an existing whole-field grant.
+    with BehaviorRecorder(
+        source, tier=tier, allow_fields=(field,),
+        allow_members={field: ("/approved", "/group/~0approved~1total")},
+    ) as recorder:
+        with recorder.scenario("members") as execution:
+            if tier == "T1":
+                witness = execution.business_event(
+                    "ledger.counted", source_id="fixture", source_event_id="snapshot", component="fixture",
+                )
+                item = execution.record_object("ledger")
+                execution.state(item, witness, phase="after", projection="ledger-summary", value=content)
+            else:
+                execution.business_event(
+                    "ledger.counted", source_id="fixture", source_event_id="snapshot",
+                    component="fixture", payload=content,
+                )
+            assert source.with_name(source.name + "-wal").is_file()
+            live_leak = any(marker in sibling.read_bytes()
+                            for sibling in tmp_path.glob(f"{source.name}*") for marker in forbidden)
+
+    isolated = tmp_path / "closed"
+    isolated.mkdir()
+    portable = isolated / "selective.sqlite"
+    shutil.copyfile(source, portable)
+    with closing(sqlite3.connect(portable.as_uri() + "?mode=ro", uri=True)) as reader:
+        if tier == "T1":
+            body, details, state_id = reader.execute(
+                "SELECT a.body_text, e.details_json, s.state_id FROM object_states s "
+                "JOIN events e ON (s.run_id,s.execution_id,s.event_id)=(e.run_id,e.execution_id,e.event_id) "
+                "JOIN artifacts a ON (s.run_id,s.execution_id,s.state_ref)=(a.run_id,a.execution_id,a.artifact_id)"
+            ).fetchone()
+            retained = next((entry["fields"] for entry in json.loads(details).get("state_retention", [])
+                             if entry["state_id"] == state_id), {})
+        else:
+            body, details = reader.execute(
+                "SELECT a.body_text, e.details_json FROM events e "
+                "JOIN artifacts a ON (e.run_id,e.execution_id,e.payload_ref)=(a.run_id,a.execution_id,a.artifact_id)"
+            ).fetchone()
+            retained = json.loads(details).get("payload_retention", {})
+        observed = json.loads(body)
+        assert observed["approved"] == 7 and type(observed["approved"]) is int
+        assert observed["group"]["~approved/total"] is False
+        assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+    portable_leak = any(marker in portable.read_bytes() for marker in forbidden)
+    assert not live_leak and not portable_leak, f"ungiven member survives: live={live_leak}, portable={portable_leak}"
+    assert set(isolated.iterdir()) == {portable}
+    assert set(observed) == {"approved", "group"}
+    assert set(observed["group"]) == {"~approved/total"}
+    assert retained["/candidate_note"] == {"status": "not_collected", "reason": "member_not_allowed"}
+    assert retained["/group/another"] == {"status": "not_collected", "reason": "member_not_allowed"}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [pytest.param("check.label", id="check-label"), pytest.param("object.key", id="object-key")],
+)
+def test_capture_exact_value_grants_keep_permitted_and_withhold_unknown(tmp_path, field):
+    approved = "fixture-approved-v16"
+    unapproved = approved + "-new-55123d"
+    raw = unapproved.encode("utf-8")
+    encoded = json.dumps(unapproved).encode("utf-8")
+    digests = tuple(sha256(value) for value in (raw, encoded))
+    forbidden = (raw, *(digest.digest() for digest in digests), *(digest.hexdigest().encode() for digest in digests))
+
+    def exposed(path):
+        file_bytes = path.read_bytes()
+        return any(value in file_bytes for value in forbidden)
+
+    def read_paths(path, *, immutable=False):
+        uri = path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if field == "check.label":
+                return list(db.execute(
+                    "SELECT c.assertion_id,a.body_text,a.omitted_reason,a.stored_sha256,a.artifact_id,"
+                    "json_extract(e.details_json,'$.fields.label') "
+                    "FROM checks c JOIN events e ON (c.run_id,c.execution_id,c.event_id)="
+                    "(e.run_id,e.execution_id,e.event_id) "
+                    "JOIN artifacts a ON (a.run_id,a.execution_id,a.artifact_id)="
+                    "(e.run_id,e.execution_id,json_extract(e.details_json,'$.label_ref')) "
+                    "ORDER BY c.assertion_id"
+                ))
+            return list(db.execute(
+                "SELECT e.source_event_id,c.correlation_key,c.correlation_id,"
+                "json_extract(e.details_json,'$.object_key_retention') "
+                "FROM events e LEFT JOIN correlation_keys c ON (c.run_id,c.execution_id,c.witness_event_id)="
+                "(e.run_id,e.execution_id,e.event_id) "
+                "WHERE e.kind='fixture.observed' ORDER BY e.source_event_id"
+            ))
+
+    omitted_ids = []
+    for index in range(2):
+        directory = tmp_path / f"run-{index}"
+        directory.mkdir()
+        path = directory / "recording.sqlite"
+        with BehaviorRecorder(
+            path, tier="T2", allow_values={field: (approved,)},
+            allow_fields=("check.label", "object.key") if index == 0 else (),
+        ) as recorder:
+            with recorder.scenario("value-grants") as scenario:
+                for occurrence, value in (("a-approved", approved), ("b-unknown", unapproved)):
+                    if field == "check.label":
+                        scenario.check(occurrence, outcome="pass", label=value)
+                    else:
+                        event = scenario.business_event(
+                            "fixture.observed", source_id="fixture", source_event_id=occurrence, component="fixture",
+                        )
+                        scenario.correlate(scenario.record_object("fixture"), event, namespace="fixture", key=value)
+                assert (directory / "recording.sqlite-wal").is_file()
+                live_exposure = {item.name: exposed(item) for item in sorted(directory.glob("recording.sqlite*"))}
+                live_rows = read_paths(path)
+
+        portable = directory / "main-only"
+        portable.mkdir()
+        copy = portable / path.name
+        shutil.copyfile(path, copy)
+        assert list(portable.iterdir()) == [copy]
+        closed_exposure = exposed(copy)
+        closed_rows = read_paths(copy, immutable=True)
+        assert live_rows == closed_rows
+        kept, omitted = closed_rows
+        if field == "check.label":
+            assert kept[:3] == ("a-approved", json.dumps(approved), None)
+        else:
+            assert kept[:2] == ("a-approved", approved) and kept[2] is not None
+        assert not any(live_exposure.values()) and not closed_exposure, (
+            f"{field} withheld before writing, observed exposure {live_exposure}, closed copy {closed_exposure}"
+        )
+        if field == "check.label":
+            assert omitted[:4] == ("b-unknown", None, "value_not_allowed", None)
+            assert json.loads(omitted[5]) == {"": {"status": "not_collected", "reason": "value_not_allowed"}}
+            omitted_ids.append(omitted[4])
+        else:
+            assert omitted[:3] == ("b-unknown", None, None)
+            disposition, = json.loads(omitted[3])
+            assert (disposition["status"], disposition["reason"]) == ("not_collected", "value_not_allowed")
+    if omitted_ids:
+        assert len(set(omitted_ids)) == 2
