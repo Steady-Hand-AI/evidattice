@@ -87,6 +87,9 @@ sql/schema_behavior.sql
 src/evidattice/__init__.py
 src/evidattice/__main__.py
 src/evidattice/_artifacts.py
+src/evidattice/_behavior_authority.py
+src/evidattice/_behavior_coverage.py
+src/evidattice/_behavior_retention.py
 src/evidattice/_behavior_values.py
 src/evidattice/_capture.py
 src/evidattice/_config.py

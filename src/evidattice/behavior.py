@@ -1,7 +1,7 @@
 """Record scoped application behavior into a portable SQLite file."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +15,24 @@ from types import TracebackType
 from typing import Literal, get_args
 from uuid import uuid4
 
+from ._behavior_authority import (
+    BehaviorObservation,
+    BehaviorProducer,
+    _PRODUCER_WITNESS,
+    _producer_registry,
+    _validate_event_kind,
+)
+from ._behavior_coverage import (
+    BehaviorCoverage,
+    close_coverage,
+    coverage_family,
+    coverage_json,
+    receipt_scope,
+    record_arrival,
+    utc_instant,
+    validate_coverage_limits,
+)
+from ._behavior_retention import BehaviorRetention, BehaviorTier, FieldStatus
 from ._behavior_values import (
     CUTOFF_EVENT_KINDS,
     CutoffKind,
@@ -29,12 +47,17 @@ from ._behavior_values import (
 )
 from ._storage import connect, finalize_connection, insert_row, read_schema, verify_portable
 from ._types import RecorderError, _JSONValue
-from ._values import MISSING, canonical_bytes, json_text, validate_control
+from ._values import MISSING, _Missing, canonical_bytes, json_text, parse_original_arguments, validate_control
 
-__all__ = ["BehaviorEvent", "BehaviorObject", "BehaviorRecorder"]
+__all__ = [
+    "BehaviorCoverage", "BehaviorEvent", "BehaviorObject", "BehaviorObservation", "BehaviorProducer",
+    "BehaviorRecorder",
+]
 
 EventRelation = Literal["parent", "retry", "message", "causal"]
 StatePhase = Literal["before", "after"]
+CheckOutcome = Literal["pass", "fail", "unknown", "not_applicable", "skip"]
+CorrelationScope = Literal["execution", "suite_run"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +124,11 @@ class BehaviorRecorder:
     """Synchronously record behavior owned by one process and thread.
 
     Supply a new recording file path in an existing directory. Use
-    :meth:`scenario` to scope operations and explicit measurements. A context
-    manager closes the recording, or call :meth:`close` explicitly.
+    :meth:`scenario` to scope operations and explicit measurements. Configure
+    producers at construction to authorize additional source occurrences.
+    T0 is the structural default. T1 and T2 retain fields explicitly selected
+    by allow_fields, subject to their tier and the UTF-8 byte limit.
+    A context manager closes the recording, or call :meth:`close` explicitly.
     """
 
     def __init__(
@@ -112,9 +138,17 @@ class BehaviorRecorder:
         project_id: str = "local",
         suite_id: str = "default",
         build_id: str = "local",
+        tier: BehaviorTier = "T0",
+        allow_fields: Iterable[str] = (),
+        max_field_bytes: int = 4096,
+        deny_values: Iterable[str] = (),
+        producers: Iterable[BehaviorProducer] = (),
     ) -> None:
+        self._retention = BehaviorRetention(tier, allow_fields, max_field_bytes, deny_values=deny_values)
         for name, value in (("project_id", project_id), ("suite_id", suite_id), ("build_id", build_id)):
-            validate_control(value, name, nonempty=True)
+            self._retention.control(value, name, nonempty=True)
+        self._producers = _producer_registry(producers, self._retention)
+        self._project_id, self._suite_id, self._build_id = project_id, suite_id, build_id
         if sqlite3.sqlite_version_info < (3, 35, 0):
             raise RecorderError(_PROFILE_REQUIREMENTS)
 
@@ -152,9 +186,20 @@ class BehaviorRecorder:
             connection.executescript(read_schema("schema_behavior.sql"))
             if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
                 raise RecorderError(_PROFILE_REQUIREMENTS)
+            policy = dict(self._retention.metadata)
+            if self._producers:
+                policy["producers"] = [
+                    {
+                        "producer_id": producer.producer_id, "source_id": producer.source_id,
+                        "family": producer.family, "kind": producer.kind, "mode": producer.mode,
+                        "version": producer.version, "component": producer.component,
+                        "scenario_id": producer.scenario_id, "scenario_version": producer.scenario_version,
+                    }
+                    for producer in self._producers
+                ]
             insert_row(connection, "runs", {
                 "run_id": self._run_id, "project_id": project_id, "suite_id": suite_id,
-                "build_id": build_id, "started_at": _now(),
+                "build_id": build_id, "started_at": _now(), "policy_json": json_text(policy),
             })
         except BaseException as error:
             if connection is None or _close_connection(connection) is None:
@@ -212,23 +257,24 @@ class BehaviorRecorder:
         conditions: _JSONValue = None,
     ) -> Iterator["_Scenario"]:
         """Scope operations, measurements and explicit relationships to one execution."""
-        validate_control(id, "scenario id", nonempty=True)
-        validate_control(version, "scenario version", nonempty=True)
-        encoded_conditions = canonical_bytes({} if conditions is None else conditions)
-        if len(encoded_conditions) > 65_536:
+        self._retention.control(id, "scenario id", nonempty=True)
+        self._retention.control(version, "scenario version", nonempty=True)
+        retained_conditions = self._retention.conditions({} if conditions is None else conditions)
+        encoded_conditions = json_text(retained_conditions)
+        if len(encoded_conditions.encode("utf-8")) > 65_536:
             raise ValueError("scenario conditions exceed 65536 encoded bytes")
         execution_id = uuid4().hex
         with self._write() as connection:
             insert_row(connection, "scenario_executions", {
                 "run_id": self._run_id, "execution_id": execution_id, "scenario_id": id,
                 "scenario_version": version, "started_at": _now(),
-                "conditions_json": encoded_conditions.decode("ascii"),
+                "conditions_json": encoded_conditions,
             })
         self._executions.add(execution_id)
 
         outcome = "returned"
         try:
-            yield _Scenario(self, execution_id)
+            yield _Scenario(self, execution_id, id, version)
         except BaseException:
             outcome = "exception"
             raise
@@ -308,9 +354,11 @@ class BehaviorRecorder:
 class _Scenario:
     """An active execution of a recorded scenario."""
 
-    def __init__(self, recorder: BehaviorRecorder, execution_id: str) -> None:
+    def __init__(self, recorder: BehaviorRecorder, execution_id: str, scenario_id: str, scenario_version: str) -> None:
         self._recorder = recorder
         self._execution_id = execution_id
+        self._scenario_id = scenario_id
+        self._scenario_version = scenario_version
 
     @property
     def execution_id(self) -> str:
@@ -341,44 +389,145 @@ class _Scenario:
 
     def business_event(
         self, kind: str, *, source_id: str, source_event_id: str, component: str, version: int = 1,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
     ) -> BehaviorEvent:
-        """Record a business occurrence under the application's original source IDs.
+        """Record an application-reported business occurrence outside configured sources.
 
         Repeating the same source occurrence in this execution returns its
-        existing handle. Changing its kind, version or component raises ValueError.
+        existing handle when the retained fact is unchanged.
         """
-        validate_control(kind, "business event kind", nonempty=True)
-        validate_control(source_id, "event source ID", nonempty=True)
-        validate_control(source_event_id, "source occurrence ID", nonempty=True)
-        validate_control(component, "event component", nonempty=True)
-        if kind in CUTOFF_EVENT_KINDS.values():
-            raise ValueError("timeout and deadline event kinds are reserved for witnessed wait cutoffs")
-        if type(version) is not int or not 1 <= version < 2**63:
-            raise ValueError("event version must be a positive signed 64-bit integer")
+        policy = self._recorder._retention
+        policy.control(kind, "business event kind", nonempty=True)
+        policy.control(source_id, "event source ID", nonempty=True)
+        policy.control(component, "event component", nonempty=True)
+        _validate_event_kind(kind, version)
+        if any(grant.source_id == source_id for grant in self._recorder._producers):
+            raise ValueError("this source requires its configured producer capability")
+        return self._record_source_event(
+            source_id, "business", kind, version, component, "declared", "app_reported",
+            BehaviorObservation(source_event_id, payload=payload, source_metadata=source_metadata),
+        )
 
+    def _require_producer(self, producer: BehaviorProducer) -> None:
+        self._recorder._require_owner()
+        if self._execution_id not in self._recorder._executions:
+            raise RuntimeError("Record behavior inside its scenario context.")
+        if not any(candidate is producer for candidate in self._recorder._producers):
+            raise ValueError("the producer capability is not registered for this recording")
+        if producer.scenario_id != self._scenario_id or producer.scenario_version not in (None, self._scenario_version):
+            raise ValueError("the producer capability is not authorized for this scenario")
+
+    def submit_event(
+        self, producer: BehaviorProducer, *, source_event_id: str,
+        payload: _JSONValue | _Missing = MISSING, source_metadata: _JSONValue | _Missing = MISSING,
+    ) -> BehaviorEvent:
+        """Record a configured report, declaration or import with its source occurrence."""
+        self._require_producer(producer)
+        if producer.mode == "observe":
+            raise ValueError("observed occurrences must come from the configured observer")
+        return self._record_producer_event(
+            producer, BehaviorObservation(source_event_id, payload=payload, source_metadata=source_metadata),
+        )
+
+    def observe_event(self, producer: BehaviorProducer) -> BehaviorEvent:
+        """Record the occurrence returned by the setup-owned source observer."""
+        self._require_producer(producer)
+        if producer.mode != "observe" or producer.observer is None:
+            raise ValueError("this producer does not authorize an independent observation")
+        try:
+            observation = producer.observer()
+        except Exception:
+            observation = None
+        if type(observation) is not BehaviorObservation:
+            raise RecorderError("The configured observer did not return a valid source observation.")
+        return self._record_producer_event(producer, observation)
+
+    def _record_producer_event(self, producer: BehaviorProducer, observation: BehaviorObservation) -> BehaviorEvent:
+        provenance, witness_class = _PRODUCER_WITNESS[producer.mode]
+        return self._record_source_event(
+            producer.source_id, producer.family, producer.kind, producer.version, producer.component,
+            provenance, witness_class, observation, producer_id=producer.producer_id,
+        )
+
+    def _record_source_event(
+        self, source_id: str, family: str, kind: str, version: int, component: str,
+        provenance: str, witness_class: str, observation: BehaviorObservation, *, producer_id: str | None = None,
+    ) -> BehaviorEvent:
+        policy = self._recorder._retention
+        policy.control(observation.source_event_id, "source occurrence ID", nonempty=True)
+        details = {}
+        if producer_id is not None:
+            details["producer_id"] = producer_id
+        if observation.source_metadata is not MISSING:
+            metadata, dispositions = policy.mapping("source_metadata", observation.source_metadata)
+            details.update(metadata=metadata, retention=dispositions)
+        scope = self._scope()
+        scope_key = (scope["run_id"], scope["execution_id"])
         with self._write() as connection:
+            coverage_receipt = None
+            if observation.coverage is not None:
+                coverage_receipt = self._coverage_receipt(
+                    connection, observation.coverage, source_id=source_id, family=family, input_id=observation.input_id,
+                    loss_count=observation.loss_count, sampled=observation.sampled,
+                )
+                details["coverage"] = coverage_receipt
+            elif (observation.input_id is not None or observation.sampled is not False
+                  or type(observation.loss_count) is not int or observation.loss_count != 0):
+                raise ValueError("a coverage receipt requires a coverage handle")
+
+            payload_ref = None
+            if observation.payload is not MISSING:
+                payload_fields = {}
+                payload_ref = policy.artifact(connection, scope, "payload", observation.payload, dispositions=payload_fields)
+                if payload_fields:
+                    details["payload_retention"] = payload_fields
+            identity = (family, kind, version, component, provenance, witness_class)
             existing = connection.execute(
-                "SELECT event_id, family, kind, event_version, component FROM events "
+                "SELECT event_id, payload_ref, family, kind, event_version, component, provenance, witness_class, "
+                "details_json FROM events "
                 "WHERE run_id=? AND execution_id=? AND source_id=? AND source_event_id=?",
-                (self._recorder._run_id, self._execution_id, source_id, source_event_id),
+                (*scope_key, source_id, observation.source_event_id),
             ).fetchone()
             if existing is not None:
-                if existing[1:] != ("business", kind, version, component):
+                stored = parse_original_arguments(existing[-1])
+                source_fields = ("producer_id", "metadata", "retention", "coverage", "payload_retention")
+                source_details = {field: stored[field] for field in source_fields if field in stored}
+                if existing[2:-1] != identity or canonical_bytes(source_details) != canonical_bytes(details):
                     raise ValueError("the source occurrence is already recorded with different metadata")
-                event_id = existing[0]
+            if existing is not None:
+                event_id, previous_payload = existing[:2]
+                if (payload_ref is None) != (previous_payload is None):
+                    raise ValueError("the source occurrence is already recorded with a different payload")
+                if payload_ref is not None:
+                    artifacts = connection.execute(
+                        "SELECT media_type, representation, policy_id, body_text, stored_sha256, stored_bytes, "
+                        "observed_bytes, redacted, truncated, omitted_reason FROM artifacts "
+                        "WHERE run_id=? AND execution_id=? AND artifact_id IN (?,?)",
+                        (*scope_key, payload_ref, previous_payload),
+                    ).fetchall()
+                    if len(artifacts) != 2 or artifacts[0] != artifacts[1]:
+                        raise ValueError("the source occurrence is already recorded with a different payload")
+                    connection.execute(
+                        "DELETE FROM artifacts WHERE run_id=? AND execution_id=? AND artifact_id=?",
+                        (*scope_key, payload_ref),
+                    )
             else:
                 event_id = uuid4().hex
+                observed_at = _now()
                 insert_row(connection, "events", {
-                    **self._scope(), "event_id": event_id, "family": "business", "kind": kind,
-                    "event_version": version, "source_id": source_id, "source_event_id": source_event_id,
-                    "component": component, "provenance": "declared", "witness_class": "app_reported",
-                    "observed_at": _now(), "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
+                    **scope, "event_id": event_id, "family": family, "kind": kind,
+                    "event_version": version, "source_id": source_id, "source_event_id": observation.source_event_id,
+                    "component": component, "provenance": provenance, "witness_class": witness_class,
+                    "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
+                    "payload_ref": payload_ref, "details_json": json_text(details),
                 })
-        return BehaviorEvent(event_id, self._recorder._run_id, self._execution_id)
+                if coverage_receipt is not None:
+                    self._record_coverage_arrival(connection, coverage_receipt, observed_at)
+        return BehaviorEvent(event_id, *scope_key)
 
     def record_object(self, object_type: str) -> BehaviorObject:
         """Create a run-local object of the given type and return its handle."""
-        validate_control(object_type, "object type", nonempty=True)
+        self._recorder._retention.control(object_type, "object type", nonempty=True)
         object_id = uuid4().hex
         with self._write() as connection:
             insert_row(connection, "objects", {
@@ -388,7 +537,7 @@ class _Scenario:
 
     def link_event_object(self, event: BehaviorEvent, item: BehaviorObject, *, qualifier: str) -> None:
         """Attach a qualified object membership to an event in this scenario once."""
-        validate_control(qualifier, "membership qualifier")
+        self._recorder._retention.control(qualifier, "membership qualifier")
         event_id, object_id = self._event_id(event), self._object_id(item)
         with self._write() as connection:
             insert_row(connection, "event_objects", {
@@ -400,8 +549,8 @@ class _Scenario:
         relation: str, qualifier: str,
     ) -> None:
         """Record a directed, qualified relation with an explicit witness event."""
-        validate_control(relation, "object relation", nonempty=True)
-        validate_control(qualifier, "object relation qualifier")
+        self._recorder._retention.control(relation, "object relation", nonempty=True)
+        self._recorder._retention.control(qualifier, "object relation qualifier")
         source_id, target_id = self._object_id(source), self._object_id(target)
         witness_id = self._event_id(witness)
         with self._write() as connection:
@@ -418,7 +567,7 @@ class _Scenario:
         """Record an explicit directed event edge and the event that witnesses it."""
         if type(relation) is not str or relation not in get_args(EventRelation):
             raise ValueError("an event relation must be parent, retry, message or causal")
-        validate_control(qualifier, "event edge qualifier")
+        self._recorder._retention.control(qualifier, "event edge qualifier")
         source_id, target_id = self._event_id(source), self._event_id(target)
         if source_id == target_id:
             raise ValueError("an event edge requires distinct endpoints")
@@ -430,17 +579,135 @@ class _Scenario:
                 "relation": relation, "qualifier": qualifier,
             })
 
-    def state(self, item: BehaviorObject, event: BehaviorEvent, *, phase: StatePhase, projection: str) -> None:
-        """Identify a named before or after projection for an object at an event."""
+    def state(
+        self, item: BehaviorObject, event: BehaviorEvent, *, phase: StatePhase, projection: str,
+        value: _JSONValue | _Missing = MISSING, status: FieldStatus = "present",
+    ) -> None:
+        """Identify a projection, optionally submitting its value for tiered retention."""
         if type(phase) is not str or phase not in get_args(StatePhase):
             raise ValueError("an object state phase must be before or after")
-        validate_control(projection, "state projection", nonempty=True)
+        policy = self._recorder._retention
+        policy.control(projection, "state projection", nonempty=True)
         object_id, event_id = self._object_id(item), self._event_id(event)
+        scope = self._scope()
+        state_id = uuid4().hex
         with self._write() as connection:
+            state_ref = None
+            if value is not MISSING or status != "present":
+                dispositions: dict = {}
+                state_ref = policy.artifact(connection, scope, "state", value, status=status,
+                                            selector=f"state.{projection}", dispositions=dispositions)
+                if dispositions:
+                    self._append_retention_detail(connection, event_id, "state_retention", {
+                        "state_id": state_id, "fields": dispositions,
+                    })
             insert_row(connection, "object_states", {
-                **self._scope(), "state_id": uuid4().hex, "object_id": object_id, "event_id": event_id,
-                "phase": phase, "projection": projection,
+                **scope, "state_id": state_id, "object_id": object_id, "event_id": event_id,
+                "phase": phase, "projection": projection, "state_ref": state_ref,
             })
+
+    def _append_retention_detail(
+        self, connection: sqlite3.Connection, event_id: str, field: str, entry: dict,
+    ) -> None:
+        scope = (self._recorder._run_id, self._execution_id, event_id)
+        row = connection.execute(
+            "SELECT details_json FROM events WHERE (run_id, execution_id, event_id) = (?, ?, ?)", scope,
+        ).fetchone()
+        if row is None:
+            raise ValueError("a recorded witness event is required")
+        details = parse_original_arguments(row[0])
+        details.setdefault(field, []).append(entry)
+        encoded = json_text(details)
+        if len(encoded.encode("utf-8")) > 65_536:
+            raise ValueError("behavior witness details exceed the encoded appending limit")
+        connection.execute(
+            "UPDATE events SET details_json = ? WHERE (run_id, execution_id, event_id) = (?, ?, ?)",
+            (encoded, *scope),
+        )
+
+    def check(
+        self, assertion_id: str, *, outcome: CheckOutcome, actual: _JSONValue | _Missing = MISSING,
+        expected: _JSONValue | _Missing = MISSING, label: str | _Missing = MISSING, reason: str | None = None,
+        actual_status: FieldStatus = "present", expected_status: FieldStatus = "present",
+    ) -> BehaviorEvent:
+        """Record an application-reported check, without computing or judging it."""
+        if type(outcome) is not str or outcome not in get_args(CheckOutcome):
+            raise ValueError("unsupported behavior check outcome")
+        if label is not MISSING and type(label) is not str:
+            raise ValueError("a check label must be text")
+        policy = self._recorder._retention
+        policy.control(assertion_id, "assertion ID", nonempty=True)
+        safe_reason = policy.reason(reason, "check reason", nullable=True)
+        scope = self._scope()
+        event_id = uuid4().hex
+        fields: dict = {"actual": {}, "expected": {}, "label": {}}
+        with self._write() as connection:
+            actual_ref = policy.artifact(connection, scope, "check.actual", actual, status=actual_status,
+                                         dispositions=fields["actual"])
+            expected_ref = policy.artifact(connection, scope, "check.expected", expected, status=expected_status,
+                                           dispositions=fields["expected"])
+            label_ref = policy.artifact(connection, scope, "check.label", label, dispositions=fields["label"])
+            insert_row(connection, "events", {
+                **scope, "event_id": event_id, "family": "check", "kind": "check.recorded",
+                "source_id": "application", "source_event_id": event_id, "component": "behavior",
+                "provenance": "declared", "witness_class": "app_reported", "observed_at": _now(),
+                "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
+                "details_json": json_text({"label_ref": label_ref, "fields": fields}),
+            })
+            insert_row(connection, "checks", {
+                **scope, "check_id": uuid4().hex, "event_id": event_id, "assertion_id": assertion_id,
+                "outcome": outcome, "actual_ref": actual_ref, "expected_ref": expected_ref, "reason": safe_reason,
+            })
+        return BehaviorEvent(event_id, scope["run_id"], scope["execution_id"])
+
+    def correlate(
+        self, item: BehaviorObject, event: BehaviorEvent, *, namespace: str, key: str,
+        mapping_version: int = 1, scope: CorrelationScope = "execution",
+    ) -> str | None:
+        """Submit a retained object correlation assertion in this execution or run.
+
+        A field denied by retention has no correlation ID or persisted key.
+        """
+        if type(scope) is not str or scope not in get_args(CorrelationScope):
+            raise ValueError("unsupported behavior correlation scope")
+        if type(mapping_version) is not int or not 1 <= mapping_version < 2**63:
+            raise ValueError("mapping version must be a positive signed 64-bit integer")
+        validate_control(key, "object correlation key", nonempty=True)
+        recorder = self._recorder
+        policy = recorder._retention
+        policy.control(namespace, "correlation namespace", nonempty=True)
+        safe_key, dispositions = policy.mapping("object.key", key)
+        object_id, event_id = self._object_id(item), self._event_id(event)
+        scope_id = self._execution_id if scope == "execution" else recorder._run_id
+        with self._write() as connection:
+            if dispositions:
+                self._append_retention_detail(connection, event_id, "object_key_retention", {
+                    "namespace": namespace, "object_id": object_id, "scope_kind": scope, "scope_id": scope_id,
+                    "mapping_version": mapping_version, **dispositions[""],
+                })
+                return None
+            row = connection.execute(
+                "SELECT object_type FROM objects WHERE run_id=? AND object_id=?", (recorder._run_id, object_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("a recorded object is required")
+            object_type = row[0]
+            matching = connection.execute(
+                "SELECT object_id FROM correlation_keys WHERE run_id=? AND scope_kind=? AND scope_id=? "
+                "AND object_type=? AND namespace=? AND correlation_key=? AND mapping_version=?",
+                (recorder._run_id, scope, scope_id, object_type, namespace, safe_key, mapping_version),
+            ).fetchall()
+            if any((object_id,) != match for match in matching):
+                raise ValueError("the correlation key conflicts inside the declared scope")
+            correlation_id = uuid4().hex
+            insert_row(connection, "correlation_keys", {
+                **self._scope(), "correlation_id": correlation_id, "project_id": recorder._project_id,
+                "suite_id": recorder._suite_id, "build_id": recorder._build_id, "scope_kind": scope,
+                "scope_id": scope_id, "object_type": object_type, "namespace": namespace,
+                "correlation_key": safe_key, "mapping_version": mapping_version, "object_id": object_id,
+                "witness_event_id": event_id, "mapping_json": json_text({"policy_id": policy.policy_id}),
+            })
+        return correlation_id
 
     def measure(
         self,
@@ -463,6 +730,13 @@ class _Scenario:
         Use duration=True for exact or unavailable samples of a duration
         metric shared with measure_censored. Its default scale is ratio.
         """
+        policy = self._recorder._retention
+        policy.control(key, "metric key", nonempty=True)
+        policy.control(namespace, "metric namespace", nonempty=True)
+        policy.control(unit, "metric unit", nonempty=True)
+        reason = policy.reason(reason, "measurement reason", nullable=True)
+        if value_type == "text" and status == "present" and type(value) is str and policy.is_private(value):
+            value, status, reason = MISSING, "redacted", "private_field"
         with self._write() as connection:
             record_measurement(
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
@@ -487,12 +761,102 @@ class _Scenario:
         """Record a time-to-completion lower bound from this scenario's witnessed cutoff."""
         if type(cutoff) is not _Wait or cutoff._scenario is not self or cutoff._cutoff_event_id is None:
             raise ValueError("a censored duration requires a witnessed cutoff from this scenario")
+        policy = self._recorder._retention
+        policy.control(key, "metric key", nonempty=True)
+        policy.control(namespace, "metric namespace", nonempty=True)
+        policy.control(unit, "metric unit", nonempty=True)
+        reason = policy.reason(reason, "measurement reason")
         with self._write() as connection:
             record_censored_duration(
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
                 cutoff_event_id=cutoff._cutoff_event_id, key=key, bound=bound, value_type=value_type,
                 unit=unit, inclusive=inclusive, reason=reason, namespace=namespace, version=version, scale=scale,
             )
+
+    def declare_coverage(
+        self,
+        *,
+        source_id: str,
+        family: str,
+        population: _JSONValue,
+        predicate: _JSONValue,
+        window_start: datetime | str,
+        window_end: datetime | str,
+        terminal_barrier: str,
+        expected_inputs: tuple[str, ...] | list[str],
+    ) -> BehaviorCoverage:
+        """Declare expected inputs for a scoped population before observing arrivals.
+
+        The window includes its start and excludes its end. Even an empty
+        inventory needs a terminal observer receipt to establish completion.
+        """
+        retention = self._recorder._retention
+        source_id = retention.control(source_id, "coverage source ID", nonempty=True)
+        family = coverage_family(retention.control(family, "coverage family", nonempty=True))
+        terminal_barrier = retention.control(terminal_barrier, "terminal barrier", nonempty=True)
+        if type(expected_inputs) not in (tuple, list):
+            raise ValueError("expected coverage inputs must be a list or tuple of slot IDs")
+        slots = [retention.control(slot, "coverage input ID", nonempty=True) for slot in expected_inputs]
+        if len(slots) != len(set(slots)):
+            raise ValueError("expected coverage input IDs must be distinct")
+        start, end = utc_instant(window_start), utc_instant(window_end)
+        if start >= end:
+            raise ValueError("coverage window end must follow its start")
+        population = retention.scope_value(population)
+        predicate = retention.scope_value(predicate)
+        scope = self._scope()
+        coverage = BehaviorCoverage(uuid4().hex, scope["run_id"], scope["execution_id"])
+        with self._write() as connection:
+            insert_row(connection, "coverage", {
+                **scope, "coverage_id": coverage.coverage_id, "family": family, "source_id": source_id,
+                "population_json": coverage_json(population), "predicate_json": coverage_json(predicate),
+                "window_start": start.isoformat(), "window_end": end.isoformat(), "terminal_barrier": terminal_barrier,
+                "expected_inputs_json": coverage_json(slots), "retention_json": coverage_json(retention.metadata),
+                "reason": "completion_not_observed",
+            })
+        return coverage
+
+    def complete_coverage(
+        self,
+        coverage: BehaviorCoverage,
+        *,
+        witness: BehaviorEvent,
+        loss_count: int = 0,
+        sampled: bool = False,
+        reason: str | None = None,
+    ) -> None:
+        """Reconcile trusted scoped receipts against the declared input inventory."""
+        validate_coverage_limits(loss_count, sampled)
+        reason = self._recorder._retention.reason(reason, "coverage reason", nullable=True)
+        witness_id = self._event_id(witness)
+        with self._write() as connection:
+            close_coverage(connection, self._scope(), coverage, witness_id,
+                           loss_count=loss_count, sampled=sampled, reason=reason)
+
+    def _coverage_receipt(
+        self,
+        connection: sqlite3.Connection,
+        coverage: BehaviorCoverage,
+        *,
+        source_id: str,
+        family: str,
+        input_id: str | None,
+        loss_count: int = 0,
+        sampled: bool = False,
+    ) -> dict[str, str | int | bool | None]:
+        identifier = receipt_scope(connection, self._scope(), coverage, source_id, family)
+        input_id = self._recorder._retention.control(input_id, "coverage input ID", nullable=True, nonempty=True)
+        validate_coverage_limits(loss_count, sampled)
+        if input_id is None:
+            return {"coverage_id": identifier, "input_id": None, "loss_count": loss_count, "sampled": sampled}
+        if loss_count or sampled:
+            raise ValueError("coverage loss and sampling require a terminal receipt")
+        return {"coverage_id": identifier, "input_id": input_id}
+
+    def _record_coverage_arrival(
+        self, connection: sqlite3.Connection, receipt: dict[str, str | int | bool | None], observed_at: str,
+    ) -> None:
+        record_arrival(connection, self._scope(), receipt, observed_at)
 
     def _event(
         self, connection: sqlite3.Connection, kind: str, operation_id: str,
@@ -524,7 +888,7 @@ class _Scenario:
 
     @contextmanager
     def _operation(self, name: str) -> Iterator[_Wait]:
-        validate_control(name, "operation name", nonempty=True)
+        self._recorder._retention.control(name, "operation name", nonempty=True)
         operation_id = uuid4().hex
         started_at, started_ns = _now(), time.monotonic_ns()
         with self._write() as connection:
@@ -560,7 +924,7 @@ class _Scenario:
         if native_error is not None:
             name_of_type = type.__getattribute__(type(native_error), "__name__")
             try:
-                exception_type = validate_control(name_of_type, "exception type", nonempty=True)
+                exception_type = self._recorder._retention.control(name_of_type, "exception type", nonempty=True)
             except ValueError:
                 pass
         ended_ns, ended_at = time.monotonic_ns(), _now()

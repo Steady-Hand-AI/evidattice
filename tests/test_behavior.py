@@ -1486,3 +1486,528 @@ def test_metric_admissibility_requires_tolerance_for_real_equality():
     default_right = MetricOperand(default_scale, right.value)
     assert not metric_admissible("historical", "equality", default_left, default_right)
     assert metric_admissible("historical", "equality", default_left, default_right, tolerance=0)
+
+
+def test_coverage_event_fanout_preserves_scoped_occurrence_memberships(tmp_path):
+    path = tmp_path / "fanout.sqlite"
+    expected = {}
+    with BehaviorRecorder(path) as recorder:
+        for attempt in (1, 2):
+            with recorder.scenario("business-fanout", conditions={"attempt": attempt}) as scenario:
+                if attempt == 1:
+                    shared = scenario.record_object("order")
+                sibling = scenario.record_object("item")
+                first = scenario.business_event("order.observed", source_id="local-ledger",
+                                                source_event_id="occurrence-a", component="ledger")
+                second = scenario.business_event("order.observed", source_id="local-ledger",
+                                                 source_event_id="occurrence-b", component="ledger")
+                scenario.link_event_object(first, shared, qualifier="order")
+                scenario.link_event_object(first, sibling, qualifier="item")
+                scenario.link_event_object(second, shared, qualifier="order")
+                expected[scenario.execution_id] = {
+                    "occurrence-a": (first.event_id, {(shared.object_id, "order"), (sibling.object_id, "item")}),
+                    "occurrence-b": (second.event_id, {(shared.object_id, "order")}),
+                }
+
+    portable = tmp_path / "copied-fanout.sqlite"
+    shutil.copyfile(path, portable)
+    with closing(sqlite3.connect(portable.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        observed = {}
+        for execution_id, source_event_id, event_id, object_id, qualifier in reader.execute(
+            "SELECT e.execution_id, e.source_event_id, e.event_id, eo.object_id, eo.qualifier "
+            "FROM events e JOIN event_objects eo USING (run_id, execution_id, event_id) "
+            "WHERE e.source_id='local-ledger' AND e.kind='order.observed'"
+        ):
+            stored_event, links = observed.setdefault(execution_id, {}).setdefault(source_event_id, (event_id, set()))
+            assert stored_event == event_id
+            links.add((object_id, qualifier))
+        assert observed == expected
+        assert reader.execute(
+            "SELECT execution_id, count(*) FROM events WHERE source_id='local-ledger' "
+            "AND kind='order.observed' GROUP BY execution_id"
+        ).fetchall() == sorted((execution_id, 2) for execution_id in expected)
+        assert reader.execute("SELECT count(*) FROM event_objects").fetchone() == (6,)
+        assert len({event_id for events in observed.values() for event_id, _ in events.values()}) == 4
+
+
+def test_behavior_default_privacy_excludes_authorization_live_and_closed(tmp_path):
+    canary = "fixture-authz-" + "5f42e73b9de36d98"
+    secret = canary.encode()
+    path = tmp_path / "private.sqlite"
+    with BehaviorRecorder(path) as recorder:
+        with recorder.scenario("private-conditions", conditions={
+            "attempt": 3, "http": {"Authorization": canary},
+        }):
+            seen = [sidecar.name for sidecar in tmp_path.glob("private.sqlite*") if secret in sidecar.read_bytes()]
+            assert (tmp_path / "private.sqlite-wal").is_file()
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                live_conditions, = reader.execute("SELECT conditions_json FROM scenario_executions").fetchone()
+
+    portable = tmp_path / "closed.sqlite"
+    shutil.copyfile(path, portable)
+    assert not (tmp_path / "private.sqlite-wal").exists()
+    assert not seen, f"denied field survives live storage in {seen}"
+    assert secret not in portable.read_bytes(), "denied field survives portable main file"
+    assert canary not in live_conditions
+    assert json.loads(live_conditions)["attempt"] == 3
+
+
+def test_behavior_configured_producers_bind_source_scope_and_witness(tmp_path):
+    from dataclasses import replace
+
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    sink = tmp_path / "authority-sink.sqlite"
+    observed = []
+    with closing(sqlite3.connect(sink)) as writer, writer:
+        writer.execute("CREATE TABLE effects (occurrence TEXT PRIMARY KEY)")
+        writer.execute("INSERT INTO effects VALUES ('committed-effect')")
+    with closing(sqlite3.connect(sink)) as writer:
+        writer.execute("INSERT INTO effects VALUES ('rolled-back-effect')")
+        writer.rollback()
+
+    def read_committed_effect():
+        with closing(sqlite3.connect(sink.as_uri() + "?mode=ro", uri=True)) as reader:
+            occurrence, = reader.execute("SELECT occurrence FROM effects").fetchone()
+            assert reader.execute("SELECT count(*) FROM effects").fetchone() == (1,)
+        observed.append(occurrence)
+        return BehaviorObservation(occurrence)
+
+    app = BehaviorProducer("fixture-app", "config-app", "business", "order.requested", "checkout")
+    tests = BehaviorProducer("fixture-test", "config-test", "check", "verification.check", "checkout", mode="test")
+    importer = BehaviorProducer("fixture-importer", "config-import", "messaging", "order.delivered",
+                                "checkout", mode="import")
+    declarer = BehaviorProducer("fixture-declaration", "config-declare", "business", "order.expected",
+                                "checkout", mode="declare")
+    observer = BehaviorProducer("fixture-observer", "config-sink", "db", "sink.committed",
+                                "checkout", scenario_version="2", mode="observe", observer=read_committed_effect)
+    recording = tmp_path / "source-authority.sqlite"
+    with BehaviorRecorder(recording, producers=(app, tests, importer, declarer, observer)) as recorder:
+        with recorder.scenario("checkout", version="2") as execution:
+            report = execution.submit_event(app, source_event_id="request-a")
+            test_report = execution.submit_event(tests, source_event_id="check-a")
+            imported = execution.submit_event(importer, source_event_id="message-a")
+            declared = execution.submit_event(declarer, source_event_id="expectation-a")
+            witnessed = execution.observe_event(observer)
+            execution.link_events(report, imported, witness=witnessed, relation="causal", qualifier="fixture")
+            execution.measure("submitted-count", 1, value_type="int", scale="count")
+            execution.measure("submitted-count", 2, value_type="int", scale="count")
+            execution_id = execution.execution_id
+            with pytest.raises(ValueError, match="not registered"):
+                execution.observe_event(replace(observer))
+            with pytest.raises(ValueError, match="configured observer"):
+                execution.submit_event(observer, source_event_id="forged-observation")
+            with pytest.raises(ValueError, match="does not authorize"):
+                execution.observe_event(app)
+            with pytest.raises(ValueError, match="configured producer"):
+                execution.business_event("sink.committed", source_id="config-sink",
+                                         source_event_id="forged-observation", component="behavior")
+        with recorder.scenario("checkout", version="1") as other_version:
+            with pytest.raises(ValueError, match="not authorized"):
+                other_version.observe_event(observer)
+        with recorder.scenario("billing", version="2") as other_scenario:
+            with pytest.raises(ValueError, match="not authorized"):
+                other_scenario.observe_event(observer)
+    with BehaviorRecorder(tmp_path / "other-authority.sqlite") as other:
+        with other.scenario("checkout", version="2") as execution:
+            with pytest.raises(ValueError, match="not registered"):
+                execution.observe_event(observer)
+
+    assert observed == ["committed-effect"]
+    assert not list(tmp_path.glob("source-authority.sqlite-*"))
+    copy = tmp_path / "closed-authority.sqlite"
+    shutil.copyfile(recording, copy)
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        rows = reader.execute(
+            "SELECT event_id, source_id, source_event_id, family, kind, provenance, witness_class "
+            "FROM events WHERE execution_id=? AND family <> 'measurement'", (execution_id,),
+        ).fetchall()
+        assert set(rows) == {
+            (report.event_id, "config-app", "request-a", "business", "order.requested", "declared", "app_reported"),
+            (test_report.event_id, "config-test", "check-a", "check", "verification.check",
+             "declared", "test_reported"),
+            (imported.event_id, "config-import", "message-a", "messaging", "order.delivered",
+             "imported", "external_import"),
+            (declared.event_id, "config-declare", "expectation-a", "business", "order.expected",
+             "declared", "declared"),
+            (witnessed.event_id, "config-sink", "committed-effect", "db", "sink.committed",
+             "observed", "boundary_adapter"),
+        }
+        assert reader.execute(
+            "SELECT source_event_id, target_event_id, witness_event_id FROM event_edges WHERE execution_id=?",
+            (execution_id,),
+        ).fetchall() == [(report.event_id, imported.event_id, witnessed.event_id)]
+        facts = reader.execute(
+            "SELECT m.value_int, m.source_id, m.witness_event_id, e.source_event_id, e.witness_class, "
+            "d.definition_hash, d.witness_json FROM measurements m "
+            "JOIN metric_definitions d ON d.definition_id=m.definition_id "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id,e.source_id)="
+            "(m.run_id,m.execution_id,m.witness_event_id,m.source_id) ORDER BY m.value_int"
+        ).fetchall()
+        assert [fact[0] for fact in facts] == [1, 2]
+        assert all(fact[1] == "application" and fact[2] == fact[3] and fact[4] == "app_reported" for fact in facts)
+        assert facts[0][2] != facts[1][2]
+        policy_hash = facts[0][5]
+        assert len(policy_hash) == 64 and all(character in "0123456789abcdef" for character in policy_hash)
+        assert len({fact[5] for fact in facts}) == 1
+        assert all(fact[2] not in fact[6] for fact in facts)
+        for event_id, producer_id in (
+            (report.event_id, "fixture-app"), (test_report.event_id, "fixture-test"),
+            (imported.event_id, "fixture-importer"), (declared.event_id, "fixture-declaration"),
+            (witnessed.event_id, "fixture-observer"),
+        ):
+            details, = reader.execute("SELECT details_json FROM events WHERE event_id=?", (event_id,)).fetchone()
+            assert json.loads(details)["producer_id"] == producer_id
+
+
+def test_capture_scoped_coverage(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from time import sleep
+
+    start = datetime.now(timezone.utc) - timedelta(seconds=1)
+    deadline = start + timedelta(seconds=2)
+    basic = tmp_path / "declared.sqlite"
+    with BehaviorRecorder(basic) as recorder:
+        with recorder.scenario("settlement") as execution:
+            proposed_population = {"account": "fixture"}
+            write = execution._write
+
+            @contextmanager
+            def mutate_caller_data_during_write():
+                proposed_population["authorization"] = "fixture-denied-after-validation"
+                with write() as connection:
+                    yield connection
+
+            with monkeypatch.context() as setup:
+                setup.setattr(execution, "_write", mutate_caller_data_during_write)
+                missing = execution.declare_coverage(
+                    source_id="undelivered", family="messaging", population=proposed_population,
+                    predicate={"result": "paid"}, window_start=start, window_end=deadline,
+                    terminal_barrier="drained", expected_inputs=["message"],
+                )
+            with closing(sqlite3.connect(basic)) as readback:
+                assert readback.execute(
+                    "SELECT status, expected_inputs_json, available_inputs_json, population_json "
+                    "FROM coverage WHERE coverage_id=?",
+                    (missing.coverage_id,),
+                ).fetchall() == [("unknown", '["message"]', "[]", '{"account":"fixture"}')]
+            manual = execution.business_event(
+                "manual.claim", source_id="undelivered", source_event_id="claim", component="manual",
+            )
+            with pytest.raises(ValueError):
+                execution.complete_coverage(missing, witness=manual)
+
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    sink = tmp_path / "fixture-receipts.sqlite"
+    with closing(sqlite3.connect(sink)) as writer:
+        writer.execute("CREATE TABLE receipts (receipt INTEGER PRIMARY KEY, population TEXT, slot TEXT, loss INT, sampled INT)")
+        writer.commit()
+
+        request = None
+        def observe_receipt():
+            population, scope, slot = request
+            with closing(sqlite3.connect(sink.as_uri() + "?mode=ro", uri=True)) as reader:
+                ordinal, loss, sampled = reader.execute(
+                    "SELECT receipt, loss, sampled FROM receipts WHERE population=? AND slot IS ? "
+                    "ORDER BY receipt DESC LIMIT 1", (population, slot),
+                ).fetchone()
+            return BehaviorObservation(
+                f"receipt-{ordinal}", coverage=scope, input_id=slot, loss_count=loss, sampled=bool(sampled),
+            )
+
+        producer = BehaviorProducer(
+            "local-sink-reader", "fixture-sink", "business", "fixture.receipt", "settlement",
+            mode="observe", observer=observe_receipt,
+        )
+        recording = tmp_path / "covered.sqlite"
+        start = datetime.now(timezone.utc)
+        deadline = start + timedelta(seconds=2)
+        with BehaviorRecorder(recording, producers=[producer]) as recorder:
+            with recorder.scenario("settlement") as execution:
+                scopes = {}
+                expected_slots = {
+                    "paid": ["row-a", "row-b"], "empty": [], "missing": ["message"],
+                    "partial": ["row-p", "row-m"], "late": ["row-l"], "sampled": ["row-s"],
+                    "lost": ["row-x"], "unclosed": ["row-u", "row-v"], "contested": [],
+                }
+                for population, slots in expected_slots.items():
+                    scopes[population] = execution.declare_coverage(
+                        source_id="undelivered" if population == "missing" else "fixture-sink",
+                        family="messaging" if population == "missing" else "business",
+                        population={"population": population},
+                        predicate={"result": "paid"},
+                        window_start=start, window_end=deadline,
+                        terminal_barrier=f"{population}-sealed", expected_inputs=slots,
+                    )
+
+                def emit(population, slot=None, *, loss=0, sampled=False):
+                    nonlocal request
+                    writer.execute(
+                        "INSERT INTO receipts (population, slot, loss, sampled) VALUES (?,?,?,?)",
+                        (population, slot, loss or int(slot is None and population == "lost"),
+                         int(sampled or (slot is None and population == "sampled"))),
+                    )
+                    writer.commit()
+                    request = population, scopes[population], slot
+                    return execution.observe_event(producer)
+
+                for population, slot in (
+                    ("paid", "row-a"), ("paid", "row-b"), ("partial", "row-p"),
+                    ("sampled", "row-s"), ("lost", "row-x"), ("unclosed", "row-u"),
+                ):
+                    emit(population, slot)
+                while (remaining := (deadline - datetime.now(timezone.utc)).total_seconds()) > 0:
+                    sleep(remaining)
+                emit("late", "row-l")
+
+                witnesses = {
+                    population: emit(population)
+                    for population in ("paid", "empty", "partial", "late", "sampled", "lost")
+                }
+                emit("contested", loss=2, sampled=True)
+                witnesses["contested"] = emit("contested")
+                with pytest.raises(ValueError):
+                    execution.complete_coverage(scopes["paid"], witness=witnesses["empty"])
+                for population, witness in witnesses.items():
+                    execution.complete_coverage(scopes[population], witness=witness)
+                with pytest.raises(ValueError):
+                    emit("paid", "post-closure")
+
+    portable = tmp_path / "main-only.sqlite"
+    shutil.copyfile(recording, portable)
+    assert not list(tmp_path.glob("covered.sqlite-*"))
+    with closing(sqlite3.connect(portable.as_uri() + "?mode=ro", uri=True)) as readback:
+        assert readback.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert readback.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        scope_rows = readback.execute(
+            "SELECT c.coverage_id,c.family,c.source_id,c.population_json,c.predicate_json,c.window_start,c.window_end,"
+            "c.terminal_barrier,c.expected_inputs_json,c.available_inputs_json,c.status,c.reason,c.loss_count,"
+            "c.sampling_json,c.completion_event_id,e.source_id,e.witness_class,e.details_json "
+            "FROM coverage c LEFT JOIN events e ON (e.run_id,e.execution_id,e.event_id) = "
+            "(c.run_id,c.execution_id,c.completion_event_id)",
+        ).fetchall()
+        assert len(scope_rows) == len(expected_slots)
+        expected_status = {
+            "paid": ("complete", None, ["row-a", "row-b"]),
+            "empty": ("complete", None, []),
+            "missing": ("unknown", "completion_not_observed", []),
+            "partial": ("partial", "missing_inputs", ["row-p"]),
+            "late": ("partial", "late_inputs", []),
+            "sampled": ("partial", "sampled", ["row-s"]),
+            "lost": ("partial", "lost_inputs", ["row-x"]),
+            "unclosed": ("unknown", "completion_not_observed", ["row-u"]),
+            "contested": ("partial", "conflicting_terminal_receipts", []),
+        }
+        for (coverage_id, family, source_id, population_json, predicate_json, window_start, window_end,
+             barrier, expected, available, status, reason, loss, sampling, witness, witness_source,
+             witness_class, witness_details) in scope_rows:
+            population = json.loads(population_json)["population"]
+            assert coverage_id == scopes[population].coverage_id
+            assert (family, source_id) == (
+                ("messaging", "undelivered") if population == "missing" else ("business", "fixture-sink")
+            )
+            assert json.loads(predicate_json) == {"result": "paid"}
+            assert datetime.fromisoformat(window_start) == start
+            assert datetime.fromisoformat(window_end) == deadline
+            assert barrier == f"{population}-sealed"
+            assert json.loads(expected) == expected_slots[population]
+            assert (status, reason, json.loads(available)) == expected_status[population]
+            assert loss == {"lost": 1, "contested": 2}.get(population, 0)
+            assert json.loads(sampling).get("sampled", False) is (population in {"sampled", "contested"})
+            if population not in witnesses:
+                assert witness is witness_source is witness_class is witness_details is None
+            else:
+                assert witness == witnesses[population].event_id
+                assert (witness_source, witness_class) == ("fixture-sink", "boundary_adapter")
+                assert json.loads(witness_details)["coverage"] == {
+                    "coverage_id": coverage_id, "input_id": None,
+                    "loss_count": int(population == "lost"), "sampled": population == "sampled",
+                }
+
+
+def test_capture_tier_retention_per_field_and_native_outcomes(tmp_path):
+    class NativeFailure(Exception):
+        pass
+
+    for tier in ("T0", "T1", "T2"):
+        path = tmp_path / f"{tier}.sqlite"
+        byte_control = {"k": "é" * 6}
+        byte_control_json = json.dumps(byte_control, ensure_ascii=False, separators=(",", ":"))
+        assert len(byte_control_json.encode()) == 20
+        options = {} if tier == "T0" else {
+            "tier": tier,
+            "allow_fields": ("state.ledger-summary", "check.actual", "check.expected", "check.label", "source_metadata"),
+            "max_field_bytes": 20,
+        }
+        native_failure = NativeFailure("synthetic detail")
+        with BehaviorRecorder(path, **options) as recorder:
+            with recorder.scenario("field retention", conditions=byte_control) as execution:
+                with execution.operation("count"):
+                    result = sum([2, 3])
+                assert result == 5
+                with pytest.raises(NativeFailure) as raised:
+                    with execution.operation("failure"):
+                        raise native_failure
+                assert raised.value is native_failure
+                event = execution.business_event(
+                    "ledger.counted", source_id="fixture", source_event_id="counted", component="ledger",
+                    source_metadata=byte_control,
+                )
+                item = execution.record_object("ledger")
+                execution.state(item, event, phase="after", projection="ledger-summary", value=False)
+                execution.state(item, event, phase="after", projection="unlisted", value="no projection permission")
+                execution.check("returned", outcome="pass", actual=None, expected=False, label="λ" * 18)
+                execution.check("availability", outcome="not_applicable", expected_status="not_applicable")
+
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT status, native_outcome FROM operations ORDER BY rowid").fetchall() == [
+                ("returned", "returned"), ("exception", "exception"),
+            ]
+            assert db.execute(
+                "SELECT native_outcome, conditions_json FROM scenario_executions",
+            ).fetchall() == [("returned", byte_control_json)]
+            stored_metadata, = db.execute(
+                "SELECT json_extract(details_json,'$.metadata') FROM events WHERE kind='ledger.counted'"
+            ).fetchone()
+            assert stored_metadata == (None if tier == "T0" else byte_control_json)
+            states = db.execute(
+                "SELECT s.projection, a.body_text, a.omitted_reason FROM object_states AS s "
+                "LEFT JOIN artifacts AS a ON (s.run_id,s.execution_id,s.state_ref)="
+                "(a.run_id,a.execution_id,a.artifact_id) ORDER BY s.rowid",
+            ).fetchall()
+            assert states[0] == (
+                ("ledger-summary", None, "tier_not_enabled")
+                if tier == "T0" else ("ledger-summary", "false", None)
+            )
+            assert states[1] == (
+                "unlisted", None, "tier_not_enabled" if tier == "T0" else "field_not_allowed",
+            )
+            checks = list(db.execute(
+                "SELECT c.assertion_id, c.outcome, c.actual_ref, c.expected_ref, e.details_json "
+                "FROM checks AS c JOIN events AS e ON (c.run_id,c.execution_id,c.event_id)="
+                "(e.run_id,e.execution_id,e.event_id) ORDER BY c.rowid",
+            ))
+            assert [row[:2] for row in checks] == [("returned", "pass"), ("availability", "not_applicable")]
+
+            def artifact(ref):
+                return db.execute(
+                    "SELECT body_text, stored_bytes, truncated, omitted_reason FROM artifacts WHERE artifact_id=?",
+                    (ref,),
+                ).fetchone()
+
+            _, _, actual, expected, details = checks[0]
+            label = artifact(json.loads(details)["label_ref"])
+            if tier == "T2":
+                assert artifact(actual) == ("null", 4, 0, None)
+                assert artifact(expected) == ("false", 5, 0, None)
+                assert label == (json.dumps("λ" * 9, ensure_ascii=False), 20, 1, None)
+            else:
+                assert artifact(actual) == artifact(expected) == label == (None, 0, 0, "tier_not_enabled")
+            assert artifact(checks[1][2]) == (None, 0, 0, "missing")
+            assert artifact(checks[1][3]) == (None, 0, 0, "not_applicable")
+
+
+def test_capture_private_fields_discard_denied_data_before_storage(tmp_path, caplog, capsys):
+    # Generated data only. The deny list also covers this opaque value outside authorization fields.
+    denied = "synthetic-private-value-r15"
+    authorization = "Bearer synthetic-default-auth-r15"
+    denied_bytes = (denied.encode(), authorization.encode())
+    fingerprints = tuple(sha256(value).hexdigest().encode() for value in denied_bytes)
+    policy_ids = set()
+    first_item = None
+    for index in range(2):
+        path = tmp_path / f"recording-{index}.sqlite"
+        with BehaviorRecorder(
+            path, tier="T2", allow_fields=("state", "check.actual", "check.expected", "check.label", "object.key",
+                                         "source_metadata", "payload"),
+            deny_values=(denied, f"unused-private-{index}"),
+        ) as recorder:
+            with recorder.scenario(
+                "private fields",
+                conditions={
+                    "attempt": 1, "headers": {"AuThOrIzAtIoN": authorization, "source": "local"},
+                    "denied": denied,
+                },
+            ) as execution:
+                event = execution.business_event(
+                    "ledger.counted", source_id="fixture", source_event_id="counted", component="ledger",
+                    payload={"safe": "result", "api_key": denied},
+                    source_metadata={"owner": "fixture", "authorization": authorization},
+                )
+                item = execution.record_object("ledger")
+                if first_item is None:
+                    first_item = item
+                else:
+                    with pytest.raises(ValueError, match="recording run"):
+                        execution.correlate(first_item, event, namespace="fixture", key="permitted-object")
+                assert execution.correlate(item, event, namespace="fixture", key="permitted-object") is not None
+                assert execution.correlate(item, event, namespace="fixture", key=denied) is None
+                execution.state(item, event, phase="after", projection="snapshot", value={"safe": 7, "password": denied})
+                execution.check(
+                    "field-control", outcome="pass",
+                    actual={"authorized": False, "authorization": authorization},
+                    expected=denied, label=f"omitted {denied}", reason=f"omitted {denied}",
+                )
+                execution.measure("optional", value_type="text", status="missing", reason=f"missing {denied}")
+                execution.measure("private text", denied, value_type="text")
+                private_type = type(denied, (RuntimeError,), {})
+                native = private_type(authorization)
+                with pytest.raises(RuntimeError) as preserved:
+                    with execution.operation("native-private-error"):
+                        raise native
+                assert preserved.value is native
+                with pytest.raises(ValueError) as rejected:
+                    execution.link_event_object(event, item, qualifier=denied)
+                assert denied not in str(rejected.value)
+                with pytest.raises(ValueError) as invalid:
+                    execution.check("invalid-field", outcome="pass", actual={"safe": object(), "password": denied})
+                assert denied not in str(invalid.value)
+
+                wal = path.with_name(path.name + "-wal")
+                assert wal.exists()
+                for live in tmp_path.glob(path.name + "*"):
+                    assert all(forbidden not in live.read_bytes() for forbidden in (*denied_bytes, *fingerprints))
+
+        portable = tmp_path / f"portable-{index}.sqlite"
+        shutil.copyfile(path, portable)
+        assert all(forbidden not in portable.read_bytes() for forbidden in (*denied_bytes, *fingerprints))
+        with closing(sqlite3.connect(portable.as_uri() + "?mode=ro", uri=True)) as db:
+            conditions = json.loads(db.execute("SELECT conditions_json FROM scenario_executions").fetchone()[0])
+            assert conditions["attempt"] == 1
+            assert conditions["headers"] == {"source": "local"}
+            assert conditions["_retention"]["/headers/authorization"]["status"] == "redacted"
+            assert db.execute("SELECT correlation_key FROM correlation_keys").fetchall() == [("permitted-object",)]
+            bodies = db.execute("SELECT body_text, redacted FROM artifacts WHERE body_text IS NOT NULL").fetchall()
+            assert {body: redacted for body, redacted in bodies} == {
+                '{"authorized":false}': 1, '{"safe":7}': 1, '{"safe":"result"}': 1,
+            }
+            event_details = json.loads(db.execute(
+                "SELECT details_json FROM events WHERE kind='ledger.counted'",
+            ).fetchone()[0])
+            assert event_details["metadata"] == {"owner": "fixture"}
+            assert event_details["retention"]["/authorization"]["status"] == "redacted"
+            assert event_details["payload_retention"]["/apikey"]["status"] == "redacted"
+            assert event_details["object_key_retention"][0]["reason"] == "private_field"
+            check = db.execute(
+                "SELECT c.reason, actual.redacted, expected.omitted_reason, label.omitted_reason "
+                "FROM checks AS c JOIN events AS e ON c.event_id=e.event_id "
+                "JOIN artifacts AS actual ON c.actual_ref=actual.artifact_id "
+                "JOIN artifacts AS expected ON c.expected_ref=expected.artifact_id "
+                "JOIN artifacts AS label ON json_extract(e.details_json,'$.label_ref')=label.artifact_id",
+            ).fetchall()
+            assert check == [("private_field", 1, "private_field", "private_field")]
+            assert db.execute("SELECT status, value_text, reason FROM measurements ORDER BY rowid").fetchall() == [
+                ("missing", None, "private_field"), ("redacted", None, "private_field"),
+            ]
+            assert db.execute("SELECT native_outcome, exception_type FROM operations").fetchall() == [("exception", None)]
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            policy_ids.add(json.loads(db.execute("SELECT policy_json FROM runs").fetchone()[0])["policy_id"])
+    assert len(policy_ids) == 1  # Shared policy metadata is allowed. Denied originals are not its input.
+    captured = capsys.readouterr()
+    assert not any(
+        forbidden.decode() in caplog.text + captured.err + captured.out
+        for forbidden in (*denied_bytes, *fingerprints)
+    )
