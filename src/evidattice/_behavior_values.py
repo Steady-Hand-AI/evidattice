@@ -107,7 +107,7 @@ def _definition_digest(definition, metadata):
     return sha256(canonical_bytes({**definition, **metadata})).hexdigest()
 
 
-def validate_stored_definition(row: Row, *, censored: bool) -> MetricScale:
+def validate_stored_definition(row: Row, *, censored: bool) -> tuple[MetricScale, str]:
     """Verify the semantic definition used by a stored measurement."""
     _validate_definition_fields(row["namespace"], row["metric_key"], row["metric_version"],
                                 row["value_type"], row["unit"])
@@ -116,12 +116,16 @@ def validate_stored_definition(row: Row, *, censored: bool) -> MetricScale:
     metadata = {name: parse_original_arguments(row[f"{name}_json"]) for name in _DEFINITION_METADATA}
     if _definition_digest(definition, metadata) != row["definition_hash"]:
         raise ValueError("metric definition digest does not match its fields")
+    source = metadata["source"]
+    source_id = source.get("source_id") if isinstance(source, dict) else None
+    if not isinstance(source_id, str) or not source_id:
+        raise ValueError("metric definition requires a fixed source")
     if censored:
-        source, witness = metadata["source"], metadata["witness"]
-        if (row["is_duration"] != 1 or not isinstance(source, dict) or source.get("source_id") != _SOURCE_ID
+        witness = metadata["witness"]
+        if (row["is_duration"] != 1 or source_id != _SOURCE_ID
                 or not isinstance(witness, dict) or witness.get("class") != _WITNESS):
             raise ValueError("a cutoff requires an application-reported duration definition")
-    return row["scale"]
+    return row["scale"], source_id
 
 
 def _stored_decimal(text):
@@ -162,8 +166,12 @@ def _duration_columns(value_type, value, scale):
     return columns
 
 
-def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
-    """Require the exact columns the writer can produce for this type and status."""
+def validate_stored_measurement(row: Row, scale: MetricScale, *, source_id: str) -> None:
+    """Verify attribution and the exact columns required for this type and status."""
+    if row["source_id"] != source_id:
+        raise ValueError("measurement source does not match its metric definition")
+    if row["grain"] == _GRAIN and row["subject_id"] != row["execution_id"]:
+        raise ValueError("an execution-grain measurement must name its own execution")
     status, value_type = row["status"], row["value_type"]
     if status != "censored" and status not in get_args(MeasurementStatus):
         raise ValueError("unsupported measurement status")
@@ -175,6 +183,8 @@ def validate_stored_measurement(row: Row, scale: MetricScale) -> None:
     lower = row["censor_lower_int"], row["censor_lower_real"], row["censor_lower_text"]
     inclusive = row["censor_inclusive"]
     if status == "censored":
+        if row["origin"] != "declared":
+            raise ValueError("an application duration bound must have declared origin")
         if row["is_duration"] != 1 or type(inclusive) is not int or inclusive not in (0, 1):
             raise ValueError("a censored measurement requires a duration and an inclusivity flag")
         if lower != _duration_columns(value_type, _stored_value(value_type, lower), scale):

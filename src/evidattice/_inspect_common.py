@@ -517,8 +517,7 @@ def _verify_ordinary_operations(connection, check_deadline):
 def _verify_measurement_cutoff(connection, measurement):
     event_id, source_id = measurement["censor_event_id"], measurement["censor_source_id"]
     if (not event_id or event_id != measurement["witness_event_id"] or source_id != "application"
-            or source_id != measurement["source_id"] or measurement["grain"] != "execution"
-            or measurement["subject_id"] != measurement["execution_id"]):
+            or source_id != measurement["source_id"] or measurement["grain"] != "execution"):
         raise ValueError("the measurement must reference its scoped cutoff witness")
 
     with closing(connection.execute(
@@ -533,7 +532,7 @@ def _verify_measurement_cutoff(connection, measurement):
 def _verify_behavior_measurements(connection, check_deadline):
     # Reuse definitions within this snapshot without retaining the whole inventory.
     @lru_cache(maxsize=16)
-    def definition_scale(definition_id, censored):
+    def definition_contract(definition_id, censored):
         with closing(connection.execute(
             "SELECT * FROM metric_definitions WHERE definition_id = ?", (definition_id,)
         )) as definitions:
@@ -548,7 +547,8 @@ def _verify_behavior_measurements(connection, check_deadline):
             for row in measurements:
                 check_deadline()
                 censored = row["status"] == "censored"
-                validate_stored_measurement(row, definition_scale(row["definition_id"], censored))
+                scale, source_id = definition_contract(row["definition_id"], censored)
+                validate_stored_measurement(row, scale, source_id=source_id)
                 if censored:
                     _verify_measurement_cutoff(connection, row)
     except (ValueError, RecursionError) as error:

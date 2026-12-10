@@ -1626,3 +1626,135 @@ def test_native_fact_witness_contradiction_refuses_gate_and_snapshot(native_fact
         )
 
     _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)
+
+
+@pytest.fixture
+def measurement_attribution_directory(tmp_path):
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    directory = tmp_path / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(tmp_path, directory)
+    source = tmp_path / "healthy-measurements.sqlite"
+    producer = BehaviorProducer(
+        "fixture-meter", "fixture-external", "measurement", "measurement.recorded", "initial",
+        mode="observe", version=2, observer=lambda: BehaviorObservation("external-witness"),
+    )
+    with BehaviorRecorder(source, producers=[producer]) as recorder:
+        with recorder.scenario("initial") as execution:
+            initial_execution = execution.execution_id
+            execution.measure("shared-count", 41, value_type="int")
+            execution.measure("shared-count", value_type="int", status="missing", reason="fixture unavailable")
+            external = execution.observe_event(producer)
+            for cutoff_kind, lower, inclusive in (("timeout", 10, True), ("deadline", 20, False)):
+                with execution.wait(f"fixture {cutoff_kind}") as wait:
+                    wait.cutoff(cutoff_kind, unfinished=True)
+                execution.measure_censored(
+                    "shared-duration", lower, value_type="int", unit="ns", inclusive=inclusive,
+                    reason="the fixture was unfinished", cutoff=wait,
+                )
+        with recorder.scenario("sibling") as execution:
+            sibling_execution = execution.execution_id
+            execution.measure("shared-count", 73, value_type="int")
+    recording = directory / "newer-behavior.sqlite"
+    shutil.copyfile(source, recording)
+    os.utime(recording, (300, 300))
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        exact_facts = dict(reader.execute(
+            "SELECT status,measurement_id FROM measurements WHERE execution_id=? AND status<>'censored'",
+            (initial_execution,),
+        ))
+        bounds = dict(reader.execute(
+            "SELECT e.kind,m.measurement_id FROM measurements m "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id)=(m.run_id,m.execution_id,m.censor_event_id)"
+        ))
+    return directory, legacy, recording, {
+        "sibling_execution": sibling_execution, "external_event": external.event_id,
+        "present_id": exact_facts["present"], "missing_id": exact_facts["missing"],
+        "timeout_id": bounds["function.timeout"], "deadline_id": bounds["function.deadline"],
+    }
+
+
+def test_measurement_attribution_valid_recording_does_not_shadow_legacy(measurement_attribution_directory):
+    directory, legacy, recording, _ = measurement_attribution_directory
+    cwd = directory.parent
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        exact_facts = reader.execute(
+            "SELECT s.scenario_id,m.status,m.value_int,m.subject_id=m.execution_id,m.source_id,"
+            "       json_extract(d.source_json,'$.source_id'),m.definition_id "
+            "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+            "JOIN scenario_executions s ON (s.run_id,s.execution_id)=(m.run_id,m.execution_id) "
+            "WHERE d.metric_key='shared-count' ORDER BY s.scenario_id,m.status"
+        ).fetchall()
+        assert [row[:-1] for row in exact_facts] == [
+            ("initial", "missing", None, 1, "application", "application"),
+            ("initial", "present", 41, 1, "application", "application"),
+            ("sibling", "present", 73, 1, "application", "application"),
+        ]
+        assert len({row[-1] for row in exact_facts}) == 1
+        assert reader.execute(
+            "SELECT m.censor_lower_int,m.censor_inclusive,m.origin,e.kind,e.witness_class,"
+            "       m.witness_event_id=m.censor_event_id "
+            "FROM measurements m JOIN events e "
+            "ON (e.run_id,e.execution_id,e.event_id,e.source_id)=(m.run_id,m.execution_id,m.censor_event_id,m.censor_source_id) "
+            "WHERE m.status='censored' ORDER BY m.censor_lower_int"
+        ).fetchall() == [
+            (10, 1, "declared", "function.timeout", "app_reported", 1),
+            (20, 0, "declared", "function.deadline", "app_reported", 1),
+        ]
+        assert reader.execute(
+            "SELECT family,kind,event_version,provenance,witness_class FROM events WHERE source_id='fixture-external'"
+        ).fetchall() == [("measurement", "measurement.recorded", 2, "observed", "boundary_adapter")]
+
+    before = {path: path.read_bytes() for path in (recording, legacy)}
+    explicit_copy = cwd / "explicit-v7.sqlite"
+    for command in (_installed(cwd, "gate", recording), _installed(cwd, "snapshot", recording, explicit_copy)):
+        result = json.loads(command.stdout)
+        assert (command.returncode, command.stderr, result["ok"], result["data"]) == (3, "", False, None)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("incompatible_profile", "behavior_recording")
+    assert not list(cwd.glob(f"{explicit_copy.name}*"))
+    notice = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(cwd, "gate", directory)
+    assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, notice, "pass")
+    snapshot_file = cwd / "older-copy.sqlite"
+    snapshot = _installed(cwd, "snapshot", directory, snapshot_file)
+    assert (snapshot.returncode, snapshot.stderr) == (0, notice)
+    assert inspect.runs(snapshot_file)["data"] == inspect.runs(legacy)["data"]
+    assert not list(cwd.glob(".evidattice-snapshot-*"))
+    assert {path: path.read_bytes() for path in before} == before
+
+
+_CLONE_MEASUREMENT_TO_EXTERNAL_SOURCE = (
+    "INSERT INTO measurements (run_id,execution_id,measurement_id,definition_id,subject_id,grain,"
+    "witness_event_id,source_id,origin,value_type,status,value_int,reason) "
+    "SELECT run_id,execution_id,'extra-'||measurement_id,definition_id,subject_id,grain,"
+    ":external_event,'fixture-external',origin,value_type,status,value_int,reason "
+    "FROM measurements WHERE measurement_id={fact}"
+)
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize("change", [
+    pytest.param("UPDATE measurements SET subject_id=:sibling_execution WHERE measurement_id=:present_id",
+                 id="present-subject-is-sibling"),
+    pytest.param("UPDATE measurements SET subject_id=:sibling_execution WHERE measurement_id=:missing_id",
+                 id="missing-subject-is-sibling"),
+    pytest.param(_CLONE_MEASUREMENT_TO_EXTERNAL_SOURCE.format(fact=":present_id"), id="extra-present-source"),
+    pytest.param(_CLONE_MEASUREMENT_TO_EXTERNAL_SOURCE.format(fact=":missing_id"), id="extra-missing-source"),
+    pytest.param("UPDATE measurements SET origin='imported' WHERE measurement_id=:timeout_id",
+                 id="timeout-imported-origin"),
+    pytest.param("UPDATE measurements SET origin='observed' WHERE measurement_id=:timeout_id",
+                 id="timeout-observed-origin"),
+    pytest.param("UPDATE measurements SET origin='imported' WHERE measurement_id=:deadline_id",
+                 id="deadline-imported-origin"),
+    pytest.param("UPDATE measurements SET origin='observed' WHERE measurement_id=:deadline_id",
+                 id="deadline-observed-origin"),
+])
+def test_measurement_attribution_contradiction_refuses_gate_and_snapshot(measurement_attribution_directory,
+                                                                        live_wal, change):
+    directory, legacy, recording, identifiers = measurement_attribution_directory
+
+    def semantic_rows(connection):
+        return connection.execute("SELECT * FROM measurements ORDER BY measurement_id").fetchall()
+
+    _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)
