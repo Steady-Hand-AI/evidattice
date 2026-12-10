@@ -30,6 +30,7 @@ _DECIMAL_BOUND = 1024
 _TEXT_BYTES = 4096
 _SOURCE_ID = "application"
 _WITNESS = "app_reported"
+_WITNESS_CLASSES = ("boundary_adapter", "test_reported", _WITNESS, "external_import", "declared")
 _GRAIN = "execution"
 _NUMERIC_TYPES = ("int", "real", "decimal")
 _DEFINITION_FIELDS = (
@@ -108,7 +109,7 @@ def _definition_digest(definition, metadata):
 
 
 def validate_stored_definition(row: Row, *, censored: bool) -> tuple[MetricScale, str]:
-    """Verify the semantic definition used by a stored measurement."""
+    """Verify the stored metric definition and return its scale and source."""
     _validate_definition_fields(row["namespace"], row["metric_key"], row["metric_version"],
                                 row["value_type"], row["unit"])
     _validate_scale(row["value_type"], row["scale"], duration=row["is_duration"] == 1)
@@ -116,15 +117,25 @@ def validate_stored_definition(row: Row, *, censored: bool) -> tuple[MetricScale
     metadata = {name: parse_original_arguments(row[f"{name}_json"]) for name in _DEFINITION_METADATA}
     if _definition_digest(definition, metadata) != row["definition_hash"]:
         raise ValueError("metric definition digest does not match its fields")
+    for field in ("grain", "cardinality"):
+        value = row[field]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"metric definition requires a nonempty {field}")
+    for policy, field in (("aggregation", "kind"), ("population", "scope"), ("retention", "kind")):
+        declaration = metadata[policy]
+        value = declaration.get(field) if isinstance(declaration, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"metric {policy} requires a nonempty {field}")
     source = metadata["source"]
     source_id = source.get("source_id") if isinstance(source, dict) else None
     if not isinstance(source_id, str) or not source_id:
         raise ValueError("metric definition requires a fixed source")
-    if censored:
-        witness = metadata["witness"]
-        if (row["is_duration"] != 1 or source_id != _SOURCE_ID
-                or not isinstance(witness, dict) or witness.get("class") != _WITNESS):
-            raise ValueError("a cutoff requires an application-reported duration definition")
+    witness = metadata["witness"]
+    witness_class = witness.get("class") if isinstance(witness, dict) else None
+    if witness_class not in _WITNESS_CLASSES:
+        raise ValueError("metric definition requires a supported witness class")
+    if censored and (row["is_duration"] != 1 or source_id != _SOURCE_ID or witness_class != _WITNESS):
+        raise ValueError("a cutoff requires an application-reported duration definition")
     return row["scale"], source_id
 
 

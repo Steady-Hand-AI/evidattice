@@ -1272,7 +1272,10 @@ def _assert_stored_recording_damage_refused(directory, legacy, recording, identi
             assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
             writer.execute("PRAGMA wal_autocheckpoint=0")
         healthy = semantic_rows(writer)
-        assert writer.execute(change, identifiers).rowcount == 1
+        if callable(change):
+            change(writer, identifiers)
+        else:
+            assert writer.execute(change, identifiers).rowcount == 1
         writer.commit()
         assert semantic_rows(writer) != healthy
         assert writer.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
@@ -1758,3 +1761,187 @@ def test_measurement_attribution_contradiction_refuses_gate_and_snapshot(measure
         return connection.execute("SELECT * FROM measurements ORDER BY measurement_id").fetchall()
 
     _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)
+
+
+def _metric_definition_row(connection, key):
+    with closing(connection.execute(
+        "SELECT * FROM metric_definitions WHERE metric_key=?", (key,)
+    )) as cursor:
+        return dict(zip((column[0] for column in cursor.description), cursor.fetchone(), strict=True))
+
+
+def _metric_definition_hash(row):
+    from hashlib import sha256
+
+    fields = (
+        "namespace", "metric_key", "metric_version", "value_type", "scale", "unit", "grain",
+        "cardinality", "is_duration",
+    )
+    policy_names = ("aggregation", "population", "source", "witness", "retention")
+    semantic = {name: row[name] for name in fields}
+    semantic.update({name: json.loads(row[f"{name}_json"]) for name in policy_names})
+    return sha256(json.dumps(semantic, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+@pytest.fixture
+def metric_definition_directory(tmp_path):
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    directory = tmp_path / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(tmp_path, directory)
+    external_source = tmp_path / "external-facts.sqlite"
+    with closing(sqlite3.connect(external_source)) as connection, connection:
+        connection.execute("CREATE TABLE fixture (receipt TEXT PRIMARY KEY, value INTEGER)")
+        connection.execute("INSERT INTO fixture VALUES ('fixture-receipt', 73)")
+
+    def observe():
+        with closing(sqlite3.connect(external_source.as_uri() + "?mode=ro", uri=True)) as reader:
+            receipt, value = reader.execute("SELECT receipt,value FROM fixture").fetchone()
+        return BehaviorObservation(receipt, payload={"value": value})
+
+    producer = BehaviorProducer(
+        "fixture-meter", "fixture-external", "measurement", "measurement.recorded", "definitions",
+        mode="observe", version=2, observer=observe,
+    )
+    source = tmp_path / "measurements.sqlite"
+    with BehaviorRecorder(source, producers=[producer], tier="T2", allow_fields=["payload"]) as recorder:
+        with recorder.scenario("definitions") as execution:
+            execution.measure("fixture-count", 41, value_type="int")
+            execution.measure("fixture-missing", value_type="int", status="missing", reason="fixture unavailable")
+            with execution.wait("fixture wait") as wait:
+                wait.cutoff("timeout", unfinished=True)
+            execution.measure_censored(
+                "fixture-duration", 1, value_type="int", unit="ns", inclusive=False,
+                reason="the fixture was unfinished", cutoff=wait,
+            )
+            external = execution.observe_event(producer)
+    recording = directory / "newer-behavior.sqlite"
+    shutil.copyfile(source, recording)
+    with closing(sqlite3.connect(recording)) as editor, editor:
+        editor.execute("PRAGMA foreign_keys=ON")
+        application = _metric_definition_row(editor, "fixture-count")
+        assert _metric_definition_hash(application) == application["definition_hash"]
+        assert editor.execute(
+            "UPDATE metric_definitions SET population_json=? WHERE definition_id=?",
+            ('{ "scope": "execution", "coverage": "unknown" }', application["definition_id"]),
+        ).rowcount == 1
+        assert _metric_definition_hash(_metric_definition_row(editor, "fixture-count")) == application["definition_hash"]
+        external_definition = dict(
+            application, definition_id="fixture-external-definition", metric_key="fixture-external",
+            source_json='{"source_id":"fixture-external"}', witness_json='{"class":"boundary_adapter"}',
+        )
+        unused_definition = dict(application, definition_id="fixture-unused-definition", metric_key="fixture-unused")
+        for definition in (external_definition, unused_definition):
+            definition["definition_hash"] = _metric_definition_hash(definition)
+            names = ",".join(definition)
+            placeholders = ",".join("?" for _ in definition)
+            editor.execute(f"INSERT INTO metric_definitions ({names}) VALUES ({placeholders})", tuple(definition.values()))
+        assert editor.execute(
+            "INSERT INTO measurements (run_id,execution_id,measurement_id,definition_id,subject_id,grain,"
+            "witness_event_id,source_id,origin,value_type,status,value_int) "
+            "SELECT e.run_id,e.execution_id,'fixture-external-measurement',?,e.execution_id,'execution',"
+            "e.event_id,e.source_id,'observed','int','present',json_extract(a.body_text,'$.value') "
+            "FROM events e JOIN artifacts a ON (a.run_id,a.execution_id,a.artifact_id)="
+            "(e.run_id,e.execution_id,e.payload_ref) WHERE e.event_id=?",
+            (external_definition["definition_id"], external.event_id),
+        ).rowcount == 1
+    os.utime(recording, (300, 300))
+    return directory, legacy, recording
+
+
+def test_metric_definition_healthy_recording_does_not_shadow_legacy(metric_definition_directory):
+    directory, legacy, recording = metric_definition_directory
+    cwd = directory.parent
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        definitions = reader.execute(
+            "SELECT d.metric_key,m.status,m.value_int,json_extract(d.aggregation_json,'$.kind'),"
+            "       json_extract(d.population_json,'$.coverage'),json_extract(d.source_json,'$.source_id'),"
+            "       json_extract(d.witness_json,'$.class'),e.source_id,e.witness_class "
+            "FROM metric_definitions d LEFT JOIN measurements m USING (definition_id) "
+            "LEFT JOIN events e ON (e.run_id,e.execution_id,e.event_id)=(m.run_id,m.execution_id,m.witness_event_id) "
+            "ORDER BY d.metric_key"
+        ).fetchall()
+        assert definitions == [
+            ("fixture-count", "present", 41, "none", "unknown", "application", "app_reported", "application", "app_reported"),
+            ("fixture-duration", "censored", None, "none", "unknown", "application", "app_reported", "application", "app_reported"),
+            ("fixture-external", "present", 73, "none", "unknown", "fixture-external", "boundary_adapter",
+             "fixture-external", "boundary_adapter"),
+            ("fixture-missing", "missing", None, "none", "unknown", "application", "app_reported", "application", "app_reported"),
+            ("fixture-unused", None, None, "none", "unknown", "application", "app_reported", None, None),
+        ]
+        for definition in definitions:
+            row = _metric_definition_row(reader, definition[0])
+            assert _metric_definition_hash(row) == row["definition_hash"]
+        assert _metric_definition_row(reader, "fixture-count")["population_json"] == (
+            '{ "scope": "execution", "coverage": "unknown" }'
+        )
+
+    before = {path: path.read_bytes() for path in (recording, legacy)}
+    explicit_copy = cwd / "explicit-v7.sqlite"
+    for command in (_installed(cwd, "gate", recording), _installed(cwd, "snapshot", recording, explicit_copy)):
+        result = json.loads(command.stdout)
+        assert (command.returncode, command.stderr, result["ok"], result["data"]) == (3, "", False, None)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("incompatible_profile", "behavior_recording")
+    assert not list(cwd.glob(f"{explicit_copy.name}*"))
+    notice = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(cwd, "gate", directory)
+    assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, notice, "pass")
+    snapshot_file = cwd / "older-copy.sqlite"
+    snapshot = _installed(cwd, "snapshot", directory, snapshot_file)
+    assert (snapshot.returncode, snapshot.stderr) == (0, notice)
+    assert inspect.runs(snapshot_file)["data"] == inspect.runs(legacy)["data"]
+    assert not list(cwd.glob(".evidattice-snapshot-*"))
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize(("key", "column", "value"), [
+    pytest.param("fixture-count", "witness_json", "{}", id="referenced-absent-witness"),
+    pytest.param("fixture-external", "witness_json", '{"class":""}', id="empty-witness-class"),
+    pytest.param("fixture-count", "witness_json", '{"class":"unrecognized"}', id="unknown-witness-class"),
+    pytest.param("fixture-external", "aggregation_json", "{}", id="absent-aggregation"),
+    pytest.param("fixture-count", "aggregation_json", '{"kind":""}', id="empty-aggregation-kind"),
+    pytest.param("fixture-missing", "population_json", "{}", id="absent-population"),
+    pytest.param("fixture-external", "population_json", '{"scope":"","coverage":"unknown"}', id="empty-population-scope"),
+    pytest.param("fixture-count", "retention_json", "{}", id="absent-retention"),
+    pytest.param("fixture-external", "retention_json", '{"kind":""}', id="empty-retention-kind"),
+    pytest.param("fixture-count", "grain", " \t", id="blank-grain"),
+    pytest.param("fixture-external", "cardinality", "", id="blank-cardinality"),
+    pytest.param("fixture-unused", "definition_hash", "0" * 64, id="unused-wrong-digest"),
+    pytest.param("fixture-unused", "source_json", "{}", id="unused-absent-source"),
+    pytest.param("fixture-unused", "witness_json", "{}", id="unused-absent-witness"),
+    pytest.param("fixture-count", "definition_hash", "0" * 64, id="used-wrong-digest"),
+    pytest.param("fixture-count", "source_json", "{}", id="used-absent-source"),
+    pytest.param("fixture-duration", "witness_json", "{}", id="censored-absent-witness"),
+])
+def test_metric_definition_damage_refuses_gate_and_snapshot(metric_definition_directory, live_wal, key, column, value):
+    directory, legacy, recording = metric_definition_directory
+
+    def semantic_rows(connection):
+        return (
+            connection.execute("SELECT * FROM metric_definitions ORDER BY definition_id").fetchall(),
+            connection.execute("SELECT * FROM measurements ORDER BY measurement_id").fetchall(),
+        )
+
+    def change(editor, _):
+        row = _metric_definition_row(editor, key)
+        row[column] = value
+        if column != "definition_hash":
+            row["definition_hash"] = _metric_definition_hash(row)
+        if column == "grain":
+            editor.execute("PRAGMA defer_foreign_keys=ON")
+            assert editor.execute(
+                "UPDATE measurements SET grain=? WHERE definition_id=?", (value, row["definition_id"]),
+            ).rowcount == 1
+        fields = {column: value, "definition_hash": row["definition_hash"]}
+        assignments = ",".join(f"{field}=?" for field in fields)
+        assert editor.execute(
+            f"UPDATE metric_definitions SET {assignments} WHERE definition_id=?",
+            (*fields.values(), row["definition_id"]),
+        ).rowcount == 1
+        changed = _metric_definition_row(editor, key)
+        assert changed[column] == value
+        assert (changed["definition_hash"] == _metric_definition_hash(changed)) == (column != "definition_hash")
+
+    _assert_stored_recording_damage_refused(directory, legacy, recording, {}, live_wal, change, semantic_rows)

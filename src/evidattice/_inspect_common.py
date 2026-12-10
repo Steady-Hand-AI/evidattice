@@ -543,6 +543,12 @@ def _verify_behavior_measurements(connection, check_deadline):
 
     try:
         check_deadline()
+        # Definitions can arrive before their first measurement. Stream the
+        # inventory separately so those rows receive the same semantic checks.
+        with closing(connection.execute("SELECT * FROM metric_definitions")) as definitions:
+            for definition in definitions:
+                check_deadline()
+                validate_stored_definition(definition, censored=False)
         with closing(connection.execute("SELECT * FROM measurements")) as measurements:
             for row in measurements:
                 check_deadline()
