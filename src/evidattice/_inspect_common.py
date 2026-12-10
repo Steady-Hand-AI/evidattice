@@ -444,8 +444,8 @@ def _verify_ordinary_operation_endpoint(details_json, operation_id):
 
 
 def _verify_ordinary_operations(connection, check_deadline):
-    # Ordinary kind names can also appear in custom events. Follow operation
-    # references instead of treating every event with those names as native.
+    error = "The behavior recording contains inconsistent ordinary operation evidence."
+    # Verify the endpoints referenced by each ordinary function operation.
     try:
         check_deadline()
         with closing(connection.execute("""
@@ -483,10 +483,35 @@ def _verify_ordinary_operations(connection, check_deadline):
                         or (status == "returned" and exception_type is not None)):
                     raise ValueError("the settled operation requires a matching native outcome")
                 _verify_ordinary_operation_endpoint(operation["terminal_details"], operation_id)
-    except (ValueError, RecursionError) as error:
+    except (ValueError, RecursionError) as cause:
         check_deadline()
-        raise InspectionError("recording_unreadable", "storage_failure",
-                              "The behavior recording contains inconsistent ordinary operation evidence.") from error
+        raise InspectionError("recording_unreadable", "storage_failure", error) from cause
+
+    # Match each native event to its owner's exact pointer. Custom events can
+    # share these kind names, so require the recorder's native v1 identity.
+    check_deadline()
+    with closing(connection.execute("""
+        SELECT 1
+        FROM events AS endpoint
+        WHERE endpoint.kind IN ('function.start', 'function.returned', 'function.exception')
+          AND endpoint.family = 'function' AND endpoint.source_id = 'application'
+          AND endpoint.component = 'behavior' AND endpoint.event_version = 1
+          AND endpoint.provenance = 'observed' AND endpoint.witness_class = 'app_reported'
+          AND NOT EXISTS (
+              SELECT 1 FROM operations AS operation
+              WHERE operation.run_id = endpoint.run_id AND operation.execution_id = endpoint.execution_id
+                AND operation.kind = 'function'
+                AND json_type(endpoint.details_json, '$.operation_id') IS 'text'
+                AND operation.operation_id = json_extract(endpoint.details_json, '$.operation_id')
+                AND CASE endpoint.kind
+                    WHEN 'function.start' THEN operation.start_event_id = endpoint.event_id
+                    ELSE operation.end_event_id = endpoint.event_id AND endpoint.kind = ('function.' || operation.status)
+                END
+          )
+        LIMIT 1
+        """)) as unowned:
+        if unowned.fetchone() is not None:
+            raise InspectionError("recording_unreadable", "storage_failure", error)
 
 
 def _verify_measurement_cutoff(connection, measurement):

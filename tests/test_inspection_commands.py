@@ -1336,6 +1336,12 @@ def _ordinary_operation_directory(tmp_path, monkeypatch, state):
                 "function.returned", source_id="custom-business", source_event_id="custom-v2",
                 component="fixture", version=2,
             )
+            for kind in ("function.start", "function.returned", "function.exception"):
+                for version in (1, 2):
+                    execution.business_event(
+                        kind, source_id="application", source_event_id=f"custom-{kind}-v{version}",
+                        component="behavior", version=version,
+                    )
             if state == "incomplete":
                 with recorder._write() as connection:
                     connection.execute(
@@ -1376,6 +1382,7 @@ def _ordinary_operation_directory(tmp_path, monkeypatch, state):
         for label, operation in zip(labels, operations)
         for field, value in zip(("operation", "start", "end"), operation)
     }
+    parameters["extra_event"] = "11111111111111111111111111111111"
     return directory, legacy, recording, parameters
 
 
@@ -1403,6 +1410,14 @@ def test_ordinary_operation_valid_profile_does_not_shadow_legacy(tmp_path, monke
         assert reader.execute(
             "SELECT kind,event_version FROM events WHERE family='business' AND source_id='custom-business'"
         ).fetchall() == [("function.returned", 2)]
+        assert reader.execute(
+            "SELECT kind,event_version FROM events WHERE family='business' AND source_id='application' "
+            "AND component='behavior' AND provenance='declared' ORDER BY kind,event_version"
+        ).fetchall() == [
+            (f"function.{kind}", version)
+            for kind in ("exception", "returned", "start")
+            for version in (1, 2)
+        ]
 
     before = {path: path.read_bytes() for path in (recording, legacy)}
     explicit_copy = tmp_path / "explicit-v7.sqlite"
@@ -1420,6 +1435,15 @@ def test_ordinary_operation_valid_profile_does_not_shadow_legacy(tmp_path, monke
     assert inspect.runs(snapshot_file)["data"] == inspect.runs(legacy)["data"]
     assert not list(tmp_path.glob(".evidattice-snapshot-*"))
     assert {path: path.read_bytes() for path in before} == before
+
+
+_CLONE_NATIVE_ENDPOINT = (
+    "INSERT INTO events (run_id,execution_id,event_id,family,kind,event_version,source_id,source_event_id,"
+    "component,provenance,witness_class,observed_at,timestamp_source,monotonic_ns,details_json) "
+    "SELECT run_id,execution_id,:extra_event,family,{kind},event_version,source_id,:extra_event,"
+    "component,provenance,witness_class,observed_at,timestamp_source,monotonic_ns,details_json "
+    "FROM events WHERE event_id={source}"
+)
 
 
 @pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
@@ -1446,6 +1470,22 @@ def test_ordinary_operation_valid_profile_does_not_shadow_legacy(tmp_path, monke
                  id="running-claims-settled"),
     pytest.param("incomplete", "UPDATE operations SET native_outcome='exception' WHERE operation_id=:first_operation",
                  id="incomplete-claims-settled"),
+    pytest.param("settled", "UPDATE operations SET status='incomplete',native_outcome=NULL,exception_type=NULL,"
+                 "end_event_id=NULL,ended_at=NULL,elapsed_ns=NULL WHERE operation_id=:first_operation",
+                 id="reverse-return-remains-incomplete"),
+    pytest.param("running", "DELETE FROM operations WHERE operation_id=:first_operation",
+                 id="reverse-running-owner-removed"),
+    pytest.param("settled", "DELETE FROM operations WHERE operation_id=:first_operation",
+                 id="reverse-settled-owner-removed"),
+    pytest.param("settled", "UPDATE operations SET status='running',native_outcome=NULL,exception_type=NULL,"
+                 "end_event_id=NULL,ended_at=NULL,elapsed_ns=NULL WHERE operation_id=:exception_operation",
+                 id="reverse-exception-remains-running"),
+    pytest.param("settled", _CLONE_NATIVE_ENDPOINT.format(kind="kind", source=":first_start"),
+                 id="reverse-extra-start"),
+    pytest.param("settled", _CLONE_NATIVE_ENDPOINT.format(kind="kind", source=":first_end"),
+                 id="reverse-extra-return"),
+    pytest.param("settled", _CLONE_NATIVE_ENDPOINT.format(kind="'function.exception'", source=":first_end"),
+                 id="reverse-conflicting-exception"),
 ])
 def test_ordinary_operation_contradiction_refuses_gate_and_snapshot(tmp_path, monkeypatch, live_wal, state, change):
     directory, legacy, recording, identifiers = _ordinary_operation_directory(tmp_path, monkeypatch, state)
