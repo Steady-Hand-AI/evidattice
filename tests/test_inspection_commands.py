@@ -1497,3 +1497,132 @@ def test_ordinary_operation_contradiction_refuses_gate_and_snapshot(tmp_path, mo
         )
 
     _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)
+
+
+@pytest.fixture
+def native_fact_witness_directory(tmp_path):
+    from evidattice.behavior import BehaviorObservation, BehaviorProducer
+
+    cwd = tmp_path
+    directory = cwd / "recordings"
+    directory.mkdir()
+    legacy = _legacy_next_to_live_wait(cwd, directory)
+    source = cwd / "healthy-facts.sqlite"
+    producers = [
+        BehaviorProducer(
+            f"{family}-reader", f"fixture-{family}", family, f"{family}.recorded", "native facts",
+            mode="observe", version=2, observer=lambda family=family: BehaviorObservation(f"external-{family}"),
+        )
+        for family in ("check", "measurement")
+    ]
+    with BehaviorRecorder(source, producers=producers) as recorder:
+        with recorder.scenario("native facts") as execution:
+            execution.check("fixture-pass", outcome="pass", actual=42, expected=42)
+            execution.check("fixture-unknown", outcome="unknown")
+            execution.measure("fixture-count", 42, value_type="int")
+            execution.measure("fixture-missing", value_type="int", status="missing", reason="fixture unavailable")
+            with execution.wait("fixture wait") as wait:
+                wait.cutoff("timeout", unfinished=True)
+            execution.measure_censored(
+                "fixture-duration", 1, value_type="int", unit="ns", inclusive=False,
+                reason="the fixture was unfinished", cutoff=wait,
+            )
+            for producer in producers:
+                execution.observe_event(producer)
+    recording = directory / "newer-behavior.sqlite"
+    shutil.copyfile(source, recording)
+    os.utime(recording, (300, 300))
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        check_id, check_event = reader.execute(
+            "SELECT check_id,event_id FROM checks WHERE assertion_id='fixture-pass'"
+        ).fetchone()
+        measurement_id, measurement_event = reader.execute(
+            "SELECT m.measurement_id,m.witness_event_id FROM measurements m "
+            "JOIN metric_definitions d USING (definition_id) WHERE d.metric_key='fixture-count'"
+        ).fetchone()
+    return directory, legacy, recording, {
+        "check_id": check_id, "check_event": check_event,
+        "measurement_id": measurement_id, "measurement_event": measurement_event,
+    }
+
+
+def test_native_fact_witness_valid_recording_does_not_shadow_legacy(native_fact_witness_directory):
+    directory, legacy, recording, _ = native_fact_witness_directory
+    cwd = directory.parent
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute(
+            "SELECT c.outcome,e.family,e.kind,e.event_version,e.provenance,e.witness_class FROM checks c "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id)=(c.run_id,c.execution_id,c.event_id) "
+            "ORDER BY c.outcome"
+        ).fetchall() == [
+            (outcome, "check", "check.recorded", 1, "declared", "app_reported") for outcome in ("pass", "unknown")
+        ]
+        assert reader.execute(
+            "SELECT m.status,m.value_int,m.origin,e.family,e.kind,e.provenance,e.witness_class FROM measurements m "
+            "JOIN events e ON (e.run_id,e.execution_id,e.event_id)=(m.run_id,m.execution_id,m.witness_event_id) "
+            "ORDER BY m.status"
+        ).fetchall() == [
+            ("censored", None, "declared", "function", "function.timeout", "observed", "app_reported"),
+            ("missing", None, "declared", "measurement", "measurement.recorded", "observed", "app_reported"),
+            ("present", 42, "declared", "measurement", "measurement.recorded", "observed", "app_reported"),
+        ]
+        assert reader.execute(
+            "SELECT family,kind,event_version,provenance,witness_class FROM events "
+            "WHERE source_id IN ('fixture-check','fixture-measurement') ORDER BY family"
+        ).fetchall() == [
+            (family, f"{family}.recorded", 2, "observed", "boundary_adapter") for family in ("check", "measurement")
+        ]
+
+    before = {path: path.read_bytes() for path in (recording, legacy)}
+    explicit_copy = cwd / "explicit-v7.sqlite"
+    for command in (_installed(cwd, "gate", recording), _installed(cwd, "snapshot", recording, explicit_copy)):
+        result = json.loads(command.stdout)
+        assert (command.returncode, command.stderr, result["ok"], result["data"]) == (3, "", False, None)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("incompatible_profile", "behavior_recording")
+    assert not list(cwd.glob(f"{explicit_copy.name}*"))
+    notice = "Selected recording: " + json.dumps(str(legacy)) + "\n"
+    gate = _installed(cwd, "gate", directory)
+    assert (gate.returncode, gate.stderr, json.loads(gate.stdout)["data"]["status"]) == (0, notice, "pass")
+    snapshot_file = cwd / "older-copy.sqlite"
+    snapshot = _installed(cwd, "snapshot", directory, snapshot_file)
+    assert (snapshot.returncode, snapshot.stderr) == (0, notice)
+    assert inspect.runs(snapshot_file)["data"] == inspect.runs(legacy)["data"]
+    assert not list(cwd.glob(".evidattice-snapshot-*"))
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("live_wal", [False, True], ids=["portable", "live-wal"])
+@pytest.mark.parametrize("change", [
+    pytest.param("UPDATE checks SET event_id=:measurement_event WHERE check_id=:check_id",
+                 id="check-points-to-measurement"),
+    pytest.param("UPDATE measurements SET witness_event_id=:check_event WHERE measurement_id=:measurement_id",
+                 id="measurement-points-to-check"),
+    pytest.param("INSERT INTO checks (run_id,execution_id,check_id,event_id,assertion_id,outcome,actual_ref,expected_ref,reason) "
+                 "SELECT run_id,execution_id,'extra-'||check_id,:measurement_event,assertion_id,outcome,actual_ref,expected_ref,reason "
+                 "FROM checks WHERE check_id=:check_id", id="extra-check-points-to-measurement"),
+    pytest.param("INSERT INTO measurements (run_id,execution_id,measurement_id,definition_id,subject_id,grain,"
+                 "witness_event_id,source_id,origin,value_type,status,value_int,reason) "
+                 "SELECT run_id,execution_id,'extra-'||measurement_id,definition_id,subject_id,grain,"
+                 ":check_event,source_id,origin,value_type,status,value_int,reason "
+                 "FROM measurements WHERE measurement_id=:measurement_id", id="extra-measurement-points-to-check"),
+    pytest.param("UPDATE events SET event_version=2 WHERE event_id=:check_event", id="check-native-version"),
+    pytest.param("UPDATE events SET event_version=2 WHERE event_id=:measurement_event", id="measurement-native-version"),
+    pytest.param("DELETE FROM checks WHERE check_id=:check_id", id="orphan-check-event"),
+    pytest.param("DELETE FROM measurements WHERE measurement_id=:measurement_id", id="orphan-measurement-event"),
+    pytest.param("UPDATE events SET witness_class='boundary_adapter' WHERE event_id=:check_event", id="check-witness-class"),
+    pytest.param("UPDATE events SET witness_class='boundary_adapter' WHERE event_id=:measurement_event",
+                 id="measurement-witness-class"),
+    pytest.param("UPDATE measurements SET origin='imported' WHERE measurement_id=:measurement_id",
+                 id="measurement-imported-origin"),
+])
+def test_native_fact_witness_contradiction_refuses_gate_and_snapshot(native_fact_witness_directory, live_wal, change):
+    directory, legacy, recording, identifiers = native_fact_witness_directory
+
+    def semantic_rows(connection):
+        return (
+            connection.execute("SELECT * FROM checks ORDER BY check_id").fetchall(),
+            connection.execute("SELECT * FROM measurements ORDER BY measurement_id").fetchall(),
+            connection.execute("SELECT * FROM events ORDER BY event_id").fetchall(),
+        )
+
+    _assert_stored_recording_damage_refused(directory, legacy, recording, identifiers, live_wal, change, semantic_rows)

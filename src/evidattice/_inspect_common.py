@@ -557,6 +557,50 @@ def _verify_behavior_measurements(connection, check_deadline):
                               "The behavior recording contains an invalid measurement or metric definition.") from error
 
 
+def _verify_native_fact_witnesses(connection, check_deadline):
+    # Censored measurements use cutoff witnesses. Group the ordinary facts by
+    # witness so the reverse check does not repeatedly scan facts in an execution.
+    check_deadline()
+    with closing(connection.execute("""
+        WITH facts(run_id, execution_id, event_id, family, kind, provenance, has_declared_origin) AS (
+            SELECT run_id, execution_id, event_id, 'check', 'check.recorded', 'declared', 1
+            FROM checks
+            UNION ALL
+            SELECT run_id, execution_id, witness_event_id, 'measurement', 'measurement.recorded',
+                   'observed', origin IS 'declared'
+            FROM measurements
+            WHERE source_id = 'application' AND status <> 'censored'
+        ), owners AS (
+            SELECT run_id, execution_id, event_id, family, kind, COUNT(*) AS fact_count
+            FROM facts
+            GROUP BY run_id, execution_id, event_id, family, kind
+        )
+        SELECT 1
+        FROM facts AS fact
+        WHERE NOT fact.has_declared_origin OR NOT EXISTS (
+            SELECT 1
+            FROM events AS witness
+            WHERE witness.run_id = fact.run_id AND witness.execution_id = fact.execution_id
+              AND witness.event_id = fact.event_id AND witness.family = fact.family AND witness.kind = fact.kind
+              AND witness.source_id = 'application' AND witness.component = 'behavior' AND witness.event_version = 1
+              AND witness.provenance = fact.provenance AND witness.witness_class = 'app_reported'
+        )
+        UNION ALL
+        SELECT 1
+        FROM events AS witness
+        LEFT JOIN owners AS owner ON owner.run_id = witness.run_id AND owner.execution_id = witness.execution_id
+          AND owner.event_id = witness.event_id AND owner.family = witness.family AND owner.kind = witness.kind
+        WHERE witness.source_id = 'application'
+          AND ((witness.family = 'check' AND witness.kind = 'check.recorded')
+               OR (witness.family = 'measurement' AND witness.kind = 'measurement.recorded'))
+          AND owner.fact_count IS NOT 1
+        LIMIT 1
+        """)) as invalid:
+        if invalid.fetchone() is not None:
+            raise InspectionError("recording_unreadable", "storage_failure",
+                                  "The behavior recording contains inconsistent native fact witnesses.")
+
+
 def _stored_coverage_slots(encoded):
     slots = parse_original_arguments(encoded)
     if type(slots) is not list or any(type(slot) is not str or not slot for slot in slots):
@@ -656,6 +700,7 @@ def _verify_behavior_schema(connection, check_deadline):
         _verify_cutoff_outcomes(connection)
         _verify_ordinary_operations(connection, check_deadline)
         _verify_behavior_measurements(connection, check_deadline)
+        _verify_native_fact_witnesses(connection, check_deadline)
         _verify_behavior_coverage(connection, check_deadline)
     finally:
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
