@@ -7,8 +7,11 @@ Only the phase and outcome of a native pytest report are recorded.
 
 The optional ``evidattice`` marker accepts a stable ``scenario`` and
 ``version``, ``rename_from`` for an approved previous node ID, and
-``params`` mapping parameter names to approved labels. Parameter values
-and pytest's generated parameter IDs are never saved by the plugin.
+``params`` mapping parameter names to approved labels. An omitted version
+defaults to ``"1"``. An unusable explicit version gets a fresh local version.
+Mappings from separate markers can cover disjoint parameter axes. An
+incomplete mapping stays local. Parameter values and pytest's generated
+parameter IDs are never saved by the plugin.
 """
 from __future__ import annotations
 
@@ -101,7 +104,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "evidattice(scenario=None, version=None, rename_from=None, params=None): approved behavior identity and aliases",
+        "evidattice(scenario=None, version='1', rename_from=None, params=None): approved behavior identity and aliases",
     )
     path = config.getoption("evidattice_recording")
     if path is None:
@@ -152,15 +155,35 @@ class _PytestCapture:
             _logger.warning("Evidattice could not close the behavior recording.")
 
     def _safe(self, value, pattern):
-        return (isinstance(value, str) and len(value) <= 256 and pattern.fullmatch(value) is not None
+        return (type(value) is str and len(value) <= 256 and pattern.fullmatch(value) is not None
                 and not self._recorder._retention.is_private(value))
+
+    def _parameter_labels(self, mappings, names):
+        if not mappings:
+            return {}
+        aliases = mappings[-1]
+        # Preserve marker precedence when the effective mapping covers the item.
+        if not isinstance(aliases, dict) or aliases.keys() != names:
+            aliases = {}
+            for mapping in mappings:
+                if not isinstance(mapping, dict) or not aliases.keys().isdisjoint(mapping):
+                    return {}
+                aliases.update(mapping)
+        if aliases.keys() == names and all(
+            self._safe(key, _LABEL) and self._safe(value, _LABEL) for key, value in aliases.items()
+        ):
+            return dict(sorted(aliases.items()))
+        return {}
 
     def _identity(self, item: pytest.Item):
         options = {}
+        parameter_mappings = []
         for node in reversed(list(item.iter_parents())):
             for marker in node.own_markers:
                 if marker.name == _MARKER:
                     options.update(marker.kwargs)
+                    if "params" in marker.kwargs:
+                        parameter_mappings.append(marker.kwargs["params"])
 
         parameters = getattr(getattr(item, "callspec", None), "params", {})
         # The suffix can contain a string representation of arbitrary fixture
@@ -170,6 +193,12 @@ class _PytestCapture:
         renamed = options.get("rename_from")
         version = options.get("version", "1")
         conditions = {"scope": "test", "parameters": {}}
+        try:
+            self._recorder._retention.control(version, "scenario version", nonempty=True)
+        except ValueError:
+            version = f"pytest.local::{uuid4().hex}"
+            conditions["local_version"] = True
+
         if self._safe(scenario, _LABEL):
             identity, basis = scenario, "explicit"
         elif self._safe(renamed, _NODE):
@@ -180,14 +209,14 @@ class _PytestCapture:
             identity, basis = f"pytest.local::{uuid4().hex}", "local_identity"
 
         if parameters:
-            aliases = options.get("params")
-            if (isinstance(aliases, dict) and aliases.keys() == parameters.keys()
-                    and all(self._safe(key, _LABEL) and self._safe(value, _LABEL) for key, value in aliases.items())):
-                conditions["parameters"] = dict(sorted(aliases.items()))
+            labels = self._parameter_labels(parameter_mappings, parameters.keys())
+            mapped = {**conditions, "parameters": labels}
+            if labels and self._recorder._retention.conditions(mapped) == mapped:
+                conditions = mapped
             else:
-                # Missing labels cannot establish comparable input conditions.
+                # Missing or unretained labels cannot establish comparable input conditions.
                 conditions.update(parameter_mapping="unmapped", local_parameter_key=uuid4().hex)
-        return identity, version if self._safe(version, _LABEL) else "1", conditions, basis
+        return identity, version, conditions, basis
 
     def _native_event(self, scenario: _Scenario, kind: str) -> None:
         try:

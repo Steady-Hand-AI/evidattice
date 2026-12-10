@@ -292,6 +292,174 @@ def test_pytest_scope_identity_and_parameter_aliases_across_builds(tmp_path):
     assert first[prefix + "test_mapped"][2]["parameters"] == {"value": "approved-seat"}
 
 
+def _capture_identity_build(directory, build, module, cases):
+    original = _source_hashes(directory)
+    off, off_reports, _ = _run_pytest(directory, "capture-off")
+    assert not list(directory.glob("*.sqlite*"))
+    on, on_reports, recording = _run_pytest(directory, "capture-on", build=build)
+    assert (off.returncode, on.returncode) == (0, 0), off.stdout + off.stderr + on.stdout + on.stderr
+    assert off_reports == on_reports == {
+        "exit": 0,
+        "phases": [[f"{module}::{case}", phase, "passed"]
+                   for case in cases for phase in ("setup", "call", "teardown")],
+    }
+    assert _source_hashes(directory) == original
+    return recording
+
+
+def test_pytest_scope_preserves_approved_versions_and_isolates_unusable_versions(tmp_path):
+    module = "test_versions.py"
+    source = '''
+        import pytest
+
+        @pytest.mark.evidattice(scenario="fixture.versioned")
+        def test_default():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version="2.0.0+Stable.7")
+        def test_stable():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version="BUILD_VERSION")
+        def test_versioned():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version="password:pytest-version-canary-3091")
+        def test_private():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version=None)
+        def test_none():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version=7)
+        def test_number():
+            pass
+
+        @pytest.mark.evidattice(scenario="fixture.versioned", version="")
+        def test_empty():
+            pass
+    '''
+    cases = ("test_default", "test_stable", "test_versioned", "test_private", "test_none", "test_number", "test_empty")
+    comparable, unresolved = [], []
+    for index, version in enumerate(("2.0.0+Build.RC.1", "2.0.0+Build.RC.2")):
+        build = f"build-{index}"
+        directory = tmp_path / build
+        _suite(directory, {module: source.replace("BUILD_VERSION", version)})
+        recording = _capture_identity_build(directory, build, module, cases)
+        assert b"pytest-version-canary-3091" not in recording.read_bytes()
+
+        with _portable_read(recording, tmp_path / f"readback-{index}") as reader:
+            assert reader.execute("SELECT build_id,close_state FROM runs").fetchall() == [(build, "clean")]
+            rows = reader.execute(
+                "SELECT scenario_id,scenario_version,conditions_json FROM scenario_executions ORDER BY rowid"
+            ).fetchall()
+        assert 3 <= len(rows) <= len(cases)
+        assert [row[:2] for row in rows[:3]] == [
+            ("fixture.versioned", "1"), ("fixture.versioned", "2.0.0+Stable.7"), ("fixture.versioned", version),
+        ]
+        comparable.append(rows[:3])
+        unresolved.append(set(rows[3:]))
+
+    first, second = comparable
+    assert first[:2] == second[:2]
+    assert first[2] != second[2]
+    assert unresolved[0].isdisjoint(unresolved[1])
+    assert (unresolved[0] | unresolved[1]).isdisjoint(first + second)
+
+
+def test_pytest_scope_combines_approved_parameter_axes_across_builds(tmp_path):
+    module = "test_axes.py"
+    source = '''
+        import pytest
+
+        @pytest.mark.parametrize("style", [
+            pytest.param("RAW-VALUE-STYLE-A-WHITESPACE formal", id="RAW-ID-STYLE-A [private]",
+                         marks=pytest.mark.evidattice(params={"style": "formal"})),
+            pytest.param("RAW-VALUE-STYLE-B-WHITESPACE casual", id="RAW-ID-STYLE-B [private]",
+                         marks=pytest.mark.evidattice(params={"style": "casual"})),
+        ])
+        @pytest.mark.parametrize("region", [
+            pytest.param("RAW-VALUE-REGION-A-WHITESPACE north", id="RAW-ID-REGION-A [private]",
+                         marks=pytest.mark.evidattice(params={"region": "north"})),
+            pytest.param("RAW-VALUE-REGION-B-WHITESPACE south", id="RAW-ID-REGION-B [private]",
+                         marks=pytest.mark.evidattice(params={"region": "south"})),
+        ])
+        def test_axes(style, region):
+            assert style.endswith(("formal", "casual"))
+            assert region.endswith(("north", "south"))
+
+        @pytest.mark.parametrize("style", ["RAW-VALUE-INCOMPLETE-WHITESPACE casual"])
+        @pytest.mark.parametrize("region", [
+            pytest.param("RAW-VALUE-INCOMPLETE-WHITESPACE north",
+                         marks=pytest.mark.evidattice(params={"region": "north"})),
+        ])
+        def test_incomplete(style, region):
+            assert style.endswith("casual") and region.endswith("north")
+
+        @pytest.mark.parametrize("style", [
+            pytest.param("RAW-VALUE casual", marks=pytest.mark.evidattice(params={"style": "casual"})),
+        ])
+        @pytest.mark.parametrize("region", [
+            pytest.param("RAW-VALUE north", marks=[
+                pytest.mark.evidattice(params={"region": "north"}),
+                pytest.mark.evidattice(params={"region": "south"}),
+            ]),
+        ])
+        def test_overlapping(style, region):
+            assert style.endswith("casual") and region.endswith("north")
+
+        @pytest.mark.parametrize("style", [
+            pytest.param("RAW-VALUE casual", marks=pytest.mark.evidattice(params={"style": "casual"})),
+        ])
+        @pytest.mark.parametrize("password", [
+            pytest.param("RAW-VALUE synthetic", marks=pytest.mark.evidattice(params={"password": "private-axis-canary"})),
+        ])
+        def test_private_axis(style, password):
+            assert style.endswith("casual") and password.endswith("synthetic")
+    '''
+    mapped, local_keys = [], []
+    local_cases = ("test_incomplete", "test_overlapping", "test_private_axis")
+    for index in range(2):
+        build = f"build-{index}"
+        directory = tmp_path / build
+        build_source = source.replace("RAW-", f"RAW-BUILD-{index}-")
+        _suite(directory, {module: build_source})
+        recording = _capture_identity_build(directory, build, module, ("test_axes",) * 4 + local_cases)
+        raw = recording.read_bytes()
+        assert f"RAW-BUILD-{index}-".encode() not in raw
+        assert b"private-axis-canary" not in raw
+
+        with _portable_read(recording, tmp_path / f"readback-{index}") as reader:
+            assert reader.execute("SELECT build_id,close_state FROM runs").fetchall() == [(build, "clean")]
+            rows = reader.execute(
+                "SELECT scenario_id,scenario_version,conditions_json FROM scenario_executions ORDER BY rowid"
+            ).fetchall()
+        assert [row[:2] for row in rows] == [
+            (f"{module}::test_axes", "1"),
+        ] * 4 + [(f"{module}::{case}", "1") for case in local_cases]
+        conditions = [json.loads(row[2]) for row in rows]
+        complete, incomplete = conditions[:4], conditions[4:]
+        assert [entry["parameters"] for entry in complete] == [
+            {"region": "north", "style": "formal"},
+            {"region": "north", "style": "casual"},
+            {"region": "south", "style": "formal"},
+            {"region": "south", "style": "casual"},
+        ]
+        assert all("local_parameter_key" not in entry for entry in complete)
+        for entry in incomplete:
+            assert entry["parameter_mapping"] == "unmapped"
+            assert entry["parameters"] == {}
+            assert entry["local_parameter_key"]
+        mapped.append(complete)
+        keys = {entry["local_parameter_key"] for entry in incomplete}
+        assert len(keys) == len(local_cases)
+        local_keys.append(keys)
+
+    assert mapped[0] == mapped[1]
+    assert local_keys[0].isdisjoint(local_keys[1])
+
+
 def test_pytest_scope_separates_shared_fixtures_and_function_phases(tmp_path):
     directory = tmp_path / "fixtures"
     _suite(directory, {"pkg/__init__.py": "", "pkg/test_scopes.py": '''
