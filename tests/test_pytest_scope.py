@@ -368,6 +368,59 @@ def test_pytest_scope_preserves_approved_versions_and_isolates_unusable_versions
     assert (unresolved[0] | unresolved[1]).isdisjoint(first + second)
 
 
+def test_pytest_scope_keeps_token_assignment_versions_private(tmp_path):
+    module = "test_token_versions.py"
+    scenario = "fixture.token-version"
+    approved = {
+        "test_approved_lower": "3.0.0+token.1",
+        "test_approved_mixed": "3.0.0+Token.2",
+    }
+    private = {
+        "test_bare_colon": ("token:", "synthetic-version-canary-colon"),
+        "test_bare_equals": ("token=", "synthetic-version-canary-equals"),
+        "test_mixed_spaced": ("ToKeN : ", "synthetic-version-canary-mixed"),
+        "test_upper_tabbed": ("TOKEN\t=\t", "synthetic-version-canary-tabbed"),
+    }
+    explicit = {**approved, **{case: prefix + value for case, (prefix, value) in private.items()}}
+    source = f'''import pytest
+
+@pytest.mark.evidattice(scenario={scenario!r})
+def test_default():
+    pass
+'''
+    for case, version in explicit.items():
+        source += f'''
+@pytest.mark.evidattice(scenario={scenario!r}, version={version!r})
+def {case}():
+    pass
+'''
+    cases = ("test_default", *explicit)
+    expected = [(scenario, version) for version in ("1", *approved.values())]
+    matching, local, leaks = [], [], {}
+    for build in ("token-build-one", "token-build-two"):
+        directory = tmp_path / build
+        _suite(directory, {module: source})
+        recording = _capture_identity_build(directory, build, module, cases)
+        payload = recording.read_bytes()
+        leaks[build] = [case for case, (_, value) in private.items() if value.encode() in payload]
+        with _portable_read(recording, tmp_path / f"readback-{build}") as reader:
+            assert reader.execute("SELECT build_id,close_state FROM runs").fetchall() == [(build, "clean")]
+            rows = reader.execute(
+                "SELECT scenario_id,scenario_version,conditions_json FROM scenario_executions ORDER BY rowid"
+            ).fetchall()
+        assert len(expected) <= len(rows) <= len(cases)
+        approved_rows = rows[:len(expected)]
+        assert [row[:2] for row in approved_rows] == expected
+        assert all(json.loads(row[2]) == {"scope": "test", "parameters": {}} for row in approved_rows)
+        matching.append(approved_rows)
+        local.append(set(rows[len(expected):]))
+
+    assert not any(leaks.values()), leaks
+    assert matching[0] == matching[1]
+    assert local[0].isdisjoint(local[1])
+    assert (local[0] | local[1]).isdisjoint(matching[0])
+
+
 def test_pytest_scope_combines_approved_parameter_axes_across_builds(tmp_path):
     module = "test_axes.py"
     source = '''

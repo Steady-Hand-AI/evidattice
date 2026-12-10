@@ -37,7 +37,7 @@ _PRIVATE_NAMES = frozenset({
 })
 _PRIVATE_ASSIGNMENT = re.compile(
     r"\bBearer[ \t]+\S+|\bBasic[ \t]+[A-Za-z0-9+/=]{8,}"
-    r"|\b(?:authorization|cookie|password|passphrase|api[_ -]?key|(?:access|refresh|session)[_ -]?token"
+    r"|\b(?:authorization|cookie|password|passphrase|api[_ -]?key|token|(?:access|refresh|session)[_ -]?token"
     r"|client[_ -]?secret|private[_ -]?key)\s*[:=]\s*\S|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.IGNORECASE,
 )
 _MAX_INPUT = 65_536
