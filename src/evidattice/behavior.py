@@ -216,12 +216,15 @@ class BehaviorRecorder:
             connection = connect(storage_path, timeout=1.0, check_same_thread=False)
             if connection.execute("SELECT json_valid('{}')").fetchone() != (1,):
                 raise RecorderError(_PROFILE_REQUIREMENTS)
+            # Entering WAL mode writes the database header. Check foreign keys
+            # first so a rejected start can discard its empty reservation.
+            connection.execute("PRAGMA foreign_keys=ON")
+            if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
+                raise RecorderError(_PROFILE_REQUIREMENTS)
             if connection.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                 raise RecorderError(_PROFILE_REQUIREMENTS)
             connection.execute("PRAGMA synchronous=FULL")
             connection.executescript(read_schema("schema_behavior.sql"))
-            if connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
-                raise RecorderError(_PROFILE_REQUIREMENTS)
             policy = dict(self._retention.metadata)
             if self._producers:
                 policy["producers"] = [

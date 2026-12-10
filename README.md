@@ -1,10 +1,12 @@
 # Evidattice
 
-**Unreleased source after 0.5.25 · Python 3.11+ · SQLite schema 6**
+**Unreleased source after 0.5.25 · Python 3.11+**
 
-This page documents the source in this repository. PyPI has 0.5.25, which lacks the [unreleased changes](https://github.com/Steady-Hand-AI/evidattice/blob/main/CHANGELOG.md#unreleased), among them `gate` without flags and the MCP `gate` tool. Until the next release, install from a checkout as below.
+This page documents the source in this repository. PyPI has 0.5.25, which lacks the [unreleased changes](CHANGELOG.md#unreleased), among them `gate` without flags and the MCP `gate` tool. Until the next release, install from a checkout as below.
 
 Evidattice records what an MCP host actually does: the input it sends to the model, the tool the model chooses, the host's dispatch, the MCP call, and the tool result sent back to the model. The observations and their explicit links go into one portable SQLite file that you can inspect and gate in CI.
+
+The MCP host `Recorder` writes SQLite schema 6. `BehaviorRecorder` writes SQLite schema 7 for scenario events and typed measurements.
 
 - The core and the CLI use only the Python standard library. SDK adapters are optional extras.
 - Your host keeps its clients, routing, retries and streams. Capture problems are reported; they do not change what the host does.
@@ -64,7 +66,7 @@ finally:
 - `capture="metadata"` omits bodies; `capture="content"` retains them.
 - Native model capture supports the async OpenAI Chat Completions client. With the environment active, run `python -m pip install '.[openai-chat,mcp]'` from the checkout root. Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
 
-Details: [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/integrations.md).
+Details: [Easy integration](docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](docs/integrations.md).
 
 ## Record an MCP server without code changes
 
@@ -79,7 +81,7 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 - `--capture content` retains bodies. `--require-recording` refuses to start when recording is unavailable.
 - Needs POSIX pipes. Diagnostics go to stderr.
 
-Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/proxy.md).
+Details: [Recording proxy](docs/proxy.md).
 
 ## Inspect and gate
 
@@ -138,16 +140,16 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 | Document | Content |
 |---|---|
 | [Agent guide](docs/agent-guide.md) | Same-revision install and SDK-free recording walkthrough |
-| [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
-| [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/proxy.md) | Record one stdio MCP server |
-| [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/inspection.md) | Readers, CLI, gate, snapshot |
-| [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/mcp-inspection.md) | The read-only MCP server |
-| [Capture](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
-| [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/integrations.md) | SDK adapters for the core `Recorder` |
-| [Examples](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/examples.md) | The runnable examples in `examples/` |
-| [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/architecture.md), [one-page diagram](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/architecture.html) | Modules, data flow, invariants |
-| [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/testing.md), [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/releasing.md) | Development |
-| [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/main/CHANGELOG.md), [release notes](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/release-notes.md) | History |
+| [Easy integration](docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
+| [Recording proxy](docs/proxy.md) | Record one stdio MCP server |
+| [Inspection](docs/inspection.md) | Readers, CLI, gate, snapshot |
+| [MCP inspection](docs/mcp-inspection.md) | The read-only MCP server |
+| [Capture](docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
+| [Integrations](docs/integrations.md) | SDK adapters for the core `Recorder` |
+| [Examples](docs/examples.md) | The runnable examples in `examples/` |
+| [Architecture](docs/architecture.md), [one-page diagram](docs/architecture.html) | Modules, data flow, invariants |
+| [Testing](docs/testing.md), [Releasing](docs/releasing.md) | Development |
+| [Changelog](CHANGELOG.md), [release notes](docs/release-notes.md) | History |
 
 ## Develop
 
@@ -158,8 +160,8 @@ bash tools/ci.sh core          # SDK-free suite, run against a wheel built from 
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`; `sql/schema.sql` is the schema. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/main/docs/testing.md).
+Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `sql/schema.sql` and `sql/schema_behavior.sql`. See [Testing](docs/testing.md).
 
 ## License
 
-Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](https://github.com/Steady-Hand-AI/evidattice/blob/main/LICENSE) and [NOTICE](https://github.com/Steady-Hand-AI/evidattice/blob/main/NOTICE).
+Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

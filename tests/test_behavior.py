@@ -3652,3 +3652,79 @@ def test_behavior_coverage_completion_rollback_preserves_concurrent_receipt(tmp_
             ("affected", "partial", scoped_loss, reason), ("healthy", "complete", 0, None),
         )
     ]] * 2
+
+
+def _assert_behavior_startup_roundtrip(path):
+    with BehaviorRecorder(path) as recorder:
+        with recorder.scenario("startup") as execution:
+            execution.measure("fixture-count", 42, value_type="int")
+    assert not list(path.parent.glob(path.name + "-*"))
+    copy_dir = path.parent / "main-only"
+    copy_dir.mkdir()
+    copied = copy_dir / "recording.sqlite"
+    shutil.copyfile(path, copied)
+    assert list(copy_dir.iterdir()) == [copied]
+    with closing(sqlite3.connect(copied.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute("PRAGMA application_id").fetchone() == (0x46524248,)
+        assert reader.execute("PRAGMA user_version").fetchone() == (7,)
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert reader.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        assert reader.execute(
+            "SELECT value_type,typeof(value_int),value_int FROM measurements"
+        ).fetchall() == [("int", "integer", 42)]
+
+
+@pytest.mark.parametrize("capability", ["version", "json1", "foreign-keys", "wal"])
+def test_behavior_startup_refuses_unavailable_capability_without_leaving_a_path(tmp_path, monkeypatch, capability):
+    from evidattice import RecorderError
+
+    # Exercise the real path, SQLite file and schema code while making just
+    # the selected SQLite API behave like a build that omits the capability.
+    real_connect = sqlite3.connect
+
+    class LimitedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            command = "".join(sql.upper().split())
+            if capability == "json1" and "JSON_VALID(" in command:
+                raise sqlite3.OperationalError("no such function: json_valid")
+            if capability == "foreign-keys" and command.startswith("PRAGMAFOREIGN_KEYS"):
+                return super().execute("SELECT 1 WHERE 0")
+            if capability == "wal" and command == "PRAGMAJOURNAL_MODE=WAL":
+                return super().execute("PRAGMA journal_mode")
+            return super().execute(sql, parameters)
+
+    def limited_connect(*args, **kwargs):
+        return real_connect(*args, **kwargs, factory=LimitedConnection)
+
+    recording = tmp_path / "recording.sqlite"
+    with monkeypatch.context() as fault:
+        if capability == "version":
+            fault.setattr(sqlite3, "sqlite_version_info", (3, 34, 1))
+        else:
+            fault.setattr(sqlite3, "connect", limited_connect)
+        with pytest.raises(RecorderError) as raised:
+            BehaviorRecorder(recording)
+    assert str(raised.value) == "Behavior recording requires SQLite 3.35 or later with JSON1, foreign keys and local WAL."
+    assert list(tmp_path.iterdir()) == []
+    _assert_behavior_startup_roundtrip(recording)
+
+
+def test_behavior_startup_supported_runtime_closes_main_file_only(tmp_path):
+    _assert_behavior_startup_roundtrip(tmp_path / "recording.sqlite")
+
+
+@pytest.mark.parametrize("owned", ["main", "wal", "shm"])
+def test_behavior_startup_preserves_owned_main_or_sidecar(tmp_path, owned):
+    recording = tmp_path / "recording.sqlite"
+    if owned == "main":
+        with BehaviorRecorder(recording) as recorder:
+            with recorder.scenario("original") as execution:
+                execution.measure("existing-count", 73, value_type="int")
+    else:
+        recording.with_name(recording.name + "-" + owned).write_bytes(b"synthetic caller-owned bytes\x00\xff")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    with pytest.raises(FileExistsError):
+        BehaviorRecorder(recording)
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before

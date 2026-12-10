@@ -174,3 +174,51 @@ def test_map_is_linked_and_described_as_one_page():
                   msg="docs/architecture.md calls the page a one-page diagram where it links it.")
     check.is_true("renders the same implemented behavior" not in architecture,
                   msg="The page is a summary diagram; it does not render the whole document.")
+
+
+def test_readme_revision_explains_both_recording_schemas():
+    readme = README.read_text(encoding="utf-8")
+    paragraphs = [" ".join(paragraph.replace("`", "").split()) for paragraph in readme.split("\n\n")]
+    assert any(
+        re.search(r"\bRecorder\b[^.]*\bschema(?: version)? 6\b", paragraph, re.IGNORECASE)
+        and re.search(r"\bBehaviorRecorder\b[^.]*\bschema(?: version)? 7\b", paragraph, re.IGNORECASE)
+        for paragraph in paragraphs
+    )
+
+
+def test_readme_revision_source_links_target_files_in_this_revision():
+    from urllib.parse import urlsplit
+
+    text = README.read_text(encoding="utf-8")
+    links = re.findall(r"\[([^\]]+)\]\(([^\s)]+)\)", text)
+    expected = {
+        "unreleased changes": ("CHANGELOG.md", "unreleased"),
+        "Changelog": ("CHANGELOG.md", ""),
+        "agent guide": ("docs/agent-guide.md", ""),
+        "Easy integration": ("docs/easy-integration.md", ""),
+        "Recording proxy": ("docs/proxy.md", ""),
+        "Inspection": ("docs/inspection.md", ""),
+        "MCP inspection": ("docs/mcp-inspection.md", ""),
+        "Capture": ("docs/capture.md", ""),
+        "Integrations": ("docs/integrations.md", ""),
+        "Examples": ("docs/examples.md", ""),
+        "Architecture": ("docs/architecture.md", ""),
+        "one-page diagram": ("docs/architecture.html", ""),
+        "Testing": ("docs/testing.md", ""),
+        "Releasing": ("docs/releasing.md", ""),
+        "release notes": ("docs/release-notes.md", ""),
+        "LICENSE": ("LICENSE", ""),
+        "NOTICE": ("NOTICE", ""),
+    }
+    for label, (target, fragment) in expected.items():
+        destinations = [urlsplit(link) for name, link in links if name == label]
+        check.is_true(bool(destinations), msg=f"README links {label}")
+        for destination in destinations:
+            check.equal((destination.scheme, destination.netloc, destination.query), ("", "", ""), msg=label)
+            check.is_true(destination.path in (target, "./" + target), msg=f"{label}: {destination.geturl()}")
+            check.equal(destination.fragment, fragment, msg=label)
+        path = ROOT / target
+        assert path.is_file(), f"README destination is absent from this revision: {target}"
+        if fragment:
+            headings = re.findall(r"^#+\s+(.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+            assert fragment in {heading.lower().replace(" ", "-") for heading in headings}
