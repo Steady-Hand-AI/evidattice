@@ -29,7 +29,7 @@ python -m pip install .
 Keep the function unchanged and wrap its invocation in `rec.turn(...)`. This example records one call to an ordinary subtotal function and keeps its return value visible. The recorder stores metadata and closes before the CLI opens the same new file.
 
 ```sh
-recording_dir=$(mktemp -d)
+recording_dir=$(mktemp -d "${TMPDIR:-/tmp}/evidattice.XXXXXXXX")
 RECORDING="$recording_dir/first-run.sqlite"
 python - "$RECORDING" <<'PYTHON'
 import sys
