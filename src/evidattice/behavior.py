@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -89,6 +90,7 @@ class BehaviorObject:
 
 _SIDECARS = ("-wal", "-shm", "-journal")
 _PROFILE_REQUIREMENTS = "Behavior recording requires SQLite 3.35 or later with JSON1, foreign keys and local WAL."
+_EVENT_PHASE: ContextVar[tuple[_Scenario, str] | None] = ContextVar("behavior_event_phase", default=None)
 
 
 def _now() -> str:
@@ -477,6 +479,16 @@ class _Scenario:
     def _scope(self) -> dict[str, str]:
         return {"run_id": self._recorder._run_id, "execution_id": self._execution_id}
 
+    def _capture_phase(self) -> str | None:
+        phase = _EVENT_PHASE.get()
+        return phase[1] if phase is not None and phase[0] is self else None
+
+    def _event_details(self, details: dict) -> str:
+        phase = self._capture_phase()
+        if phase is not None:
+            details["phase"] = phase
+        return json_text(details)
+
     def _event_id(self, event: BehaviorEvent) -> str:
         if (type(event) is not BehaviorEvent or event._run_id != self._recorder._run_id
                 or event._execution_id != self._execution_id):
@@ -627,7 +639,8 @@ class _Scenario:
             "event_version": version, "source_id": source_id, "source_event_id": observation.source_event_id,
             "component": component, "provenance": provenance, "witness_class": witness_class,
             "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": observed_ns,
-            "payload_ref": None if artifact is None else artifact["artifact_id"], "details_json": json_text(details),
+            "payload_ref": None if artifact is None else artifact["artifact_id"],
+            "details_json": self._event_details(details),
         }
         size = len(json_text((row, artifact)).encode("utf-8"))
         recorder = self._recorder
@@ -658,6 +671,8 @@ class _Scenario:
     ) -> BehaviorEvent:
         scope_key = (row["run_id"], row["execution_id"])
         details = parse_original_arguments(row["details_json"])
+        # Phase describes the original capture, independent of repeated submissions.
+        details.pop("phase", None)
         coverage_receipt = details.get("coverage")
         identity = tuple(row[name] for name in ("family", "kind", "event_version", "component", "provenance", "witness_class"))
         event_id, payload_ref = row["event_id"], row["payload_ref"]
@@ -829,7 +844,7 @@ class _Scenario:
                 "source_id": "application", "source_event_id": event_id, "component": "behavior",
                 "provenance": "declared", "witness_class": "app_reported", "observed_at": _now(),
                 "timestamp_source": "system_utc", "monotonic_ns": time.monotonic_ns(),
-                "details_json": json_text({"label_ref": label_ref, "fields": fields}),
+                "details_json": self._event_details({"label_ref": label_ref, "fields": fields}),
             })
             insert_row(connection, "checks", {
                 **scope, "check_id": uuid4().hex, "event_id": event_id, "assertion_id": assertion_id,
@@ -923,6 +938,7 @@ class _Scenario:
                 connection, run_id=self._recorder._run_id, execution_id=self._execution_id,
                 key=key, value=value, value_type=value_type, status=status, reason=reason,
                 namespace=namespace, version=version, unit=unit, scale=scale, duration=duration,
+                phase=self._capture_phase(),
             )
 
     def measure_censored(
@@ -1108,7 +1124,7 @@ class _Scenario:
             "source_id": "application", "source_event_id": event_id, "component": "behavior",
             "provenance": "observed", "witness_class": "app_reported",
             "observed_at": observed_at, "timestamp_source": "system_utc", "monotonic_ns": monotonic_ns,
-            "details_json": json_text(details),
+            "details_json": self._event_details(details),
         })
         return event_id
 

@@ -10,7 +10,7 @@ from typing import Literal, TypeAlias, get_args
 from uuid import uuid4
 
 from ._storage import insert_row
-from ._values import MISSING, _Missing, canonical_bytes, parse_original_arguments, validate_control
+from ._values import MISSING, _Missing, canonical_bytes, json_text, parse_original_arguments, validate_control
 
 
 MeasurementType: TypeAlias = Literal["int", "bool", "real", "decimal", "text", "null"]
@@ -322,6 +322,7 @@ def record_measurement(
     unit: str = "1",
     scale: MetricScale | None = None,
     duration: bool = False,
+    phase: str | None = None,
 ) -> None:
     """Validate before writing a definition, witness and fact in the caller's transaction."""
     _validate_definition_fields(namespace, key, version, value_type, unit)
@@ -359,6 +360,7 @@ def record_measurement(
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "timestamp_source": "system_utc",
         "monotonic_ns": monotonic_ns(),
+        "details_json": json_text({"phase": phase} if phase is not None else {}),
     })
     insert_row(connection, "measurements", {
         **_measurement_fields(scope, definition_id, event_id, value_type, status, reason),

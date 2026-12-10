@@ -89,8 +89,9 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 65)
+        self.assertEqual(len(wheel_members), 66)
         self.assertIn("evidattice/behavior.py", wheel_members)
+        self.assertIn("evidattice/pytest_scope.py", wheel_members)
         self.assertIn("evidattice/py.typed", wheel_members)
         self.assertIn("evidattice/schema_behavior.sql", wheel_members)
         sdist_members = {entry["path"] for entry in result["sdist"]["members"]}
