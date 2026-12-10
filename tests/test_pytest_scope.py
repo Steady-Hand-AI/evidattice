@@ -96,6 +96,10 @@ def _run_pytest(directory, name, *, build=None, options=()):
         command += ["-p", "evidattice.pytest_scope", "--evidattice-recording", str(recording),
                     "--evidattice-build", build]
     process = subprocess.run(command, cwd=directory, env=env, capture_output=True, text=True, timeout=30)
+    (directory / f"{name}.native.log").write_text(
+        f"Command: {command!r}\nExit: {process.returncode}\n"
+        + process.stdout + process.stderr, encoding="utf-8",
+    )
     assert report.is_file(), process.stdout + process.stderr
     reports = json.loads(report.read_text(encoding="utf-8"))
     assert reports["exit"] == process.returncode

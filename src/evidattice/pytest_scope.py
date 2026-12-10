@@ -1,9 +1,36 @@
-"""Opt-in behavior capture for a single pytest process.
+"""Opt-in behavior capture for pytest 9.2.
 
-Run pytest with `-p evidattice.pytest_scope --evidattice-recording PATH`
-and optionally `--evidattice-build ID`. Capture points can use
-`current_scenario()` and the ordinary BehaviorRecorder scenario API.
-Only the phase and outcome of a native pytest report are recorded.
+Use ``-p evidattice.pytest_scope --evidattice-recording PATH`` for a
+single portable SQLite file. Supply ``--evidattice-inventory required.json``
+to write ``PATH.start.json`` and ``PATH.final.json``. With xdist 3.8 local
+workers, use ``-n N --dist load`` with both options. PATH is then a
+manifest anchor and each process owns a separate SQLite recording beside
+it. Unsupported schedulers and transports leave assignments or sources
+unknown. Native rerunfailures 16.7 reports retain both the original and
+published outcomes.
+
+Inventory schema 1 contains ``required`` entries with ``scenario``,
+``version``, ``variant`` (approved labels by axis), ``min_attempts``,
+``sources`` (slot, profile, optional source_id/kind observations), and
+``allow_na`` (applicable skipped or deselected exceptions). Slot "attempt"
+with profile "pytest" requires the recording of each qualifying attempt.
+Declare separately arriving slots in ``late_sources``. Reopen with
+``reconcile_manifests(start_path, final_path, inventory_path=..., receipt_paths=...)``
+to recheck portable sources against the independent inventory. A receipt
+has ``schema: 1``, ``kind: "pytest-source-receipt"``, the start document's
+``manifest_id``, and a ``sources`` array of descriptors produced by
+``snapshot_source(recording, slot=..., profile=...)``. Receipt recordings
+are siblings of the receipt file. A completed
+controller document can report unknown evidence. A missing document or
+recording cannot establish coverage.
+
+Capture points use ``current_scenario()`` and the ordinary BehaviorRecorder
+scenario API. Capture a live token before dispatch and use ``bind_scope(token)``
+inside the destination. Submit each thread via a new
+``pool.submit(copy_context().run, scoped_callable, token)``. Create each
+asyncio task in a fresh context (verified with pytest-asyncio 1.5).
+Cancel or join work within its owner when possible. Expired tokens and
+inherited recorders cannot attribute work to a later test or another process.
 
 The optional ``evidattice`` marker accepts a stable ``scenario`` and
 ``version``, ``rename_from`` for an approved previous node ID, and
@@ -21,18 +48,22 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
 import os
+from pathlib import Path
 import re
 import sqlite3
 from uuid import uuid4
 
 import pytest
 
+from ._behavior_retention import BehaviorRetention
+from ._pytest_inventory import InventoryManifest, reconcile_manifests, snapshot_source
 from .behavior import BehaviorObservation, BehaviorRecorder, _EVENT_PHASE, _Scenario
 
-__all__ = ["bind_scope", "capture_scope", "current_scenario"]
+__all__ = ["bind_scope", "capture_scope", "current_scenario", "reconcile_manifests", "snapshot_source"]
 _logger = logging.getLogger(__name__)
 _PHASES = ("setup", "call", "teardown")
 _OUTCOMES = ("passed", "failed", "skipped")
+_REPORT_OUTCOMES = (*_OUTCOMES, "rerun")
 _MARKER = "evidattice"
 _LABEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,159}")
 _NODE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*(?:::[A-Za-z0-9_][A-Za-z0-9_.-]*)+")
@@ -98,6 +129,7 @@ def _with_phase(phase: str) -> AbstractContextManager[None]:
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("evidattice")
     group.addoption("--evidattice-recording", metavar="PATH", help="write one new behavior recording")
+    group.addoption("--evidattice-inventory", metavar="PATH", help="read an independently supplied pytest inventory")
     group.addoption("--evidattice-build", metavar="ID", default="local", help="build ID for the behavior recording")
 
 
@@ -107,26 +139,79 @@ def pytest_configure(config: pytest.Config) -> None:
         "evidattice(scenario=None, version='1', rename_from=None, params=None): approved behavior identity and aliases",
     )
     path = config.getoption("evidattice_recording")
+    inventory_path = config.getoption("evidattice_inventory")
     if path is None:
+        if inventory_path is not None:
+            raise pytest.UsageError("An Evidattice inventory requires --evidattice-recording.")
         return
-    distributed = config.getoption("dist", default="no") != "no" and config.getoption("tx", default=())
-    if distributed or hasattr(config, "workerinput") or config.getoption("numprocesses", default=0):
-        raise pytest.UsageError("Evidattice recording requires a single pytest process.")
-    try:
-        recorder = BehaviorRecorder(path, build_id=config.getoption("evidattice_build"))
-    except _CAPTURE_ERRORS as error:
-        raise pytest.UsageError("Evidattice could not open the requested behavior recording.") from error
-    capture = _PytestCapture(recorder)
+    path = Path(path).resolve()
+    build = config.getoption("evidattice_build")
+    dist = config.getoption("dist", default="no")
+    distributed = bool(dist != "no" and (
+        config.getoption("tx", default=()) or config.getoption("numprocesses", default=0)
+    ))
+    manifest = None
+    worker = None
+    if hasattr(config, "workerinput"):
+        from ._pytest_distributed import worker_configuration
+
+        worker = worker_configuration(config)
+        if worker is None:
+            return
+        path = Path(worker["path"])
+    elif inventory_path is not None:
+        try:
+            manifest = InventoryManifest(inventory_path, path, build_id=build, scheduler=dist if distributed else "serial")
+        except (OSError, ValueError) as error:
+            raise pytest.UsageError("Evidattice could not read the required inventory or reserve its outputs.") from error
+    if distributed and worker is None:
+        if manifest is None:
+            raise pytest.UsageError("Distributed Evidattice recording requires --evidattice-inventory.")
+        from ._pytest_distributed import DistributedCapture
+
+        config.pluginmanager.register(DistributedCapture(config, path, manifest), "evidattice.pytest_scope.controller")
+        return
+
+    recorder = None
+    if worker is None or worker["transport"]:
+        try:
+            recorder = BehaviorRecorder(path, build_id=build)
+        except _CAPTURE_ERRORS as error:
+            if manifest is None and worker is None:
+                raise pytest.UsageError("Evidattice could not open the requested behavior recording.") from error
+            _logger.warning("Evidattice could not open a recording source for this pytest process.")
+    capture = _PytestCapture(config, path, recorder, manifest, worker)
     config.add_cleanup(capture.close)
     config.pluginmanager.register(capture, "evidattice.pytest_scope.capture")
 
 
 class _PytestCapture:
-    def __init__(self, recorder: BehaviorRecorder):
+    def __init__(self, config, path, recorder, manifest, worker):
+        self._config = config
+        self._path = path
         self._recorder = recorder
+        self._retention = recorder._retention if recorder is not None else BehaviorRetention()
+        self._manifest = manifest
+        self._worker = worker
+        self._source = worker or {
+            "worker": "controller", "generation": 1, "source_slot": "controller", "profile": "pytest",
+        }
         self._scopes: dict[_Lifetime, None] = {}
+        self._closed = False
+        self._item = None
+        self._test_scope = None
+        self._attempt = None
+        self._attempts = []
+        self._collection = []
+        self._deselected = []
+        self._slots = {}
+        self._collection_status = "unknown"
+        self._collection_failed = False
+        self._start_written = False
 
     def _scope(self, identity, *, version="1", conditions) -> _Lifetime | None:
+        if self._recorder is None:
+            return None
         manager = self._recorder.scenario(identity, version=version, conditions=conditions)
         try:
             scenario = manager.__enter__()
@@ -147,16 +232,20 @@ class _PytestCapture:
                 _logger.warning("Evidattice could not finish a pytest recording scope.")
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             for scope in reversed(tuple(self._scopes)):
                 self._finish(scope)
-            self._recorder.close()
+            if self._recorder is not None:
+                self._recorder.close()
         except _CAPTURE_ERRORS:
             _logger.warning("Evidattice could not close the behavior recording.")
 
     def _safe(self, value, pattern):
         return (type(value) is str and len(value) <= 256 and pattern.fullmatch(value) is not None
-                and not self._recorder._retention.is_private(value))
+                and not self._retention.is_private(value))
 
     def _parameter_labels(self, mappings, names):
         if not mappings:
@@ -194,7 +283,7 @@ class _PytestCapture:
         version = options.get("version", "1")
         conditions = {"scope": "test", "parameters": {}}
         try:
-            self._recorder._retention.control(version, "scenario version", nonempty=True)
+            self._retention.control(version, "scenario version", nonempty=True)
         except ValueError:
             version = f"pytest.local::{uuid4().hex}"
             conditions["local_version"] = True
@@ -211,7 +300,7 @@ class _PytestCapture:
         if parameters:
             labels = self._parameter_labels(parameter_mappings, parameters.keys())
             mapped = {**conditions, "parameters": labels}
-            if labels and self._recorder._retention.conditions(mapped) == mapped:
+            if labels and self._retention.conditions(mapped) == mapped:
                 conditions = mapped
             else:
                 # Missing or unretained labels cannot establish comparable input conditions.
@@ -227,20 +316,112 @@ class _PytestCapture:
         except _CAPTURE_ERRORS:
             _logger.warning("Evidattice could not store a pytest lifecycle observation.")
 
+    def _collection_entry(self, item, slot):
+        scenario, version, conditions, basis = self._identity(item)
+        if basis == "local_identity":
+            scenario = None
+        if conditions.get("local_version"):
+            version = None
+        variant = conditions.get("parameters") if "local_parameter_key" not in conditions else None
+        skip = any(item.iter_markers("skip"))
+        for mark in item.iter_markers("skipif"):
+            predicates = mark.args or (mark.kwargs.get("condition"),)
+            if any(predicate is True for predicate in predicates):
+                skip = True
+            elif skip is False and any(type(predicate) is not bool for predicate in predicates):
+                skip = None
+        return {"slot": slot, "scenario": scenario, "version": version, "variant": variant, "skip": skip}
+
+    def pytest_deselected(self, items):
+        if self._manifest is not None or self._worker is not None:
+            for item in items:
+                self._deselected.append(self._collection_entry(item, f"deselected:{len(self._deselected) + 1}"))
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self._collection_failed = True
+
+    def _write_start(self):
+        self._manifest.write_start(
+            collection=self._collection, deselected=self._deselected, expected_workers=[self._source],
+            collection_status=self._collection_status,
+        )
+        self._start_written = True
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_finish(self, session):
+        if self._manifest is None and self._worker is None:
+            return
+        self._collection_status = "failed" if self._collection_failed else "reconciled"
+        for index, item in enumerate(session.items, start=1):
+            slot = f"test:{index}"
+            self._slots[item] = slot
+            self._collection.append(self._collection_entry(item, slot))
+        try:
+            if self._worker is not None:
+                from ._pytest_distributed import write_worker_collection
+
+                if self._worker["transport"]:
+                    write_worker_collection(self._worker, self._collection, self._deselected, self._collection_status)
+            else:
+                self._write_start()
+        except _CAPTURE_ERRORS:
+            _logger.warning("Evidattice could not write the pytest collection manifest.")
+
+    def _new_attempt(self):
+        self._end_attempt()
+        identity, version, conditions, basis = self._identity(self._item)
+        scope = self._scope(identity, version=version, conditions=conditions)
+        self._test_scope = scope
+        self._attempt = {
+            "id": uuid4().hex, "slot": self._slots.get(self._item), **self._source_fields(),
+            "execution_id": None if scope is None else scope.scenario._execution_id,
+            "reports": [], "state": "started",
+        }
+        _binding.set(None if scope is None else _Token(scope))
+        if scope is not None:
+            self._native_event(scope.scenario, f"pytest.identity.{basis}")
+
+    def _source_fields(self):
+        return {key: self._source[key] for key in ("worker", "generation", "source_slot", "profile")}
+
+    def _end_attempt(self):
+        if self._attempt is not None:
+            reports = self._attempt["reports"]
+            outcomes = {report["outcome"] for report in reports}
+            if "rerun" in outcomes:
+                state = "rerun"
+            elif "skipped" in outcomes:
+                state = "skipped"
+            elif any(report["phase"] == "teardown" and report["outcome"] is not None for report in reports):
+                state = "completed"
+            else:
+                state = "interrupted"
+            self._attempt["state"] = state
+            if self._manifest is not None or self._worker is not None:
+                self._attempts.append(self._attempt)
+        self._finish(self._test_scope)
+        self._attempt = None
+        self._test_scope = None
+
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
-        identity, version, conditions, basis = self._identity(item)
-        scope = self._scope(identity, version=version, conditions=conditions)
+        binding = _binding.set(None)
+        self._item = item
         try:
-            with bind_scope(_Token(scope) if scope is not None else None):
-                if scope is not None:
-                    self._native_event(scope.scenario, f"pytest.identity.{basis}")
-                return (yield)
+            return (yield)
         finally:
-            self._finish(scope)
+            try:
+                self._end_attempt()
+            finally:
+                self._item = None
+                _binding.reset(binding)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_setup(self):
+        if self._item is not None:
+            # The rerun plugin executes setup repeatedly inside one protocol call.
+            self._new_attempt()
         with _with_phase("setup"):
             return (yield)
 
@@ -257,11 +438,77 @@ class _PytestCapture:
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self):
         report = yield
-        scenario = current_scenario()
-        if scenario is not None and report.when in _PHASES and report.outcome in _OUTCOMES:
-            with _with_phase(report.when):
-                self._native_event(scenario, f"pytest.{report.when}.{report.outcome}")
+        if self._attempt is not None and report.when in _PHASES and report.outcome in _OUTCOMES:
+            report.evidattice_attempt = {
+                "id": self._attempt["id"], "execution_id": self._attempt["execution_id"],
+                "initial_outcome": report.outcome,
+            }
+            self._attempt["reports"].append({
+                "phase": report.when, "initial_outcome": report.outcome, "outcome": None,
+            })
+            scenario = current_scenario()
+            if scenario is not None:
+                with _with_phase(report.when):
+                    self._native_event(scenario, f"pytest.{report.when}.{report.outcome}")
         return report
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        attempt = getattr(report, "evidattice_attempt", None)
+        if self._attempt is None or not attempt or attempt["id"] != self._attempt["id"]:
+            return
+        if report.outcome not in _REPORT_OUTCOMES:
+            return
+        for phase in self._attempt["reports"]:
+            if phase["phase"] == report.when and phase["outcome"] is None:
+                phase["outcome"] = report.outcome
+                if phase["initial_outcome"] != report.outcome and self._test_scope is not None:
+                    with _with_phase(report.when):
+                        self._native_event(self._test_scope.scenario, f"pytest.{report.when}.{report.outcome}")
+                break
+
+    def _stop_reason(self, session):
+        if session.exitstatus == pytest.ExitCode.INTERRUPTED and not self._collection_failed:
+            return "interrupt"
+        if session.shouldfail and session.config.getoption("maxfail", default=0):
+            return "maxfail"
+        return None
+
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_sessionfinish(self, session):
+        result = yield
+        if self._manifest is None and self._worker is None:
+            return result
+        self.close()
+        source = None
+        if self._recorder is not None:
+            try:
+                source = snapshot_source(self._path, slot=self._source["source_slot"],
+                                         profile=self._source["profile"], run_id=self._recorder._run_id)
+            except _CAPTURE_ERRORS:
+                _logger.warning("A pytest recording source could not be verified.")
+        try:
+            if self._worker is not None:
+                self._config.workeroutput["evidattice_attempts"] = self._attempts
+                if source is not None:
+                    self._config.workeroutput["evidattice_scope"] = source
+            else:
+                if not self._start_written:
+                    try:
+                        self._write_start()
+                    except _CAPTURE_ERRORS:
+                        _logger.warning("The pytest start manifest remains unavailable.")
+                self._manifest.write_final(
+                    collection=self._collection, deselected=self._deselected,
+                    workers=[{**self._source, "state": "finished", "exitstatus": int(session.exitstatus),
+                              "collection_status": self._collection_status}],
+                    attempts=self._attempts, sources=[] if source is None else [source],
+                    session_exit=int(session.exitstatus), collection_status=self._collection_status,
+                    attribution="verified", stop_reason=self._stop_reason(session),
+                )
+        except _CAPTURE_ERRORS:
+            _logger.warning("Evidattice could not finalize the pytest evidence manifest.")
+        return result
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_fixture_setup(self, fixturedef, request):

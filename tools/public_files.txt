@@ -108,6 +108,8 @@ src/evidattice/_logging.py
 src/evidattice/_mcp_inspect.py
 src/evidattice/_metric_admissibility.py
 src/evidattice/_proxy.py
+src/evidattice/_pytest_distributed.py
+src/evidattice/_pytest_inventory.py
 src/evidattice/_recorder.py
 src/evidattice/_recording_path.py
 src/evidattice/_snapshot.py
@@ -198,6 +200,10 @@ tests/test_openai_chat.py
 tests/test_openai_mcp_example.py
 tests/test_proxy.py
 tests/test_proxy_sdk.py
+tests/test_pytest_attempts.py
+tests/test_pytest_distributed.py
+tests/test_pytest_inventory.py
+tests/test_pytest_propagation.py
 tests/test_pytest_scope.py
 tests/test_scale_regressions.py
 tests/test_scope_validation.py
