@@ -432,3 +432,115 @@ def pytest_sessionfinish(session, exitstatus):
         rows = receipt(name, source)
         assert rows["retry-owner"]["status"] == "unknown" and rows["retry-owner"]["attempts"] == []
         assert rows["healthy-neighbor"]["attempts"] == [neighbor]
+
+
+@pytest.mark.parametrize("scheduler", ["serial", "load"])
+def test_pytest_inventory_assesses_executed_call_with_teardown_skip(tmp_path, monkeypatch, scheduler):
+    from tests.test_pytest_distributed import _CONTROLLER_REPORTS
+    from tests.test_pytest_scope import _portable_read, _run_pytest, _source_hashes, _suite
+
+    directory = tmp_path / "suite"
+    _suite(directory, {"test_phases.py": """
+        import os
+
+        import pytest
+
+        from evidattice.pytest_scope import current_scenario, skip_condition
+
+
+        @pytest.fixture
+        def skip_teardown(request):
+            yield
+            condition = "cleanup" if request.node.name == "test_genuine_skip" else "maintenance"
+            with skip_condition(condition):
+                pytest.skip("synthetic private teardown reason")
+
+
+        @pytest.mark.evidattice(scenario="mixed.call")
+        def test_mixed_call(skip_teardown):
+            case = os.environ["EVIDATTICE_FIXTURE_MIXED_PHASES"]
+            scenario = current_scenario()
+            if case.endswith("-recorded") and scenario is not None:
+                scenario.business_event("fixture.required", source_id="fixture",
+                                        source_event_id="required-occurrence", component="fixture")
+            assert not case.startswith("fail-"), "synthetic native call failure"
+
+
+        @pytest.mark.evidattice(scenario="genuine.skip")
+        def test_genuine_skip(skip_teardown):
+            with skip_condition("maintenance"):
+                pytest.skip("synthetic private call reason")
+    """}, _CONTROLLER_REPORTS)
+    allowed = [{"outcome": "skipped", "condition": "maintenance"}]
+    sources = [{"slot": "attempt", "profile": "pytest",
+                "observations": [{"source_id": "fixture", "kind": "fixture.required"}]}]
+    inventory = _write(directory / "required.json", {"schema": 1, "required": [
+        {"scenario": scenario, "allow_na": allowed, "sources": sources}
+        for scenario in ("mixed.call", "genuine.skip")
+    ]})
+    common = ("-p", "xdist", "-n", "1", "--dist=load") if scheduler == "load" else ()
+    original = _source_hashes(directory)
+    findings = {}
+    for call in ("passed", "failed"):
+        for recorded in (False, True):
+            case = f"{call[:4]}-{'recorded' if recorded else 'missing'}"
+            monkeypatch.setenv("EVIDATTICE_FIXTURE_MIXED_PHASES", case)
+            off, native, _ = _run_pytest(directory, f"{case}-off", options=common)
+            on, captured, base = _run_pytest(
+                directory, f"{case}-on", build=case, options=(*common, f"--evidattice-inventory={inventory}"),
+            )
+            assert (off.returncode, on.returncode, captured) == (int(call == "failed"), int(call == "failed"), native)
+            assert ["test_phases.py::test_mixed_call", "call", call] in native["phases"]
+            assert ["test_phases.py::test_mixed_call", "teardown", "skipped"] in native["phases"]
+            assert ["test_phases.py::test_genuine_skip", "call", "skipped"] in native["phases"]
+            assert _source_hashes(directory) == original
+
+            start, final = (base.with_suffix(f".sqlite.{part}.json") for part in ("start", "final"))
+            published = json.loads(final.read_text())
+            reopened = reconcile_manifests(start, final, inventory_path=inventory)
+            assert reopened == published["coverage"]
+            mixed = next(attempt for attempt in published["attempts"] if attempt["slot"] == "test:1")
+            genuine = next(attempt for attempt in published["attempts"] if attempt["slot"] == "test:2")
+            assert {(row["phase"], row["initial_outcome"], row["outcome"]) for row in mixed["reports"]} == {
+                ("setup", "passed", "passed"), ("call", call, call), ("teardown", "skipped", "skipped"),
+            }
+            source, = published["sources"]
+            recording = directory / source["path"]
+            with _portable_read(recording, tmp_path / f"{case}-readback") as reader:
+                events = {
+                    (source_id, kind) for source_id, kind in reader.execute(
+                        "SELECT source_id, kind FROM events WHERE run_id=? AND execution_id=?",
+                        (source["run_id"], mixed["execution_id"]),
+                    )
+                }
+                assert (("fixture", "fixture.required") in events) is recorded
+                assert {("pytest", f"pytest.call.{call}"), ("pytest", "pytest.teardown.skipped")} <= events
+            assert all(b"private teardown reason" not in path.read_bytes() for path in (start, final, recording))
+
+            by_scenario = {row["scenario"]: row for row in reopened["requirements"]}
+            findings[case] = {
+                "native_exit": off.returncode,
+                "call": call,
+                "teardown": "skipped",
+                "attempt": mixed["id"],
+                "execution_id": mixed["execution_id"],
+                "source_run_id": source["run_id"],
+                "source": source["path"],
+                "recorded_required_event": ("fixture", "fixture.required") in events,
+                "mixed_state": mixed["state"],
+                "mixed_coverage": by_scenario["mixed.call"]["status"],
+                "credited_attempts": by_scenario["mixed.call"]["attempts"],
+                "genuine_state": genuine["state"],
+                "genuine_coverage": by_scenario["genuine.skip"]["status"],
+                "suite_coverage": reopened["status"],
+            }
+    _write(directory / "mixed-phase-readback.json", findings)
+    assert {
+        key: (row["mixed_state"], row["mixed_coverage"], row["credited_attempts"], row["genuine_state"],
+              row["genuine_coverage"], row["suite_coverage"])
+        for key, row in findings.items()
+    } == {
+        key: ("completed", "observed", [row["attempt"]], "skipped", "na", "observed")
+        if key.endswith("-recorded") else ("completed", "unknown", [], "skipped", "na", "unknown")
+        for key, row in findings.items()
+    }

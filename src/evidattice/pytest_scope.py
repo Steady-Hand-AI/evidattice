@@ -22,7 +22,8 @@ and wrap the corresponding native ``pytest.skip(reason)`` call in
 ``with skip_condition("maintenance"):``. The label must be a safe
 identifier. The emitted skip and its portable attempt witness must
 agree on the label. Pytest still reports its reason natively and the
-reason is never captured. Slot "attempt" with profile "pytest" requires
+reason is never captured. An executed call still needs its required
+evidence when teardown skips. Slot "attempt" with profile "pytest" requires
 the recording of each qualifying attempt.
 Declare separately arriving slots in ``late_sources``. Reopen with
 ``reconcile_manifests(start_path, final_path, inventory_path=..., receipt_paths=...)``
@@ -72,8 +73,8 @@ import pytest
 
 from ._behavior_retention import BehaviorRetention
 from ._pytest_inventory import (
-    InventoryManifest, _SOURCE_BINDING, _skip_condition, _skip_condition_kind, _source_binding_id,
-    reconcile_manifests, snapshot_source,
+    InventoryManifest, _SOURCE_BINDING, _skip_condition, _skip_condition_kind, _skipped_before_teardown,
+    _source_binding_id, reconcile_manifests, snapshot_source,
 )
 from .behavior import BehaviorObservation, BehaviorRecorder, _EVENT_PHASE, _Scenario
 
@@ -467,7 +468,7 @@ class _PytestCapture:
             outcomes = {report["outcome"] for report in reports}
             if "rerun" in outcomes:
                 state = "rerun"
-            elif "skipped" in outcomes:
+            elif _skipped_before_teardown(reports):
                 state = "skipped"
             elif any(report["phase"] == "teardown" and report["outcome"] is not None for report in reports):
                 state = "completed"

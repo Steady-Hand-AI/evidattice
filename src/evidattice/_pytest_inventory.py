@@ -28,7 +28,8 @@ _ERROR = (OSError, ValueError, sqlite3.Error)
 _ATTEMPT_SOURCE = {"slot": "attempt", "profile": "pytest", "observations": []}
 _EXCEPTIONS = {"skipped", "deselected"}
 _FINISHED_ATTEMPTS = {"finished", "completed", "rerun"}
-_PHASES = {"setup", "call", "teardown"}
+_CASE_PHASES = {"setup", "call"}
+_PHASES = {*_CASE_PHASES, "teardown"}
 _OUTCOMES = {"passed", "failed", "skipped"}
 
 
@@ -364,13 +365,31 @@ def _native_outcomes(attempt):
     return [(entry.get("phase"), entry.get("initial_outcome", entry.get("outcome"))) for entry in reports]
 
 
+def _skipped_before_teardown(reports):
+    skipped = False
+    for report in reports:
+        phase = report.get("phase")
+        if phase not in _CASE_PHASES:
+            continue
+        outcomes = (report.get("initial_outcome"), report.get("outcome"))
+        if "failed" in outcomes or (phase == "call" and "passed" in outcomes):
+            return False
+        skipped |= report.get("outcome") == "skipped"
+    return skipped
+
+
 def _complete_trace(attempt):
     state = attempt.get("state")
-    if state not in _FINISHED_ATTEMPTS:
+    if state not in _FINISHED_ATTEMPTS and state != "skipped":
         return False
     reports = attempt.get("reports", [])
     native = dict(_native_outcomes(attempt))
     emitted = {entry.get("phase"): entry.get("outcome") for entry in reports}
+    # Older manifests used "skipped" for a call that completed before a teardown skip.
+    if state == "skipped" and (
+        emitted.get("teardown") != "skipped" or _skipped_before_teardown(reports)
+    ):
+        return False
     if len(native) != len(reports) or native.get("setup") not in {"passed", "failed"}:
         return False
     if state == "rerun":
@@ -495,12 +514,12 @@ def _verified_condition_skip(required, attempt, conditions, records, paths, work
 
     expected = set()
     for report in attempt.get("reports", []):
-        if "skipped" not in (report.get("outcome"), report.get("initial_outcome")):
-            continue
         phase = report.get("phase")
+        if phase not in _CASE_PHASES or "skipped" not in (report.get("outcome"), report.get("initial_outcome")):
+            continue
         condition = _skip_condition(report.get("skip_condition"))
         if (report.get("outcome") != "skipped" or report.get("initial_outcome") != "skipped"
-                or phase not in _PHASES or condition not in conditions):
+                or condition not in conditions):
             return False
         expected.add(_skip_condition_kind(phase, condition))
     if not expected:
@@ -555,8 +574,7 @@ def _scope_coverage(required, collected, deselected, matching, records, paths, w
     physical_ids = set()
     execution_ids = set()
     for attempt in matching:
-        native = _native_outcomes(attempt)
-        if attempt.get("state") == "skipped" or any(outcome == "skipped" for _, outcome in native):
+        if attempt.get("state") == "skipped" and _skipped_before_teardown(attempt.get("reports", [])):
             skipped += 1
             if not blanket_skip and conditions and not _verified_condition_skip(
                 required, attempt, conditions, records, paths, workers,

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from ._pytest_inventory import _skip_condition, atomic_json
+from ._pytest_inventory import _skip_condition, _skipped_before_teardown, atomic_json
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -320,7 +320,7 @@ class DistributedCapture:
         if report.outcome == "rerun":
             attempt["state"] = "rerun"
         elif report.when == "teardown" and attempt["state"] == "started":
-            attempt["state"] = "skipped" if any(row["outcome"] == "skipped" for row in attempt["reports"]) else "completed"
+            attempt["state"] = "skipped" if _skipped_before_teardown(attempt["reports"]) else "completed"
 
     @pytest.hookimpl(optionalhook=True, wrapper=True, tryfirst=True)
     def pytest_handlecrashitem(self, crashitem, report):
@@ -329,12 +329,15 @@ class DistributedCapture:
         worker = self._workers.get(getattr(report, "node", None))
         if worker is not None:
             matches = [index for index, nodeid in enumerate(worker.ids or ()) if nodeid == crashitem]
-            slot = self._slot(worker, matches[0], crashitem) if self._verified and len(matches) == 1 else None
+            # A crash hook names the failed worker and its item. Its reconciled
+            # collection can identify that slot without a scheduler assignment.
+            slot = self._slot(worker, matches[0], crashitem) if len(matches) == 1 else None
             attempt = self._latest.get((worker.source_slot, crashitem))
-            if (attempt is None or attempt["state"] == "rerun"
-                    or (self._verified and attempt["slot"] != slot)
+            if (attempt is None or attempt["state"] == "rerun" or attempt["slot"] not in (None, slot)
                     or (not self._verified and attempt["state"] not in {"started", "interrupted"})):
                 attempt = self._new_attempt(worker, crashitem, slot, uuid4().hex, None)
+            else:
+                attempt["slot"] = slot
             attempt["state"] = "interrupted" if worker.state == "interrupted" else "crashed"
             attempt["reports"].append({"phase": "crash", "outcome": _outcome(report.outcome), "initial_outcome": initial})
         return result

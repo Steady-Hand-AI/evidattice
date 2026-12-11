@@ -255,7 +255,8 @@ def test_pytest_distributed_unfamiliar_scheduler_keeps_witnessed_work(tmp_path, 
     assert final["stop_reason"] == stop
 
 
-def test_pytest_distributed_native_rerun_reassigns_crashed_attempt(tmp_path):
+@pytest.mark.parametrize("scheduler", ["load", "worksteal"])
+def test_pytest_distributed_native_rerun_reassigns_crashed_attempt(tmp_path, scheduler):
     directory = tmp_path / "suite"
     _suite(directory, {"test_cases.py": '''
         import os
@@ -280,8 +281,12 @@ def test_pytest_distributed_native_rerun_reassigns_crashed_attempt(tmp_path):
             assert call_count == 2
     '''}, _CONTROLLER_REPORTS)
     inventory = _inventory(directory, "synthetic.crash-rerun", "synthetic.ordinary-rerun")
-    off, native, _, final = _runs(directory, inventory, "-n", "1", "--dist=load", "--max-worker-restart=1",
-                                   "-p", "pytest_rerunfailures")
+    off, native, start, final = _runs(
+        directory, inventory, "-n", "1", f"--dist={scheduler}", "--max-worker-restart=1",
+        "-p", "pytest_rerunfailures",
+    )
+    assert start["scheduler"] == scheduler
+    assert final["attribution"] == ("supported" if scheduler == "load" else "partial")
     assert off.returncode == 0
     assert ["test_cases.py::test_crash_rerun", "???", "rerun"] in native["phases"]
     assert ["test_cases.py::test_crash_rerun", "call", "passed"] in native["phases"]
@@ -293,5 +298,25 @@ def test_pytest_distributed_native_rerun_reassigns_crashed_attempt(tmp_path):
     failed, passed = [attempt for attempt in final["attempts"] if attempt["slot"] == "test:2"]
     assert failed["execution_id"] != passed["execution_id"] and failed["generation"] == passed["generation"]
     assert failed["state"] == "rerun" and passed["state"] == "completed"
-    coverage = {row["scenario"]: row["status"] for row in final["coverage"]["requirements"]}
-    assert coverage == {"synthetic.crash-rerun": "unknown", "synthetic.ordinary-rerun": "observed"}
+    assert [(row["generation"], row["state"]) for row in final["workers"]] == [(1, "lost"), (2, "finished")]
+    assert (crashed["source_slot"], crashed["execution_id"]) == ("worker:1:1", None)
+    source, = final["sources"]
+    assert source["slot"] == repeated["source_slot"] == "worker:1:2"
+    with _portable_read(directory / source["path"], tmp_path / "reopened-worker") as reader:
+        assert reader.execute("SELECT run_id,close_state FROM runs").fetchall() == [(source["run_id"], "clean")]
+        assert reader.execute("SELECT execution_id,scenario_id FROM scenario_executions ORDER BY rowid").fetchall() == [
+            (repeated["execution_id"], "synthetic.crash-rerun"),
+            (failed["execution_id"], "synthetic.ordinary-rerun"),
+            (passed["execution_id"], "synthetic.ordinary-rerun"),
+        ]
+    reopened = reconcile_manifests(directory / "on.sqlite.start.json", directory / "on.sqlite.final.json",
+                                   inventory_path=inventory)
+    assert reopened == final["coverage"]
+    assert reopened["status"] == "unknown"
+    sources = {row["slot"]: row["status"] for row in reopened["sources"]}
+    assert sources == {"worker:1:1": "missing", "worker:1:2": "available"}
+    coverage = {row["scenario"]: (row["status"], row["attempts"]) for row in reopened["requirements"]}
+    assert coverage == {
+        "synthetic.crash-rerun": ("unknown", [repeated["id"]]),
+        "synthetic.ordinary-rerun": ("observed", [failed["id"], passed["id"]]),
+    }
