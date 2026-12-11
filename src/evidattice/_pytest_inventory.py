@@ -20,6 +20,7 @@ _MAX_JSON = 16 * 1024 * 1024
 _START = "pytest-start"
 _FINAL = "pytest-final"
 _RECEIPT = "pytest-source-receipt"
+_SOURCE_BINDING = "pytest.source.bound"
 _RETENTION = BehaviorRetention()
 _SLOT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,159}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -84,6 +85,17 @@ def _label(value):
     return _text(value)
 
 
+def _skip_condition(value) -> str | None:
+    try:
+        return _label(value)
+    except ValueError:
+        return None
+
+
+def _skip_condition_kind(phase: str, condition: str) -> str:
+    return f"pytest.skip.condition.{phase}.{condition}"
+
+
 def _object(value, fields, required):
     if type(value) is not dict or not required <= value.keys() <= fields:
         raise ValueError("invalid pytest inventory object")
@@ -127,6 +139,22 @@ def _required_source(value):
     return {"slot": slot, "profile": profile, "observations": observations}
 
 
+def _na_rules(value):
+    blanket = set()
+    conditions = set()
+    for rule in _array(value):
+        if type(rule) is str and rule in _EXCEPTIONS:
+            blanket.add(rule)
+        elif type(rule) is dict:
+            _object(rule, {"outcome", "condition"}, {"outcome", "condition"})
+            if rule["outcome"] != "skipped":
+                raise ValueError("only pytest skips support condition-specific exceptions")
+            conditions.add(_label(rule["condition"]))
+        else:
+            raise ValueError("unsupported pytest exception")
+    return [*sorted(blanket), *({"outcome": "skipped", "condition": value} for value in sorted(conditions))]
+
+
 def _norm_inventory(value):
     _object(value, {"schema", "required", "late_sources"}, {"schema", "required"})
     if type(value["schema"]) is not int or value["schema"] != _SCHEMA:
@@ -146,11 +174,8 @@ def _norm_inventory(value):
         sources = [_required_source(item) for item in _array(entry.get("sources", [_ATTEMPT_SOURCE]))]
         if len({_source_key(item) for item in sources}) != len(sources):
             raise ValueError("duplicate required source slot")
-        exceptions = _array(entry.get("allow_na", []))
-        if any(type(code) is not str or code not in _EXCEPTIONS for code in exceptions):
-            raise ValueError("unsupported pytest exception")
         requirements.append({**identity, "min_attempts": minimum, "sources": sources,
-                             "allow_na": sorted(set(exceptions))})
+                             "allow_na": _na_rules(entry.get("allow_na", []))})
 
     late = []
     for value in _array(value.get("late_sources", [])):
@@ -205,7 +230,7 @@ def _closed_run(reader):
     return _text(rows[0][0])
 
 
-def snapshot_source(path, *, slot, profile="pytest", run_id=None):
+def snapshot_source(path, *, slot, profile="pytest", run_id=None, execution_id=None):
     """Describe a clean, portable behavior source without altering its bytes."""
     path = Path(path)
     key = _source_key({"slot": slot, "profile": profile})
@@ -213,12 +238,25 @@ def snapshot_source(path, *, slot, profile="pytest", run_id=None):
     with _source_reader(path) as reader:
         size, digest = _file_fingerprint(path)
         recorded_run = _closed_run(reader)
+        if execution_id is not None and reader.execute(
+            "SELECT 1 FROM scenario_executions WHERE run_id=? AND execution_id=? AND ended_at IS NOT NULL",
+            (recorded_run, _text(execution_id)),
+        ).fetchone() is None:
+            raise ValueError("pytest recording has no matching closed execution")
     if run_id is not None and recorded_run != run_id:
         raise ValueError("pytest recording run ID does not match")
     if _file_fingerprint(path) != (size, digest):
         raise ValueError("pytest recording changed during readback")
-    return {"slot": key[0], "profile": key[1], "path": name, "size": size,
-            "sha256": digest, "run_id": recorded_run}
+    source = {"slot": key[0], "profile": key[1], "path": name, "size": size,
+              "sha256": digest, "run_id": recorded_run}
+    if execution_id is not None:
+        source["execution_id"] = execution_id
+    return source
+
+
+def _source_binding_id(source, execution_id):
+    identity = [source[key] for key in ("slot", "profile", "sha256", "size", "run_id")]
+    return sha256(_json_bytes([*identity, execution_id])).hexdigest()
 
 
 def _slot_from_process(process):
@@ -258,7 +296,8 @@ def _reference(source):
     size, digest = source.get("size"), source.get("sha256")
     if (type(size) is not int or size < 1 or type(digest) is not str or _SHA256.fullmatch(digest) is None):
         raise ValueError("invalid pytest recording receipt fingerprint")
-    return name, size, digest, _text(source.get("run_id"))
+    execution = _text(source["execution_id"]) if "execution_id" in source else None
+    return name, size, digest, _text(source.get("run_id")), execution
 
 
 def _source_status(expected, candidates):
@@ -274,7 +313,7 @@ def _source_status(expected, candidates):
             if raw.get("path") is None and all(name not in raw for name in ("size", "sha256", "run_id")):
                 continue
             try:
-                name, size, digest, run_id = _reference(raw)
+                name, size, digest, run_id, execution = _reference(raw)
             except ValueError:
                 entry["status"] = "invalid"
                 continue
@@ -283,7 +322,7 @@ def _source_status(expected, candidates):
             if not path.exists():
                 continue
             try:
-                actual = snapshot_source(path, slot=slot, profile=profile, run_id=run_id)
+                actual = snapshot_source(path, slot=slot, profile=profile, run_id=run_id, execution_id=execution)
                 if actual["sha256"] != digest or actual["size"] != size:
                     raise ValueError("pytest recording fingerprint does not match")
                 usable.append((actual, path, late))
@@ -293,7 +332,11 @@ def _source_status(expected, candidates):
             entry["status"] = "conflicting"
         elif usable and entry["status"] == "missing":
             descriptor, path, late = min(usable, key=lambda candidate: candidate[2])
-            entry.update(descriptor, status="available", delivery="late" if late else "final")
+            entry.update({key: value for key, value in descriptor.items() if key != "execution_id"},
+                         status="available", delivery="late" if late else "final")
+            executions = sorted({actual["execution_id"] for actual, _, _ in usable if "execution_id" in actual})
+            if executions:
+                entry["execution_ids"] = executions
             paths[key] = path
 
     locations = defaultdict(list)
@@ -337,39 +380,71 @@ def _complete_trace(attempt):
     return native["setup"] == "failed" or emitted.get("call") in _OUTCOMES
 
 
-def _valid_recording_scope(path, source, requirement, attempt, observations, *, native):
+def _valid_recording_scope(path, source, requirement, attempt, observations):
+    execution = attempt.get("execution_id")
+    if execution is None:
+        return False
     with _source_reader(path) as reader:
-        sql = ("SELECT execution_id, conditions_json FROM scenario_executions "
-               "WHERE run_id=? AND scenario_id=? AND scenario_version=? AND ended_at IS NOT NULL")
-        parameters = [source["run_id"], requirement["scenario"], requirement["version"]]
-        if native:
-            execution = attempt.get("execution_id")
-            if execution is None:
-                return False
-            sql += " AND execution_id=?"
-            parameters.append(execution)
-        for execution, conditions in reader.execute(sql, parameters):
-            conditions = json.loads(conditions)
-            if (type(conditions) is not dict or conditions.get("parameters", {}) != requirement["variant"]
-                    or conditions.get("local_version") or conditions.get("parameter_mapping") == "unmapped"):
-                continue
-            needed = {(item["source_id"], item["kind"]) for item in observations}
-            if native:
-                needed.update(("pytest", f"pytest.{phase}.{outcome}")
-                              for phase, outcome in _native_outcomes(attempt)
-                              if phase in _PHASES and outcome in _OUTCOMES)
-                needed.update(("pytest", f"pytest.{report['phase']}.rerun")
-                              for report in attempt.get("reports", [])
-                              if report.get("phase") in _PHASES and report.get("outcome") == "rerun")
-            if not needed:
-                return True
-            actual = set(reader.execute(
-                "SELECT source_id, kind FROM events WHERE run_id=? AND execution_id=?",
-                (source["run_id"], execution),
-            ))
-            if needed <= actual:
-                return True
-    return False
+        row = reader.execute(
+            "SELECT conditions_json FROM scenario_executions WHERE run_id=? AND execution_id=? "
+            "AND scenario_id=? AND scenario_version=? AND ended_at IS NOT NULL",
+            (source["run_id"], execution, requirement["scenario"], requirement["version"]),
+        ).fetchone()
+        if row is None:
+            return False
+        conditions = json.loads(row[0])
+        if (type(conditions) is not dict or conditions.get("parameters", {}) != requirement["variant"]
+                or conditions.get("local_version") or conditions.get("parameter_mapping") == "unmapped"):
+            return False
+        needed = {(item["source_id"], item["kind"]) for item in observations}
+        needed.update(("pytest", f"pytest.{phase}.{outcome}")
+                      for phase, outcome in _native_outcomes(attempt)
+                      if phase in _PHASES and outcome in _OUTCOMES)
+        needed.update(("pytest", f"pytest.{report['phase']}.rerun")
+                      for report in attempt.get("reports", [])
+                      if report.get("phase") in _PHASES and report.get("outcome") == "rerun")
+        return needed <= _recorded_events(reader, source["run_id"], execution)
+
+
+def _recorded_events(reader, run_id, execution_id):
+    return set(reader.execute(
+        "SELECT source_id, kind FROM events WHERE run_id=? AND execution_id=?",
+        (run_id, execution_id),
+    ))
+
+
+def _binding_owners(attempts, records, paths):
+    owners = defaultdict(set)
+    for key in {_slot_from_process(attempt) for attempt in attempts} & paths.keys():
+        run_id = records[key]["run_id"]
+        try:
+            with _source_reader(paths[key]) as reader:
+                for binding, execution in reader.execute(
+                    "SELECT source_event_id, execution_id FROM events WHERE run_id=? AND source_id='pytest' "
+                    "AND family='lifecycle' AND kind=? AND provenance='declared' AND witness_class='test_reported'",
+                    (run_id, _SOURCE_BINDING),
+                ):
+                    owners[binding].add((run_id, execution))
+        except _ERROR:
+            # The corresponding native attempt still requires a readable source.
+            continue
+    return owners
+
+
+def _side_scope_status(path, source, owner, observations, bindings):
+    wanted = {(item["source_id"], item["kind"]) for item in observations}
+    status = "unfulfilled"
+    for execution in source.get("execution_ids", ()):
+        witnesses = bindings.get(_source_binding_id(source, execution), set())
+        if owner not in witnesses:
+            continue
+        if len(witnesses) != 1:
+            status = "conflicting"
+            continue
+        with _source_reader(path) as reader:
+            if wanted <= _recorded_events(reader, source["run_id"], execution):
+                return "available"
+    return status
 
 
 def _requirement_row(requirement, state):
@@ -380,7 +455,7 @@ def _requirement_row(requirement, state):
     return row
 
 
-def _observe_attempt(required, attempt, records, paths, row):
+def _observe_attempt(required, attempt, records, paths, row, bindings):
     candidate = _slot_from_process(attempt)
     checks = [(candidate, [], True)]
     for source in required["sources"]:
@@ -392,7 +467,13 @@ def _observe_attempt(required, attempt, records, paths, row):
         status = records.get(key, {}).get("status", "missing")
         if key in paths:
             try:
-                if not _valid_recording_scope(paths[key], records[key], required, attempt, wanted, native=native):
+                if native:
+                    if not _valid_recording_scope(paths[key], records[key], required, attempt, wanted):
+                        status = "unfulfilled"
+                elif candidate in paths:
+                    owner = (records[candidate]["run_id"], attempt.get("execution_id"))
+                    status = _side_scope_status(paths[key], records[key], owner, wanted, bindings)
+                else:
                     status = "unfulfilled"
             except _ERROR:
                 status = "damaged"
@@ -405,7 +486,42 @@ def _observe_attempt(required, attempt, records, paths, row):
     return valid
 
 
-def _scope_coverage(required, collected, deselected, matching, records, paths, workers, global_issue, stop):
+def _verified_condition_skip(required, attempt, conditions, records, paths, workers):
+    worker = workers.get((attempt.get("worker"), attempt.get("generation")))
+    candidate = _slot_from_process(attempt)
+    if (worker is None or worker.get("state") != "finished" or candidate not in paths
+            or _slot_from_process(worker) != candidate):
+        return False
+
+    expected = set()
+    for report in attempt.get("reports", []):
+        if "skipped" not in (report.get("outcome"), report.get("initial_outcome")):
+            continue
+        phase = report.get("phase")
+        condition = _skip_condition(report.get("skip_condition"))
+        if (report.get("outcome") != "skipped" or report.get("initial_outcome") != "skipped"
+                or phase not in _PHASES or condition not in conditions):
+            return False
+        expected.add(_skip_condition_kind(phase, condition))
+    if not expected:
+        return False
+
+    path, source = paths[candidate], records[candidate]
+    try:
+        if not _valid_recording_scope(path, source, required, attempt, ()):
+            return False
+        with _source_reader(path) as reader:
+            actual = {kind for (kind,) in reader.execute(
+                "SELECT kind FROM events WHERE run_id=? AND execution_id=? AND source_id='pytest' "
+                "AND family='lifecycle' AND component='pytest' AND witness_class='test_reported'",
+                (source["run_id"], attempt["execution_id"]),
+            )}
+            return expected <= actual
+    except _ERROR:
+        return False
+
+
+def _scope_coverage(required, collected, deselected, matching, records, paths, workers, global_issue, stop, bindings):
     row = _requirement_row(required, global_issue)
     if global_issue:
         return row
@@ -434,12 +550,18 @@ def _scope_coverage(required, collected, deselected, matching, records, paths, w
 
     pending = set()
     skipped = 0
+    blanket_skip = "skipped" in required["allow_na"]
+    conditions = {rule["condition"] for rule in required["allow_na"] if type(rule) is dict}
     physical_ids = set()
     execution_ids = set()
     for attempt in matching:
         native = _native_outcomes(attempt)
         if attempt.get("state") == "skipped" or any(outcome == "skipped" for _, outcome in native):
             skipped += 1
+            if not blanket_skip and conditions and not _verified_condition_skip(
+                required, attempt, conditions, records, paths, workers,
+            ):
+                pending.add("unverified_skip_condition")
             continue
         if not _complete_trace(attempt):
             pending.add("incomplete_attempt")
@@ -456,13 +578,13 @@ def _scope_coverage(required, collected, deselected, matching, records, paths, w
             continue
         physical_ids.add(attempt_id)
         execution_ids.add(execution)
-        if _observe_attempt(required, attempt, records, paths, row):
+        if _observe_attempt(required, attempt, records, paths, row, bindings):
             row["attempts"].append(attempt_id)
         else:
             pending.add("source_unfulfilled")
     if skipped == len(matching):
-        row["reasons"].append("skipped")
-        if "skipped" in required["allow_na"]:
+        row["reasons"].extend(["skipped", *sorted(pending)])
+        if blanket_skip or (conditions and not pending):
             row["status"] = "na"
         return row
     if len(row["attempts"]) < required["min_attempts"]:
@@ -509,7 +631,7 @@ def _coverage(start, final, directory, receipt_paths):
     global_issue = None
     if final["collection_status"] not in {"reconciled", "complete"}:
         global_issue = "collection_unavailable"
-    elif final["attribution"] not in {"supported", "verified"}:
+    elif final["attribution"] not in {"supported", "verified", "partial"}:
         global_issue = "assignment_unavailable"
     elif (start.get("collection_status") in {"reconciled", "complete"}
           and (start["collection"] != final["collection"] or start["deselected"] != final["deselected"])):
@@ -537,13 +659,17 @@ def _coverage(start, final, directory, receipt_paths):
     for source, parent, late in _receipt_sources(receipt_paths, start["manifest_id"], allowed_late, issues):
         candidates[_source_key(source)].append((source, parent, late))
     records, paths = _source_status(expected, candidates)
+    bindings = _binding_owners(attempts, records, paths)
     results = []
     for required in inventory["required"]:
         key = _identity_key(required)
         rows = collected[key]
         matching = cases.get(rows[0].get("slot"), []) if rows else []
+        scope_issue = global_issue
+        if scope_issue is None and final["attribution"] == "partial" and rows and not matching:
+            scope_issue = "assignment_unavailable"
         results.append(_scope_coverage(required, rows, deselected[key], matching, records, paths,
-                                       workers, global_issue, final.get("stop_reason")))
+                                       workers, scope_issue, final.get("stop_reason"), bindings))
 
     unhealthy_worker = any(item.get("state") != "finished" for item in final_workers)
     all_sources = all(value["status"] == "available" for value in records.values())

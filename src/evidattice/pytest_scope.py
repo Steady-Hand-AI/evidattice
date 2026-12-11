@@ -1,26 +1,41 @@
 """Opt-in behavior capture for pytest 9.2.
 
-Use ``-p evidattice.pytest_scope --evidattice-recording PATH`` for a
-single portable SQLite file. Supply ``--evidattice-inventory required.json``
-to write ``PATH.start.json`` and ``PATH.final.json``. With xdist 3.8 local
+Use ``-p evidattice.pytest_scope --evidattice-recording=PATH`` for a
+single portable SQLite file. Supply ``--evidattice-inventory=required.json``
+to write ``PATH.start.json`` and ``PATH.final.json``. The joined inventory
+option preserves pytest's detected test root when the inventory lives
+outside the suite. With xdist 3.8 local
 workers, use ``-n N --dist load`` with both options. PATH is then a
 manifest anchor and each process owns a separate SQLite recording beside
-it. Unsupported schedulers and transports leave assignments or sources
-unknown. Native rerunfailures 16.7 reports retain both the original and
-published outcomes.
+it. For an unfamiliar scheduler, the controller attributes worker reports
+that agree with reconciled collection and leaves unverified dispatches
+unknown. Unsupported transports leave sources unknown. Native
+rerunfailures 16.7 reports retain both the original and published outcomes.
 
 Inventory schema 1 contains ``required`` entries with ``scenario``,
 ``version``, ``variant`` (approved labels by axis), ``min_attempts``,
 ``sources`` (slot, profile, optional source_id/kind observations), and
-``allow_na`` (applicable skipped or deselected exceptions). Slot "attempt"
-with profile "pytest" requires the recording of each qualifying attempt.
+``allow_na`` (applicable skipped or deselected exceptions). Entries
+``"skipped"`` and ``"deselected"`` are blanket permissions. To permit a
+specific skip, use ``{"outcome": "skipped", "condition": "maintenance"}``
+and wrap the corresponding native ``pytest.skip(reason)`` call in
+``with skip_condition("maintenance"):``. The label must be a safe
+identifier. The emitted skip and its portable attempt witness must
+agree on the label. Pytest still reports its reason natively and the
+reason is never captured. Slot "attempt" with profile "pytest" requires
+the recording of each qualifying attempt.
 Declare separately arriving slots in ``late_sources``. Reopen with
 ``reconcile_manifests(start_path, final_path, inventory_path=..., receipt_paths=...)``
 to recheck portable sources against the independent inventory. A receipt
 has ``schema: 1``, ``kind: "pytest-source-receipt"``, the start document's
 ``manifest_id``, and a ``sources`` array of descriptors produced by
-``snapshot_source(recording, slot=..., profile=...)``. Receipt recordings
-are siblings of the receipt file. A completed
+``snapshot_source(recording, slot=..., profile=...)``. For a side recording,
+call ``bind_source(recording, slot=..., execution_id=...)`` after closing
+the side file, while its owning attempt is still active. Use the returned
+descriptor in the receipt, which may arrive after the suite finishes.
+Keep the recording beside the receipt. This credits the exact source-local
+execution to its witnessed pytest attempt even if their scenario names
+differ. A completed
 controller document can report unknown evidence. A missing document or
 recording cannot establish coverage.
 
@@ -56,10 +71,16 @@ from uuid import uuid4
 import pytest
 
 from ._behavior_retention import BehaviorRetention
-from ._pytest_inventory import InventoryManifest, reconcile_manifests, snapshot_source
+from ._pytest_inventory import (
+    InventoryManifest, _SOURCE_BINDING, _skip_condition, _skip_condition_kind, _source_binding_id,
+    reconcile_manifests, snapshot_source,
+)
 from .behavior import BehaviorObservation, BehaviorRecorder, _EVENT_PHASE, _Scenario
 
-__all__ = ["bind_scope", "capture_scope", "current_scenario", "reconcile_manifests", "snapshot_source"]
+__all__ = [
+    "bind_scope", "bind_source", "capture_scope", "current_scenario", "reconcile_manifests",
+    "skip_condition", "snapshot_source",
+]
 _logger = logging.getLogger(__name__)
 _PHASES = ("setup", "call", "teardown")
 _OUTCOMES = ("passed", "failed", "skipped")
@@ -76,6 +97,8 @@ class _Lifetime:
     manager: AbstractContextManager[_Scenario]
     pid: int
     active: bool = True
+    source_slot: str | None = None
+    side_slots: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +124,33 @@ def current_scenario() -> _Scenario | None:
     return token.scope.scenario if token is not None else None
 
 
+def bind_source(path, *, slot: str, execution_id: str, profile: str = "pytest") -> dict | None:
+    """Witness a finalized side execution from its live, authorized owning attempt.
+
+    Return a descriptor for the receipt, or None when capture, authorization or
+    a verified recording is unavailable. The descriptor can be delivered later.
+    """
+    token = capture_scope()
+    if token is None or any(type(value) is not str for value in (slot, profile, execution_id)):
+        return None
+    scope = token.scope
+    slot = scope.source_slot if slot == "attempt" else slot
+    if (slot, profile) not in scope.side_slots:
+        return None
+    try:
+        source = snapshot_source(path, slot=slot, profile=profile, execution_id=execution_id)
+        if not scope.active:
+            return None
+        scope.scenario._record_source_event(
+            "pytest", "lifecycle", _SOURCE_BINDING, 1, "pytest", "declared", "test_reported",
+            BehaviorObservation(_source_binding_id(source, execution_id)), defer=False,
+        )
+    except _CAPTURE_ERRORS:
+        _logger.warning("Evidattice could not bind the pytest side recording.")
+        return None
+    return source
+
+
 @contextmanager
 def bind_scope(token: _Token | None) -> Iterator[None]:
     """Bind a token with its capture phase, then restore the previous context.
@@ -119,6 +169,20 @@ def bind_scope(token: _Token | None) -> Iterator[None]:
     finally:
         _EVENT_PHASE.reset(phase)
         _binding.reset(binding)
+
+
+@contextmanager
+def skip_condition(condition: str) -> Iterator[None]:
+    """Attach a safe inventory label to a native skip raised inside this block."""
+    condition = _skip_condition(condition)
+    if condition is None:
+        raise ValueError("pytest skip condition requires a safe label")
+    try:
+        yield
+    except pytest.skip.Exception as error:
+        previous = getattr(error, "_evidattice_skip_condition", condition)
+        error._evidattice_skip_condition = condition if previous == condition else None
+        raise
 
 
 def _with_phase(phase: str) -> AbstractContextManager[None]:
@@ -196,6 +260,13 @@ class _PytestCapture:
         self._source = worker or {
             "worker": "controller", "generation": 1, "source_slot": "controller", "profile": "pytest",
         }
+        inventory = manifest.inventory if manifest is not None else (worker or {}).get("inventory", {})
+        self._side_slots = {}
+        for required in inventory.get("required", []):
+            identity = (required["scenario"], required["version"], tuple(sorted(required["variant"].items())))
+            keys = {(self._source["source_slot"] if source["slot"] == "attempt" else source["slot"], source["profile"])
+                    for source in required["sources"]}
+            self._side_slots[identity] = frozenset(keys - {(self._source["source_slot"], self._source["profile"])})
         self._scopes: dict[_Lifetime, None] = {}
         self._closed = False
         self._item = None
@@ -380,6 +451,11 @@ class _PytestCapture:
         }
         _binding.set(None if scope is None else _Token(scope))
         if scope is not None:
+            if (basis != "local_identity" and not conditions.get("local_version")
+                    and "local_parameter_key" not in conditions):
+                comparison = (identity, version, tuple(sorted(conditions["parameters"].items())))
+                scope.source_slot = self._source["source_slot"]
+                scope.side_slots = self._side_slots.get(comparison, frozenset())
             self._native_event(scope.scenario, f"pytest.identity.{basis}")
 
     def _source_fields(self):
@@ -436,13 +512,19 @@ class _PytestCapture:
             return (yield)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
-    def pytest_runtest_makereport(self):
+    def pytest_runtest_makereport(self, call):
         report = yield
         if self._attempt is not None and report.when in _PHASES and report.outcome in _OUTCOMES:
             report.evidattice_attempt = {
                 "id": self._attempt["id"], "execution_id": self._attempt["execution_id"],
                 "initial_outcome": report.outcome,
             }
+            if report.skipped and not hasattr(report, "wasxfail") and call.excinfo is not None:
+                error = call.excinfo.value
+                if isinstance(error, pytest.skip.Exception):
+                    condition = _skip_condition(getattr(error, "_evidattice_skip_condition", None))
+                    if condition is not None:
+                        report.evidattice_attempt["skip_condition"] = condition
             self._attempt["reports"].append({
                 "phase": report.when, "initial_outcome": report.outcome, "outcome": None,
             })
@@ -462,6 +544,13 @@ class _PytestCapture:
         for phase in self._attempt["reports"]:
             if phase["phase"] == report.when and phase["outcome"] is None:
                 phase["outcome"] = report.outcome
+                if phase["initial_outcome"] == report.outcome == "skipped" and (
+                    condition := _skip_condition(attempt.get("skip_condition"))
+                ) is not None:
+                    phase["skip_condition"] = condition
+                    if self._test_scope is not None:
+                        with _with_phase(report.when):
+                            self._native_event(self._test_scope.scenario, _skip_condition_kind(report.when, condition))
                 if phase["initial_outcome"] != report.outcome and self._test_scope is not None:
                     with _with_phase(report.when):
                         self._native_event(self._test_scope.scenario, f"pytest.{report.when}.{report.outcome}")

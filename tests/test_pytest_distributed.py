@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from evidattice.pytest_scope import reconcile_manifests
+
 from tests.test_pytest_attempts import _inventory
 from tests.test_pytest_scope import _portable_read, _run_pytest, _source_hashes, _suite
 
@@ -148,9 +150,10 @@ def test_pytest_distributed_reopens_two_workers_and_limits_unsupported_assignmen
         assert {row["slot"] for row in final["attempts"]} == {"test:1", "test:2"}
         assert [row["status"] for row in requirements] == ["observed", "observed"]
     else:
-        assert final["attribution"] == "unsupported"
-        assert len(final["attempts"]) == 2 and all(row["slot"] is None for row in final["attempts"])
-        assert [row["status"] for row in requirements] == ["unknown", "unknown"]
+        assert final["attribution"] == "partial"
+        assert {row["slot"] for row in final["attempts"]} == {"test:1", "test:2"}
+        assert [row["status"] for row in requirements] == ["observed", "observed"]
+        assert final["coverage"]["status"] == "unknown"
 
 
 def test_pytest_distributed_interrupt_keeps_native_exit_and_unstarted_case(tmp_path):
@@ -198,6 +201,58 @@ def test_pytest_distributed_maxfail_keeps_native_stop_and_canceled_slots(tmp_pat
     assert off.returncode in {1, 2}
     assert final["stop_reason"] == "maxfail"
     assert any(row["scenario"] == "synthetic.unstarted" and row["state"] == "canceled" for row in final["slots"])
+
+
+@pytest.mark.parametrize("stop", ["maxfail", "interrupt"])
+def test_pytest_distributed_unfamiliar_scheduler_keeps_witnessed_work(tmp_path, stop):
+    directory = tmp_path / "suite"
+    first_action = (
+        'raise AssertionError("synthetic first call failure")'
+        if stop == "maxfail" else "os.kill(os.getpid(), signal.SIGINT)"
+    )
+    _suite(directory, {"test_cases.py": f'''
+        import os
+        import signal
+        import pytest
+
+        @pytest.mark.evidattice(scenario="synthetic.stop")
+        def test_first():
+            {first_action}
+
+        @pytest.mark.parametrize("index", range(5))
+        def test_unseen(index):
+            raise AssertionError("unseen test should not start")
+    '''}, _CONTROLLER_REPORTS)
+    inventory = _inventory(directory, "synthetic.stop")
+    off, native, _, final = _runs(
+        directory, inventory, "-n", "1", "--dist=loadscope", "--maxfail=1", "--max-worker-restart=0",
+    )
+    assert off.returncode == 2
+    assert len(final["slots"]) == 6
+    first, *unseen = final["slots"]
+    assert all(row["state"] == "unknown" and row["attempts"] == [] for row in unseen)
+
+    if stop == "maxfail":
+        assert ["test_cases.py::test_first", "call", "failed"] in native["phases"]
+        assert first["state"] == "completed"
+        attempt, = final["attempts"]
+        assert attempt["slot"] == "test:1"
+        assert first["attempts"] == [attempt["id"]]
+        source, = final["sources"]
+        with _portable_read(directory / source["path"], tmp_path / "failure-readback") as reader:
+            assert reader.execute("SELECT run_id FROM runs").fetchone() == (source["run_id"],)
+            assert reader.execute(
+                "SELECT execution_id FROM scenario_executions WHERE scenario_id = 'synthetic.stop'",
+            ).fetchall() == [(attempt["execution_id"],)]
+        coverage = reconcile_manifests(directory / "on.sqlite.start.json", directory / "on.sqlite.final.json",
+                                       inventory_path=inventory)
+        requirement, = coverage["requirements"]
+        assert requirement["status"] == "observed" and requirement["attempts"] == [attempt["id"]]
+        assert coverage["status"] == "unknown"
+    else:
+        assert all(phase != ["test_cases.py::test_first", "call", "failed"] for phase in native["phases"])
+        assert final["coverage"]["requirements"][0]["status"] == "unknown"
+    assert final["stop_reason"] == stop
 
 
 def test_pytest_distributed_native_rerun_reassigns_crashed_attempt(tmp_path):

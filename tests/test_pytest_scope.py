@@ -677,3 +677,53 @@ def test_pytest_scope_bound_token_restores_context_and_refuses_stale_use(tmp_pat
             ("test_tokens.py::test_first", "live-worker", 31, "call"),
             ("test_tokens.py::test_second", "next-test", 73, "call"),
         ]
+
+
+def test_external_inventory_preserves_native_node_ids_without_pytest_config(tmp_path):
+    from evidattice import pytest_scope
+
+    directory = tmp_path / "suite"
+    _suite(directory, {"test_external.py": '''
+        import pytest
+
+        @pytest.mark.evidattice(params={"number": "approved"})
+        @pytest.mark.parametrize("number", [pytest.param(4, id="synthetic-native-id")])
+        def test_original(number):
+            assert number == 4
+    '''}, '''
+        def pytest_runtest_logreport(report):
+            _reports.append([report.nodeid, report.when, report.outcome])
+    ''')
+    control = tmp_path / "control"
+    control.mkdir()
+    inventory = control / "required.json"
+    scenario = "test_external.py::test_original"
+    inventory.write_text(json.dumps({
+        "schema": 1, "required": [{"scenario": scenario, "variant": {"number": "approved"}}],
+    }), encoding="utf-8")
+    original = _source_hashes(directory)
+
+    off, native_off, off_recording = _run_pytest(directory, "off")
+    on, native_on, recording = _run_pytest(
+        directory, "on", build="synthetic-external-inventory",
+        options=(f"--evidattice-inventory={inventory}",),
+    )
+
+    assert not off_recording.exists()
+    assert off.returncode == on.returncode == 0
+    assert native_off == native_on == {
+        "exit": 0, "phases": [
+            [f"{scenario}[synthetic-native-id]", phase, "passed"] for phase in ("setup", "call", "teardown")
+        ],
+    }
+    assert _source_hashes(directory) == original
+    final = recording.with_suffix(".sqlite.final.json")
+    start = recording.with_suffix(".sqlite.start.json")
+    result = pytest_scope.reconcile_manifests(start, final, inventory_path=inventory)
+    requirement, = result["requirements"]
+    assert (requirement["scenario"], requirement["status"]) == (scenario, "observed")
+    assert b"synthetic-native-id" not in start.read_bytes() + final.read_bytes() + recording.read_bytes()
+    with _portable_read(recording, tmp_path / "copied") as db:
+        assert db.execute("SELECT scenario_id FROM scenario_executions").fetchall() == [(scenario,)]
+
+    assert "--evidattice-inventory=required.json" in pytest_scope.__doc__
