@@ -48,8 +48,11 @@ recording, then call ``bind_mcp_turn(path, authorization=authorization)``
 inside the same live attempt. Use a neutral basename with ASCII letters,
 digits, dots, underscores or hyphens, starting with a letter or digit.
 Choose a filename independent of the pytest item ID and parameter values.
-Names containing copied parameter text or IDs are declined without changing
-the recording. Reopen ``PATH.companion.json`` with
+The collector declines names containing copied parameter text or IDs,
+including text from string-valued enums. A one-character value or ID is
+checked as a filename component separated by dots, underscores or hyphens.
+A neutral word with an incidental character remains usable. The collector
+verifies the recorded bytes in place. Reopen ``PATH.companion.json`` with
 ``reconcile_companion(start_path, final_path, companion_path, inventory_path=...)``.
 The companion describes exact turn ownership. ``mcp_slots`` only authorizes
 capture. To require coverage, also put the concrete slot with ``profile: "mcp"``
@@ -91,7 +94,7 @@ import pytest
 
 from ._behavior_retention import BehaviorRetention
 from ._pytest_inventory import (
-    InventoryManifest, _MCP_TURN_BINDING, _SOURCE_BINDING, _mcp_attempt_binding_id, _mcp_file_name,
+    InventoryManifest, _MCP_TURN_BINDING, _SOURCE_BINDING, _mcp_file_name, _mcp_owner_binding_id,
     _skip_condition, _skip_condition_kind, _skipped_before_teardown, _source_binding_id,
     reconcile_companion, reconcile_manifests,
     snapshot_mcp_turn, snapshot_source,
@@ -123,16 +126,23 @@ class _Lifetime:
     side_slots: frozenset[tuple[str, str]] = frozenset()
     mcp_slots: frozenset[str] = frozenset()
     mcp_directory: Path | None = None
-    mcp_attempt_id: str | None = None
+    mcp_owner: _McpOwner | None = None
     mcp_private_parts: tuple[str, ...] = field(default=(), repr=False)
     mcp_lock: Lock = field(default_factory=Lock)
     mcp_turns: dict[_McpTurn, dict | None] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _McpOwner:
+    suite_run_id: str
+    logical_slot: str
+    attempt_id: str
+
+
 @dataclass(eq=False, frozen=True, slots=True)
 class _McpTurn:
     owner: _Lifetime
-    attempt_id: str
+    execution: _McpOwner
     slot: str
     path: Path
     file_id: tuple[int, int]
@@ -196,13 +206,19 @@ def _mcp_private_parts(item):
         return ()
     parts = list(callspec._idlist)
     for value in callspec.params.values():
-        if type(value) is str:
-            parts.append(value)
+        if issubclass(type(value), str):
+            parts.append(str.__str__(value))
         elif type(value) is bytes:
             parts.append(value.decode("ascii", errors="ignore"))
         elif type(value) in (bool, float) or (type(value) is int and value.bit_length() < 534):
             parts.append(str(value))
-    return tuple(part.casefold() for part in parts if part)
+    return tuple(part for part in parts if part)
+
+
+def _mcp_filename_has_private_part(name, private_parts):
+    folded = name.casefold()
+    components = set(re.split(r"[._-]", folded))
+    return any(part.casefold() in (components if len(part) == 1 else folded) for part in private_parts)
 
 
 @contextmanager
@@ -220,12 +236,12 @@ def authorize_mcp_turn(turn, *, slot: str) -> Iterator[tuple[_ScopeContext, _Mcp
                 name = _mcp_file_name(path.name)
                 path = path.parent.resolve(strict=True) / name
                 if (path.parent == scope.mcp_directory and not path.is_symlink()
-                        and not any(part in name.casefold() for part in scope.mcp_private_parts)):
+                        and not _mcp_filename_has_private_part(name, scope.mcp_private_parts)):
                     file_info = path.stat()
                     native = opened.scope
                     with scope.mcp_lock:
-                        if scope.active and scope.mcp_attempt_id is not None:
-                            authorization = _McpTurn(scope, scope.mcp_attempt_id, slot, path,
+                        if scope.active and scope.mcp_owner is not None:
+                            authorization = _McpTurn(scope, scope.mcp_owner, slot, path,
                                                      (file_info.st_dev, file_info.st_ino), native.run_id, native.turn_id)
                             scope.mcp_turns[authorization] = None
             except _CAPTURE_ERRORS:
@@ -262,9 +278,12 @@ def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = 
         with scope.mcp_lock:
             if not scope.active or scope.mcp_turns.get(authorization, False) is not None:
                 return None
+            owner = authorization.execution
+            binding = _mcp_owner_binding_id(source, suite_run_id=owner.suite_run_id,
+                                            logical_slot=owner.logical_slot, attempt_id=owner.attempt_id)
             scope.scenario._record_source_event(
                 "pytest", "lifecycle", _MCP_TURN_BINDING, 1, "pytest", "declared", "test_reported",
-                BehaviorObservation(_mcp_attempt_binding_id(source, authorization.attempt_id)), defer=False,
+                BehaviorObservation(binding), defer=False,
             )
             scope.mcp_turns[authorization] = source
     except (*_CAPTURE_ERRORS, TypeError):
@@ -379,6 +398,7 @@ class _PytestCapture:
         self._retention = recorder._retention if recorder is not None else BehaviorRetention()
         self._manifest = manifest
         self._worker = worker
+        self._suite_run_id = manifest.suite_run_id if manifest is not None else (worker or {}).get("suite_run_id")
         self._source = worker or {
             "worker": "controller", "generation": 1, "source_slot": "controller", "profile": "pytest",
         }
@@ -586,10 +606,11 @@ class _PytestCapture:
                 comparison = (identity, version, tuple(sorted(conditions["parameters"].items())))
                 scope.source_slot = self._source["source_slot"]
                 scope.side_slots = self._side_slots.get(comparison, frozenset())
-                if comparison in self._mcp_slots and self._attempt["slot"] is not None:
+                logical_slot = self._attempt["slot"]
+                if comparison in self._mcp_slots and logical_slot is not None and self._suite_run_id is not None:
                     scope.mcp_slots = self._mcp_slots[comparison]
                     scope.mcp_directory = self._path.parent
-                    scope.mcp_attempt_id = self._attempt["id"]
+                    scope.mcp_owner = _McpOwner(self._suite_run_id, logical_slot, self._attempt["id"])
                     scope.mcp_private_parts = _mcp_private_parts(self._item)
             self._native_event(scope.scenario, f"pytest.identity.{basis}")
 

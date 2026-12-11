@@ -148,6 +148,7 @@ class DistributedCapture:
         node.workerinput[_KEY] = {
             **worker.fields(), "path": str(worker.recording), "collection_path": str(worker.collection_path),
             "transport": worker.transport, "inventory": self._manifest.inventory,
+            "suite_run_id": self._manifest.suite_run_id,
         }
         if not worker.transport:
             self._issues.add("worker_transport_unsupported")

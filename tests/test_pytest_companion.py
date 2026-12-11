@@ -114,7 +114,7 @@ def echo(request):
     assert len(authorizations) == 1
     authorization = authorizations[0]
     live = capture_scope() is not None
-    if not suffix:
+    if not suffix and not _CONTROLS.get("neutral_filename"):
         assert (authorization is not None) == (live and slot == "legacy")
     assert asyncio.run(asyncio.wait_for(call("other-turn", "undeclared"), 10)) == "other-turn"
     assert authorizations[1] is None
@@ -134,7 +134,7 @@ def echo(request):
             assert bind_mcp_turn(previous_path, authorization=expired_authorization) is None
     assert bind_mcp_turn(path, authorization=authorizations[1]) is None
     valid = bind_mcp_turn(path, authorization=authorization)
-    if not suffix:
+    if not suffix and not _CONTROLS.get("neutral_filename"):
         assert bool(valid) == (live and slot == "legacy")
     replay = bind_mcp_turn(path, authorization=authorization)
     assert replay is None or replay == valid
@@ -325,8 +325,8 @@ def _required_primary(observation, *, authorize=True):
     }
 
 
-def _revision9_run(directory, primary, *, scheduler="serial", controls=None):
-    _suite(directory, {"test_mixed_sources.py": _ORDINARY_TESTS}, _HARNESS + _CONTROLLER_REPORTS)
+def _revision9_run(directory, primary, *, scheduler="serial", controls=None, test_source=_ORDINARY_TESTS):
+    _suite(directory, {"test_mixed_sources.py": test_source}, _HARNESS + _CONTROLLER_REPORTS)
     (directory / "pytest.ini").write_text("[pytest]\nmarkers =\n    evidattice: approved pytest identity\n")
     if controls:
         (directory / "revision9-controls.json").write_text(json.dumps(controls))
@@ -513,3 +513,185 @@ def test_pytest_companion_keeps_private_parameter_out_of_source_path(tmp_path):
     published_neighbor, = [row for row in published["mappings"] if row["owner"]["scenario"] == "mixed.neighbor"]
     reopened_neighbor, = [row for row in reopened["mappings"] if row["owner"]["scenario"] == "mixed.neighbor"]
     assert published_neighbor == reopened_neighbor
+
+
+_APPROVED_STRING_CASE = _ORDINARY_TESTS.replace('id="token=synthetic-private-param-token"', 'id="approved-case"')
+_APPROVED_ENUM_CASE = _APPROVED_STRING_CASE.replace('import pytest\n', '''from enum import StrEnum
+
+import pytest
+
+
+class Private(StrEnum):
+    COPY = "synthetic-private-param-token"
+''').replace('pytest.param("synthetic-private-param-token",', 'pytest.param(Private.COPY,')
+_ONE_CHARACTER_CASE = _APPROVED_STRING_CASE.replace('pytest.param("synthetic-private-param-token",', 'pytest.param("a",')
+_SAME_SCOPE_ITEMS = _ORDINARY_TESTS + '''
+
+@pytest.mark.evidattice(scenario="mixed.primary", version="08", params={"payload": "approved"})
+@pytest.mark.parametrize("payload", [pytest.param("synthetic-private-param-token", id="sibling-case")])
+def test_primary_sibling(echo, payload):
+    assert payload
+    assert echo("sibling") == "sibling"
+'''
+
+
+def _revision10_witness(directory, case, files, hashes, native, **results):
+    _, _, final, _ = files
+    assert _database_hashes(directory) == hashes
+    for source in _read(final)["sources"]:
+        assert hashes[source["path"]] == source["sha256"]
+    (directory / "revision10-witness.json").write_text(json.dumps({
+        "case": case, "scheduler": _read(final)["scheduler"], "native_report": native,
+        "original_body_source_hash": _hash(directory / "test_mixed_sources.py"),
+        "source_hashes_before": hashes, "source_hashes_after": _database_hashes(directory),
+        **results,
+    }, indent=2))
+
+
+def _graft(directory, case, document, companion, mappings):
+    final = directory / f"grafted-{case}.final.json"
+    final.write_text(json.dumps(document))
+    amended = directory / f"grafted-{case}.companion.json"
+    amended.write_text(json.dumps({**companion, "manifest_id": document["manifest_id"],
+                                   "start_sha256": document["start_sha256"], "final_sha256": _hash(final),
+                                   "mappings": mappings}))
+    return final, amended
+
+
+def test_pytest_companion_rejects_cross_suite_run_graft(tmp_path):
+    from evidattice.pytest_scope import reconcile_companion, reconcile_manifests
+
+    directory = tmp_path / "suite"
+    required = _required_primary(_MCP_REQUEST)
+    *files, native = _revision9_run(directory, required)
+    inventory, start, final, companion = files
+    *other, native_other = _revision9_run(directory / "alternate", required)
+    alternate_inventory, alternate_start, alternate_final, alternate_companion = other
+    first, second = _read(start), _read(alternate_start)
+    assert first["manifest_id"] != second["manifest_id"]
+    for key in ("build_id", "inventory_sha256", "collection"):
+        assert first[key] == second[key]
+    assert native == native_other
+    assert _hash(directory / "test_mixed_sources.py") == _hash(directory / "alternate/test_mixed_sources.py")
+    hashes = _database_hashes(directory)
+    alternate_hashes = _database_hashes(directory / "alternate")
+    published = _read(companion)
+    alternate_published = _read(alternate_companion)
+    assert len(published["mappings"]) == len(alternate_published["mappings"]) == 2
+    wrong_id = second["manifest_id"]
+    amended_final, amended_companion = _graft(
+        directory, "suite", {**_read(final), "manifest_id": wrong_id, "start_sha256": _hash(alternate_start)},
+        published, [{**row, "owner": {**row["owner"], "suite_run_id": wrong_id}} for row in published["mappings"]],
+    )
+    rejected = reconcile_companion(alternate_start, amended_final, amended_companion, inventory_path=inventory)
+    coverage = reconcile_manifests(alternate_start, amended_final, inventory_path=inventory)
+    reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
+    alternate_reopened = reconcile_companion(alternate_start, alternate_final, alternate_companion,
+                                            inventory_path=alternate_inventory)
+    assert reopened == published and alternate_reopened == alternate_published
+    assert _database_hashes(directory / "alternate") == alternate_hashes
+    _revision10_witness(directory, "suite-run", files, hashes, native, published=published, reopened=reopened,
+                        grafted=rejected, grafted_coverage=coverage, alternate_reopened=alternate_reopened,
+                        alternate_source_hashes=alternate_hashes)
+    assert rejected["mappings"] == [] and rejected["issues"]
+    neighbor_id = _owner_attempt(_read(final), "mixed.neighbor")
+    assert _requirements(coverage) == {"mixed.primary": ("unknown", []), "mixed.neighbor": ("observed", [neighbor_id])}
+
+
+def test_pytest_companion_rejects_equal_identity_slot_graft(tmp_path):
+    from evidattice.pytest_scope import reconcile_companion
+
+    directory = tmp_path / "suite"
+    *files, native = _revision9_run(directory, {**_PRIMARY, "mcp_slots": ["legacy"]}, test_source=_SAME_SCOPE_ITEMS)
+    inventory, start, final, companion = files
+    hashes = _database_hashes(directory)
+    manifest, published = _read(final), _read(companion)
+    indexed = {row["source"]["path"]: row for row in published["mappings"]}
+    primary = indexed["capture-on-primary.sqlite"]
+    sibling = indexed["capture-on-primary_sibling.sqlite"]
+    actual_slot = primary["owner"]["logical_execution_id"]
+    wrong_slot = sibling["owner"]["logical_execution_id"]
+    assert actual_slot != wrong_slot
+    for key in ("scenario", "version", "conditions"):
+        assert primary["owner"][key] == sibling["owner"][key]
+    amended_manifest = deepcopy(manifest)
+    attempt_id = primary["owner"]["attempt_id"]
+    next(row for row in amended_manifest["attempts"] if row["id"] == attempt_id)["slot"] = wrong_slot
+    old_ledger = next(row for row in amended_manifest["slots"] if row["slot"] == actual_slot)
+    old_ledger["attempts"].remove(attempt_id)
+    old_ledger["state"] = "never_started"
+    next(row for row in amended_manifest["slots"] if row["slot"] == wrong_slot)["attempts"].append(attempt_id)
+    amended_final, amended_companion = _graft(directory, "slot", amended_manifest, published, [
+        {**row, "owner": {**row["owner"], "logical_execution_id": wrong_slot}} if row == primary else row
+        for row in published["mappings"]
+    ])
+    rejected = reconcile_companion(start, amended_final, amended_companion, inventory_path=inventory)
+    reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
+    assert reopened == published
+    _revision10_witness(directory, "logical-slot", files, hashes, native, published=published, reopened=reopened,
+                        grafted=rejected, actual_slot=actual_slot, grafted_slot=wrong_slot, attempt_id=attempt_id)
+    assert rejected["mappings"] == [row for row in published["mappings"] if row != primary] and rejected["issues"]
+
+
+def test_pytest_companion_preserves_neutral_filename_for_single_character(tmp_path):
+    from evidattice.pytest_scope import reconcile_companion, reconcile_manifests
+
+    directory = tmp_path / "suite"
+    *files, native = _revision9_run(directory, _required_primary(_MCP_REQUEST),
+                                    controls={"neutral_filename": True, "retry_primary": True},
+                                    test_source=_ONE_CHARACTER_CASE)
+    inventory, start, final, companion = files
+    hashes = _database_hashes(directory)
+    manifest, published = _read(final), _read(companion)
+    primary_slot, = [entry["slot"] for entry in manifest["collection"] if entry["scenario"] == "mixed.primary"]
+    attempts = [row for row in manifest["attempts"] if row["slot"] == primary_slot]
+    assert [row["state"] for row in attempts] == ["rerun", "completed"]
+    observed_files = [_read(directory / f"capture-on-primary-{i}.observation.json") for i in (1, 2)]
+    assert [observation["file"] for observation in observed_files] == ["capture-on-primary-1.sqlite", "capture-on-primary-2.sqlite"]
+    reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
+    coverage = reconcile_manifests(start, final, inventory_path=inventory)
+    assert reopened == published and coverage == manifest["coverage"]
+    _revision10_witness(directory, "neutral-filename", files, hashes, native, published=published, reopened=reopened,
+                        coverage=coverage, attempt_ids=[row["id"] for row in attempts])
+    assert coverage["status"] == "observed"
+    assert _requirements(coverage) == {
+        "mixed.primary": ("observed", [row["id"] for row in attempts]),
+        "mixed.neighbor": ("observed", [_owner_attempt(manifest, "mixed.neighbor")]),
+    }
+    mappings = {row["source"]["path"]: row["owner"]["attempt_id"] for row in reopened["mappings"]}
+    assert mappings == {**dict(zip((item["file"] for item in observed_files), (row["id"] for row in attempts), strict=True)),
+                        "capture-on-neighbor.sqlite": _owner_attempt(manifest, "mixed.neighbor")}
+
+
+def test_pytest_companion_rejects_copied_strenum_filename(tmp_path):
+    from evidattice.pytest_scope import reconcile_companion
+
+    directory = tmp_path / "suite"
+    primary = {**_PRIMARY, "mcp_slots": ["legacy"]}
+    *files, native = _revision9_run(directory, primary, controls={"private_filename": True},
+                                    test_source=_APPROVED_ENUM_CASE)
+    *ordinary, native_ordinary = _revision9_run(directory / "ordinary", primary, controls={"private_filename": True},
+                                               test_source=_APPROVED_STRING_CASE)
+    assert native == native_ordinary and any("[approved-case]" in row[0] for row in native["phases"])
+    inventory, start, final, companion = files
+    ordinary_inventory, ordinary_start, ordinary_final, ordinary_companion = ordinary
+    hashes = _database_hashes(directory)
+    ordinary_hashes = _database_hashes(directory / "ordinary")
+    raw_path = _read(directory / "capture-on-primary.observation.json")["file"]
+    ordinary_path = _read(directory / "ordinary/capture-on-primary.observation.json")["file"]
+    assert raw_path == ordinary_path and _PRIVATE_FILENAME in raw_path.encode()
+    assert raw_path in hashes and ordinary_path in ordinary_hashes
+    published = _read(companion)
+    reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
+    ordinary_reopened = reconcile_companion(ordinary_start, ordinary_final, ordinary_companion,
+                                           inventory_path=ordinary_inventory)
+    assert reopened == published and ordinary_reopened == _read(ordinary_companion)
+    assert _database_hashes(directory / "ordinary") == ordinary_hashes
+    assert _read(start)["collection"] == _read(ordinary_start)["collection"]
+    _revision10_witness(directory, "enum-filename", files, hashes, native, published=published, reopened=reopened,
+                        ordinary_reopened=ordinary_reopened, ordinary_source_hashes=ordinary_hashes)
+    assert all(_PRIVATE_FILENAME not in file.read_bytes() for file in (start, final, companion))
+    assert _PRIVATE_FILENAME not in json.dumps(reopened).encode()
+    assert _PRIVATE_FILENAME not in json.dumps(ordinary_reopened).encode()
+    assert {row["owner"]["scenario"] for row in reopened["mappings"]} == {"mixed.neighbor"}
+    assert {row["owner"]["scenario"] for row in ordinary_reopened["mappings"]} == {"mixed.neighbor"}

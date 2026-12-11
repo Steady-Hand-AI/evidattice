@@ -324,10 +324,12 @@ def _source_binding_id(source, execution_id):
     return sha256(_json_bytes([*identity, execution_id])).hexdigest()
 
 
-def _mcp_attempt_binding_id(source, attempt_id):
+def _mcp_owner_binding_id(source, *, suite_run_id, logical_slot, attempt_id):
     turn = _source_binding_id(source, source["turn_id"])
-    attempt = sha256(_json_bytes(["pytest-mcp-attempt-v1", turn, source["path"], _text(attempt_id)])).hexdigest()
-    return f"{turn}:{attempt}"
+    owner = sha256(_json_bytes([
+        "pytest-mcp-owner-v2", turn, source["path"], _text(suite_run_id), _label(logical_slot), _text(attempt_id),
+    ])).hexdigest()
+    return f"{turn}:{owner}"
 
 
 def _slot_from_process(process):
@@ -922,7 +924,7 @@ def _companion_claims(start, final, directory):
     bindings = _binding_owners([*attempts, *final_workers], records, paths, kind=_MCP_TURN_BINDING)
     by_turn = defaultdict(set)
     for binding, owners in bindings.items():
-        # An older source-only witness can reveal a conflict but cannot prove the attempt label.
+        # A legacy witness can reveal a conflict but cannot establish the full execution owner.
         by_turn[binding.partition(":")[0]].update((scope, binding) for scope in owners)
     issues, mappings, conflicts = set(), {}, set()
     for attempt in attempts:
@@ -973,7 +975,10 @@ def _companion_claims(start, final, directory):
                     continue
                 if {(slot, scope) for slot, scope, _ in witnesses} != {(source["slot"], expected_scope)}:
                     raise ValueError("MCP companion does not have a unique authorized owner")
-                expected_binding = _mcp_attempt_binding_id(source, owner["attempt_id"])
+                expected_binding = _mcp_owner_binding_id(
+                    source, suite_run_id=owner["suite_run_id"], logical_slot=owner["logical_execution_id"],
+                    attempt_id=owner["attempt_id"],
+                )
                 if (source["slot"], expected_scope, expected_binding) not in witnesses:
                     issues.add("companion_attempt_unverified")
                     continue
@@ -1096,6 +1101,10 @@ class InventoryManifest:
                         "scheduler": _label(scheduler), "inventory_sha256": sha256(_json_bytes(self.inventory)).hexdigest()}
         self._start = None
         self._start_sha = None
+
+    @property
+    def suite_run_id(self):
+        return self._common["manifest_id"]
 
     @property
     def started(self):
