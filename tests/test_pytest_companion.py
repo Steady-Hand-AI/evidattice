@@ -72,6 +72,8 @@ def echo(request):
         if isinstance(copied, Enum):
             copied = copied.value
         suffix = f"--{copied}"
+    elif mode == "primary" and _CONTROLS.get("private_filename_id"):
+        suffix = f"--{request.node.callspec.id}"
     path = Path(f"{_STEM}-{key}{suffix}.sqlite").resolve()
     slot = _CONTROLS.get("primary_slot", "legacy") if mode == "primary" else "legacy"
     rec = Recorder(path, capture="metadata", coverage={"producers": {
@@ -714,3 +716,82 @@ def test_pytest_companion_rejects_copied_strenum_filename(tmp_path):
     assert _PRIVATE_FILENAME not in json.dumps(ordinary_reopened).encode()
     assert {row["owner"]["scenario"] for row in reopened["mappings"]} == {"mixed.neighbor"}
     assert {row["owner"]["scenario"] for row in ordinary_reopened["mappings"]} == {"mixed.neighbor"}
+
+
+@pytest.mark.parametrize("scheduler", ["serial", "load"])
+def test_pytest_companion_distinguishes_fixed_and_copied_filename_parts(tmp_path, scheduler):
+    from evidattice.pytest_scope import reconcile_companion, reconcile_manifests
+
+    directory = tmp_path / "suite"
+    observations = {}
+    cases = (
+        ("neutral-value", directory, "im", "approved-case", {}),
+        ("neutral-id", directory / "neutral-id", "unrelated-value", "ql", {}),
+        ("copied-value", directory / "copied-value", "im", "approved-case", {"private_filename": True}),
+        ("copied-id", directory / "copied-id", "unrelated-value", "ql", {"private_filename_id": True}),
+    )
+    for case, location, value, native_id, options in cases:
+        test_source = _APPROVED_STRING_CASE.replace(
+            f'"{_PRIVATE_FILENAME.decode()}", id="approved-case"', f'{value!r}, id={native_id!r}',
+        )
+        *files, native = _revision9_run(
+            location, _required_primary(_MCP_REQUEST), scheduler=scheduler,
+            controls={"neutral_filename": True, "retry_primary": True, **options}, test_source=test_source,
+        )
+        inventory, start, final, companion = files
+        hashes = _database_hashes(location)
+        manifest, published = map(_read, (final, companion))
+        primary_slot, = [row["slot"] for row in manifest["collection"] if row["scenario"] == "mixed.primary"]
+        attempts = [row for row in manifest["attempts"] if row["slot"] == primary_slot]
+        assert [row["state"] for row in attempts] == ["rerun", "completed"]
+        native_primary = [row[1:] for row in native["phases"] if row[0].endswith(f"::test_primary[{native_id}]")]
+        assert native_primary == [
+            ["call", "passed"], ["call", "passed"], ["setup", "passed"], ["setup", "passed"],
+            ["teardown", "passed"], ["teardown", "rerun"],
+        ]
+        filenames = [_read(location / f"capture-on-primary-{i}.observation.json")["file"] for i in (1, 2)]
+        reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
+        coverage = reconcile_manifests(start, final, inventory_path=inventory)
+        assert reopened == published and coverage == manifest["coverage"]
+        assert _database_hashes(location) == hashes
+        for row in reopened["mappings"]:
+            source, owner = row["source"], row["owner"]
+            attempt, = [item for item in manifest["attempts"] if item["id"] == owner["attempt_id"]]
+            assert owner["suite_run_id"] == _read(start)["manifest_id"]
+            assert owner["logical_execution_id"] == attempt["slot"]
+            assert source["sha256"] == hashes[source["path"]]
+        observations[case] = {
+            "native_report": native, "original_body_source_hash": _hash(location / "test_mixed_sources.py"),
+            "source_hashes_before": hashes, "source_hashes_after": _database_hashes(location),
+            "published": published, "reopened": reopened, "coverage": coverage,
+            "attempt_ids": [row["id"] for row in attempts], "neighbor_id": _owner_attempt(manifest, "mixed.neighbor"),
+            "filenames": filenames,
+        }
+
+    (directory / "revision11-witness.json").write_text(json.dumps({
+        "scheduler": scheduler, "cases": observations,
+    }, indent=2))
+    for kind, copied_part in (("value", "im"), ("id", "ql")):
+        neutral, copied = (observations[f"{prefix}-{kind}"] for prefix in ("neutral", "copied"))
+        assert neutral["native_report"] == copied["native_report"]
+        assert neutral["filenames"] == ["capture-on-primary-1.sqlite", "capture-on-primary-2.sqlite"]
+        assert copied["filenames"] == [f"capture-on-primary-{i}--{copied_part}.sqlite" for i in (1, 2)]
+        assert _requirements(copied["coverage"]) == {
+            "mixed.primary": ("unknown", []), "mixed.neighbor": ("observed", [copied["neighbor_id"]]),
+        }
+        assert [(row["source"]["path"], row["owner"]["attempt_id"]) for row in copied["reopened"]["mappings"]] == [
+            ("capture-on-neighbor.sqlite", copied["neighbor_id"]),
+        ]
+        for name in copied["filenames"]:
+            assert name in copied["source_hashes_before"]
+            for document in ("capture-on.sqlite.start.json", "capture-on.sqlite.final.json",
+                             "capture-on.sqlite.companion.json"):
+                assert name.encode() not in (directory / f"copied-{kind}" / document).read_bytes()
+        assert neutral["coverage"]["status"] == "observed"
+        assert _requirements(neutral["coverage"]) == {
+            "mixed.primary": ("observed", neutral["attempt_ids"]),
+            "mixed.neighbor": ("observed", [neutral["neighbor_id"]]),
+        }
+        credited = {row["source"]["path"]: row["owner"]["attempt_id"] for row in neutral["reopened"]["mappings"]}
+        assert credited == {**dict(zip(neutral["filenames"], neutral["attempt_ids"], strict=True)),
+                            "capture-on-neighbor.sqlite": neutral["neighbor_id"]}

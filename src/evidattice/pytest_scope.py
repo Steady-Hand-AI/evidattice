@@ -48,11 +48,12 @@ recording, then call ``bind_mcp_turn(path, authorization=authorization)``
 inside the same live attempt. Use a neutral basename with ASCII letters,
 digits, dots, underscores or hyphens, starting with a letter or digit.
 Choose a filename independent of the pytest item ID and parameter values.
-The collector declines names containing copied parameter text or IDs,
-including text from string-valued enums. A one-character value or ID is
-checked as a filename component separated by dots, underscores or hyphens.
-A neutral word with an incidental character remains usable. The collector
-verifies the recorded bytes in place. Reopen ``PATH.companion.json`` with
+The collector checks native parameter text and IDs case-insensitively,
+including underlying text from string-valued enums. It declines copied
+text that occupies whole filename components separated by dots, underscores
+or hyphens. Incidental text within a component remains usable anywhere in
+the basename, including the extension. The collector verifies the recorded
+bytes in place. Reopen ``PATH.companion.json`` with
 ``reconcile_companion(start_path, final_path, companion_path, inventory_path=...)``.
 The companion describes exact turn ownership. ``mcp_slots`` only authorizes
 capture. To require coverage, also put the concrete slot with ``profile: "mcp"``
@@ -223,8 +224,20 @@ def _mcp_private_parts(item):
 
 def _mcp_filename_has_private_part(name, private_parts):
     folded = name.casefold()
-    components = set(re.split(r"[._-]", folded))
-    return any(part.casefold() in (components if len(part) == 1 else folded) for part in private_parts)
+    separators = "._-"
+    for part in private_parts:
+        private = part.casefold()
+        if not private.strip(separators):
+            continue
+        start = folded.find(private)
+        while start >= 0:
+            end = start + len(private)
+            starts_component = start == 0 or folded[start - 1] in separators or private[0] in separators
+            ends_component = end == len(folded) or folded[end] in separators or private[-1] in separators
+            if starts_component and ends_component:
+                return True
+            start = folded.find(private, start + 1)
+    return False
 
 
 @contextmanager
