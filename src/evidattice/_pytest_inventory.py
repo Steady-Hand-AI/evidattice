@@ -27,6 +27,7 @@ _MCP_TURN_FIELDS = {"slot", "profile", "path", "size", "sha256", "run_id", "turn
 _RETENTION = BehaviorRetention()
 _SLOT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,159}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MCP_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
 _ERROR = (OSError, ValueError, sqlite3.Error)
 _ATTEMPT_SOURCE = {"slot": "attempt", "profile": "pytest", "observations": []}
 _EXCEPTIONS = {"skipped", "deselected"}
@@ -265,12 +266,19 @@ def snapshot_source(path, *, slot, profile="pytest", run_id=None, execution_id=N
     return source
 
 
+def _mcp_file_name(value):
+    name = _file_name(value)
+    if _MCP_FILE_NAME.fullmatch(name) is None:
+        raise ValueError("MCP companions require a neutral portable filename")
+    return name
+
+
 def snapshot_mcp_turn(path, *, slot, run_id, turn_id):
     """Describe an exact turn in a finalized schema 6 recording read-only."""
     from ._inspect_common import InspectionError, verify_schema
 
     path = Path(path)
-    name = _file_name(path.name)
+    name = _mcp_file_name(path.name)
     slot, run_id, turn_id = _label(slot), _text(run_id), _text(turn_id)
     if slot == "attempt":
         raise ValueError("MCP companions require a concrete source slot")
@@ -307,13 +315,19 @@ def _mcp_turn_descriptor(value):
     if profile != "mcp" or slot == "attempt":
         raise ValueError("unsupported MCP companion source")
     name, size, digest, run_id, _ = _reference(source)
-    return {"slot": slot, "profile": profile, "path": name, "size": size,
+    return {"slot": slot, "profile": profile, "path": _mcp_file_name(name), "size": size,
             "sha256": digest, "run_id": run_id, "turn_id": _text(source["turn_id"])}
 
 
 def _source_binding_id(source, execution_id):
     identity = [source[key] for key in ("slot", "profile", "sha256", "size", "run_id")]
     return sha256(_json_bytes([*identity, execution_id])).hexdigest()
+
+
+def _mcp_attempt_binding_id(source, attempt_id):
+    turn = _source_binding_id(source, source["turn_id"])
+    attempt = sha256(_json_bytes(["pytest-mcp-attempt-v1", turn, source["path"], _text(attempt_id)])).hexdigest()
+    return f"{turn}:{attempt}"
 
 
 def _slot_from_process(process):
@@ -530,17 +544,44 @@ def _requirement_row(requirement, state):
     return row
 
 
-def _observe_attempt(required, attempt, records, paths, row, bindings):
+def _mcp_source_status(sources, directory, observations):
+    wanted = {(item["source_id"], item["kind"]) for item in observations}
+    status = "missing"
+    for source in sources:
+        path = directory / source["path"]
+        try:
+            actual = set()
+            with _source_reader(path) as reader:
+                if wanted:
+                    actual = set(reader.execute(
+                        "SELECT source_id, kind FROM observed_events WHERE run_id=? AND turn_id=?",
+                        (source["run_id"], source["turn_id"]),
+                    ))
+            if _file_fingerprint(path) != (source["size"], source["sha256"]):
+                raise ValueError("MCP recording changed during observation readback")
+        except _ERROR:
+            status = "damaged"
+            continue
+        if wanted <= actual:
+            return "available"
+        status = "unfulfilled"
+    return status
+
+
+def _observe_attempt(required, attempt, records, paths, row, bindings, mcp_turns, directory):
     candidate = _slot_from_process(attempt)
     checks = [(candidate, [], True)]
     for source in required["sources"]:
         slot, profile = _source_key(source)
-        key = (candidate[0], profile) if candidate and slot == "attempt" else (slot, profile)
+        key = (candidate[0], profile) if candidate and slot == "attempt" and profile != "mcp" else (slot, profile)
         checks.append((key, source["observations"], key == candidate))
     valid = True
     for key, wanted, native in checks:
         status = records.get(key, {}).get("status", "missing")
-        if key in paths:
+        if key is not None and key[1] == "mcp":
+            turns = mcp_turns.get((attempt["id"], attempt["execution_id"], key[0]), ())
+            status = _mcp_source_status(turns, directory, wanted)
+        elif key in paths:
             try:
                 if native:
                     if not _valid_recording_scope(paths[key], records[key], required, attempt, wanted):
@@ -596,7 +637,8 @@ def _verified_condition_skip(required, attempt, conditions, records, paths, work
         return False
 
 
-def _scope_coverage(required, collected, deselected, matching, records, paths, workers, global_issue, stop, bindings):
+def _scope_coverage(required, collected, deselected, matching, records, paths, workers, global_issue, stop, bindings,
+                    mcp_turns, directory):
     row = _requirement_row(required, global_issue)
     if global_issue:
         return row
@@ -654,7 +696,7 @@ def _scope_coverage(required, collected, deselected, matching, records, paths, w
             continue
         physical_ids.add(attempt_id)
         execution_ids.add(execution)
-        if _observe_attempt(required, attempt, records, paths, row, bindings):
+        if _observe_attempt(required, attempt, records, paths, row, bindings, mcp_turns, directory):
             row["attempts"].append(attempt_id)
         else:
             pending.add("source_unfulfilled")
@@ -676,11 +718,17 @@ def _unavailable(inventory, reason):
             "requirements": [_requirement_row(required, reason) for required in inventory["required"]]}
 
 
-def _coverage(start, final, directory, receipt_paths):
+def _coverage(start, final, directory, receipt_paths, *, companion_mappings=None):
     inventory = start["inventory"]
     attempts, sources = _array(final["attempts"]), _array(final["sources"])
     expected_workers, final_workers = _array(start["expected_workers"]), _array(final["workers"])
-    expected = _expected_sources(inventory, expected_workers, final_workers, attempts, sources)
+    mcp_requirements = {
+        _identity_key(required): {source["slot"] for source in required["sources"]
+                                  if source["profile"] == "mcp" and source["slot"] != "attempt"}
+        for required in inventory["required"]
+    }
+    mcp_keys = {(slot, "mcp") for slots in mcp_requirements.values() for slot in slots}
+    expected = _expected_sources(inventory, expected_workers, final_workers, attempts, sources) - mcp_keys
     issues = set(_array(final["issues"]))
     workers = {}
     duplicate_workers = set()
@@ -726,7 +774,7 @@ def _coverage(start, final, directory, receipt_paths):
                 owner = _slot_from_process(attempt)
                 if owner:
                     expected.update((owner[0], source["profile"]) for source in required["sources"]
-                                    if source["slot"] == "attempt")
+                                    if source["slot"] == "attempt" and source["profile"] != "mcp")
 
     candidates = defaultdict(list)
     for source in sources:
@@ -736,6 +784,16 @@ def _coverage(start, final, directory, receipt_paths):
         candidates[_source_key(source)].append((source, parent, late))
     records, paths = _source_status(expected, candidates)
     bindings = _binding_owners(attempts, records, paths)
+    if mcp_keys and companion_mappings is None and any(entry.get("mcp_slots") for entry in inventory["required"]):
+        companion_mappings, _ = _companion_claims(start, final, directory)
+    mcp_turns = defaultdict(list)
+    available_mcp_slots = set()
+    for mapping in companion_mappings or ():
+        owner, source = mapping["owner"], mapping["source"]
+        identity = _identity_key({**owner, "variant": owner["conditions"]["parameters"]})
+        if source["slot"] in mcp_requirements.get(identity, ()):
+            mcp_turns[owner["attempt_id"], owner["execution_id"], source["slot"]].append(source)
+            available_mcp_slots.add(source["slot"])
     results = []
     for required in inventory["required"]:
         key = _identity_key(required)
@@ -745,7 +803,8 @@ def _coverage(start, final, directory, receipt_paths):
         if scope_issue is None and final["attribution"] == "partial" and rows and not matching:
             scope_issue = "assignment_unavailable"
         results.append(_scope_coverage(required, rows, deselected[key], matching, records, paths,
-                                       workers, scope_issue, final.get("stop_reason"), bindings))
+                                       workers, scope_issue, final.get("stop_reason"), bindings,
+                                       mcp_turns, directory))
 
     unhealthy_worker = any(item.get("state") != "finished" for item in final_workers)
     all_sources = all(value["status"] == "available" for value in records.values())
@@ -753,7 +812,13 @@ def _coverage(start, final, directory, receipt_paths):
     if final.get("session_exit") not in {0, 1} or type(final.get("session_exit")) is not int:
         issues.add("session_did_not_complete")
     status = "observed" if not global_issue and not issues and not unhealthy_worker and all_scopes and all_sources else "unknown"
-    return {"status": status, "sources": list(records.values()), "requirements": results, "issues": sorted(issues)}
+    # A concrete MCP slot can refer to different turns across attempts. Its
+    # coverage is decided by the owning scope, including any allowed exception.
+    sources = [*records.values(), *(
+        {"slot": slot, "profile": profile, "status": "available" if slot in available_mcp_slots else "missing"}
+        for slot, profile in sorted(mcp_keys)
+    )]
+    return {"status": status, "sources": sources, "requirements": results, "issues": sorted(issues)}
 
 
 def _valid_manifest(value, kind):
@@ -855,6 +920,10 @@ def _companion_claims(start, final, directory):
         candidates[_source_key(source)].append((source, directory, False))
     records, paths = _source_status(candidates, candidates)
     bindings = _binding_owners([*attempts, *final_workers], records, paths, kind=_MCP_TURN_BINDING)
+    by_turn = defaultdict(set)
+    for binding, owners in bindings.items():
+        # An older source-only witness can reveal a conflict but cannot prove the attempt label.
+        by_turn[binding.partition(":")[0]].update((scope, binding) for scope in owners)
     issues, mappings, conflicts = set(), {}, set()
     for attempt in attempts:
         claims = attempt.get("mcp_turns", [])
@@ -893,15 +962,21 @@ def _companion_claims(start, final, directory):
                 if source != verified:
                     raise ValueError("MCP companion source fingerprint does not match")
                 witnesses = {
-                    (slot, scope) for slot in declared
-                    for scope in bindings.get(_source_binding_id({**source, "slot": slot}, source["turn_id"]), ())
+                    (slot, scope, binding) for slot in declared
+                    for scope, binding in by_turn.get(
+                        _source_binding_id({**source, "slot": slot}, source["turn_id"]), (),
+                    )
                 }
-                expected = (source["slot"], (owner["behavior_run_id"], owner["execution_id"]))
+                expected_scope = (owner["behavior_run_id"], owner["execution_id"])
                 if len(witnesses) > 1:
                     issues.add("companion_ownership_conflict")
                     continue
-                if witnesses != {expected}:
+                if {(slot, scope) for slot, scope, _ in witnesses} != {(source["slot"], expected_scope)}:
                     raise ValueError("MCP companion does not have a unique authorized owner")
+                expected_binding = _mcp_attempt_binding_id(source, owner["attempt_id"])
+                if (source["slot"], expected_scope, expected_binding) not in witnesses:
+                    issues.add("companion_attempt_unverified")
+                    continue
             except _ERROR:
                 issues.add("companion_claim_unverified")
                 continue
@@ -927,8 +1002,8 @@ def _companion_claims(start, final, directory):
     return admitted, issues
 
 
-def _companion_value(start, final, start_sha, final_sha, directory):
-    mappings, issues = _companion_claims(start, final, directory)
+def _companion_value(start, final, start_sha, final_sha, directory, *, claims=None):
+    mappings, issues = _companion_claims(start, final, directory) if claims is None else claims
     return {"schema": _SCHEMA, "kind": _COMPANION, "manifest_id": final["manifest_id"],
             "build_id": final["build_id"], "start_sha256": start_sha, "final_sha256": final_sha,
             "mappings": mappings, "issues": sorted(issues)}
@@ -1040,11 +1115,16 @@ class InventoryManifest:
                  "sources": sources, "session_exit": session_exit, "collection_status": collection_status,
                  "attribution": attribution, "issues": list(issues), "stop_reason": stop_reason,
                  "slots": _slots_ledger(collection, deselected, attempts, attribution, stop_reason)}
+        claims = None
         if self._start is None:
             value["coverage"] = _unavailable(self.inventory, "start_manifest_unavailable")
         else:
-            value["coverage"] = _coverage(self._start, value, self.final_path.parent, receipt_paths)
+            directory = self.final_path.parent
+            if self._has_companion:
+                claims = _companion_claims(self._start, value, directory)
+            mappings = claims[0] if claims is not None else ()
+            value["coverage"] = _coverage(self._start, value, directory, receipt_paths, companion_mappings=mappings)
         final_sha = atomic_json(self.final_path, value)
-        if self._has_companion and self._start is not None:
-            companion = _companion_value(self._start, value, self._start_sha, final_sha, self.final_path.parent)
+        if claims is not None:
+            companion = _companion_value(self._start, value, self._start_sha, final_sha, directory, claims=claims)
             atomic_json(self.companion_path, companion)

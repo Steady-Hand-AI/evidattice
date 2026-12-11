@@ -45,10 +45,16 @@ required case's optional ``mcp_slots``. In the fixture or harness, use
 ``with authorize_mcp_turn(recorder.turn(...), slot=...) as (turn, authorization)``
 around the existing native turn. Close the legacy file beside the pytest
 recording, then call ``bind_mcp_turn(path, authorization=authorization)``
-inside the same live attempt. Reopen ``PATH.companion.json`` with
+inside the same live attempt. Use a neutral basename with ASCII letters,
+digits, dots, underscores or hyphens, starting with a letter or digit.
+Choose a filename independent of the pytest item ID and parameter values.
+Names containing copied parameter text or IDs are declined without changing
+the recording. Reopen ``PATH.companion.json`` with
 ``reconcile_companion(start_path, final_path, companion_path, inventory_path=...)``.
-The companion describes exact turn ownership. Its slots are independent of
-behavioral coverage requirements. Authorization works in serial and on
+The companion describes exact turn ownership. ``mcp_slots`` only authorizes
+capture. To require coverage, also put the concrete slot with ``profile: "mcp"``
+in the same case's ``sources``. Optional ``source_id`` and ``kind`` observations
+must all occur in a single authorized turn. Authorization works in serial and on
 supported local pytest-xdist workers. The native turn runs with capture off.
 
 Capture points use ``current_scenario()`` and the ordinary BehaviorRecorder
@@ -85,8 +91,9 @@ import pytest
 
 from ._behavior_retention import BehaviorRetention
 from ._pytest_inventory import (
-    InventoryManifest, _MCP_TURN_BINDING, _SOURCE_BINDING, _skip_condition, _skip_condition_kind,
-    _skipped_before_teardown, _source_binding_id, reconcile_companion, reconcile_manifests,
+    InventoryManifest, _MCP_TURN_BINDING, _SOURCE_BINDING, _mcp_attempt_binding_id, _mcp_file_name,
+    _skip_condition, _skip_condition_kind, _skipped_before_teardown, _source_binding_id,
+    reconcile_companion, reconcile_manifests,
     snapshot_mcp_turn, snapshot_source,
 )
 from ._recorder import _ScopeContext
@@ -116,6 +123,8 @@ class _Lifetime:
     side_slots: frozenset[tuple[str, str]] = frozenset()
     mcp_slots: frozenset[str] = frozenset()
     mcp_directory: Path | None = None
+    mcp_attempt_id: str | None = None
+    mcp_private_parts: tuple[str, ...] = field(default=(), repr=False)
     mcp_lock: Lock = field(default_factory=Lock)
     mcp_turns: dict[_McpTurn, dict | None] = field(default_factory=dict)
 
@@ -123,6 +132,7 @@ class _Lifetime:
 @dataclass(eq=False, frozen=True, slots=True)
 class _McpTurn:
     owner: _Lifetime
+    attempt_id: str
     slot: str
     path: Path
     file_id: tuple[int, int]
@@ -180,6 +190,21 @@ def bind_source(path, *, slot: str, execution_id: str, profile: str = "pytest") 
     return source
 
 
+def _mcp_private_parts(item):
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return ()
+    parts = list(callspec._idlist)
+    for value in callspec.params.values():
+        if type(value) is str:
+            parts.append(value)
+        elif type(value) is bytes:
+            parts.append(value.decode("ascii", errors="ignore"))
+        elif type(value) in (bool, float) or (type(value) is int and value.bit_length() < 534):
+            parts.append(str(value))
+    return tuple(part.casefold() for part in parts if part)
+
+
 @contextmanager
 def authorize_mcp_turn(turn, *, slot: str) -> Iterator[tuple[_ScopeContext, _McpTurn | None]]:
     """Enter a native Recorder.turn() and authorize its new turn for the live test."""
@@ -192,14 +217,16 @@ def authorize_mcp_turn(turn, *, slot: str) -> Iterator[tuple[_ScopeContext, _Mcp
             scope = token.scope
             try:
                 path = opened.recorder._path
-                path = path.parent.resolve(strict=True) / path.name
-                if path.parent == scope.mcp_directory and not path.is_symlink():
+                name = _mcp_file_name(path.name)
+                path = path.parent.resolve(strict=True) / name
+                if (path.parent == scope.mcp_directory and not path.is_symlink()
+                        and not any(part in name.casefold() for part in scope.mcp_private_parts)):
                     file_info = path.stat()
                     native = opened.scope
                     with scope.mcp_lock:
-                        if scope.active:
-                            authorization = _McpTurn(scope, slot, path, (file_info.st_dev, file_info.st_ino),
-                                                     native.run_id, native.turn_id)
+                        if scope.active and scope.mcp_attempt_id is not None:
+                            authorization = _McpTurn(scope, scope.mcp_attempt_id, slot, path,
+                                                     (file_info.st_dev, file_info.st_ino), native.run_id, native.turn_id)
                             scope.mcp_turns[authorization] = None
             except _CAPTURE_ERRORS:
                 _logger.warning("Evidattice could not authorize the pytest MCP turn.")
@@ -237,7 +264,7 @@ def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = 
                 return None
             scope.scenario._record_source_event(
                 "pytest", "lifecycle", _MCP_TURN_BINDING, 1, "pytest", "declared", "test_reported",
-                BehaviorObservation(_source_binding_id(source, authorization.turn_id)), defer=False,
+                BehaviorObservation(_mcp_attempt_binding_id(source, authorization.attempt_id)), defer=False,
             )
             scope.mcp_turns[authorization] = source
     except (*_CAPTURE_ERRORS, TypeError):
@@ -398,6 +425,7 @@ class _PytestCapture:
             if not scope.active:
                 return
             scope.active = False
+            scope.mcp_private_parts = ()
         del self._scopes[scope]
         try:
             scope.manager.__exit__(None, None, None)
@@ -561,6 +589,8 @@ class _PytestCapture:
                 if comparison in self._mcp_slots and self._attempt["slot"] is not None:
                     scope.mcp_slots = self._mcp_slots[comparison]
                     scope.mcp_directory = self._path.parent
+                    scope.mcp_attempt_id = self._attempt["id"]
+                    scope.mcp_private_parts = _mcp_private_parts(self._item)
             self._native_event(scope.scenario, f"pytest.identity.{basis}")
 
     def _source_fields(self):
