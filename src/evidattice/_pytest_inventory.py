@@ -20,7 +20,10 @@ _MAX_JSON = 16 * 1024 * 1024
 _START = "pytest-start"
 _FINAL = "pytest-final"
 _RECEIPT = "pytest-source-receipt"
+_COMPANION = "pytest-companion"
 _SOURCE_BINDING = "pytest.source.bound"
+_MCP_TURN_BINDING = "pytest.mcp.turn.bound"
+_MCP_TURN_FIELDS = {"slot", "profile", "path", "size", "sha256", "run_id", "turn_id"}
 _RETENTION = BehaviorRetention()
 _SLOT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,159}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -163,7 +166,8 @@ def _norm_inventory(value):
     requirements = []
     identities = set()
     for entry in _array(value["required"]):
-        _object(entry, {"scenario", "version", "variant", "min_attempts", "sources", "allow_na"}, {"scenario"})
+        _object(entry, {"scenario", "version", "variant", "min_attempts", "sources", "allow_na", "mcp_slots"},
+                {"scenario"})
         identity = _identity(entry)
         key = _identity_key(identity)
         if key in identities:
@@ -175,8 +179,14 @@ def _norm_inventory(value):
         sources = [_required_source(item) for item in _array(entry.get("sources", [_ATTEMPT_SOURCE]))]
         if len({_source_key(item) for item in sources}) != len(sources):
             raise ValueError("duplicate required source slot")
-        requirements.append({**identity, "min_attempts": minimum, "sources": sources,
-                             "allow_na": _na_rules(entry.get("allow_na", []))})
+        required = {**identity, "min_attempts": minimum, "sources": sources,
+                    "allow_na": _na_rules(entry.get("allow_na", []))}
+        mcp_slots = [_label(slot) for slot in _array(entry.get("mcp_slots", []))]
+        if "attempt" in mcp_slots or len(set(mcp_slots)) != len(mcp_slots):
+            raise ValueError("MCP companions require distinct concrete source slots")
+        if mcp_slots:
+            required["mcp_slots"] = sorted(mcp_slots)
+        requirements.append(required)
 
     late = []
     for value in _array(value.get("late_sources", [])):
@@ -253,6 +263,52 @@ def snapshot_source(path, *, slot, profile="pytest", run_id=None, execution_id=N
     if execution_id is not None:
         source["execution_id"] = execution_id
     return source
+
+
+def snapshot_mcp_turn(path, *, slot, run_id, turn_id):
+    """Describe an exact turn in a finalized schema 6 recording read-only."""
+    from ._inspect_common import InspectionError, verify_schema
+
+    path = Path(path)
+    name = _file_name(path.name)
+    slot, run_id, turn_id = _label(slot), _text(run_id), _text(turn_id)
+    if slot == "attempt":
+        raise ValueError("MCP companions require a concrete source slot")
+    with _source_reader(path) as reader:
+        size, digest = _file_fingerprint(path)
+        reader.row_factory = sqlite3.Row
+        try:
+            verify_schema(reader, lambda: None)
+        except InspectionError as error:
+            raise ValueError("unsupported MCP recording profile") from error
+        reader.row_factory = None
+        if reader.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("damaged MCP recording")
+        if reader.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError("invalid MCP recording relationships")
+        runs = reader.execute("SELECT run_id, close_state, ended_at FROM runs").fetchall()
+        if len(runs) != 1 or runs[0][:2] != (run_id, "clean") or runs[0][2] is None:
+            raise ValueError("MCP recording has no matching clean finalized run")
+        turns = reader.execute(
+            "SELECT 1 FROM turns WHERE run_id=? AND turn_id=? AND ended_at IS NOT NULL AND capture_state='complete'",
+            (run_id, turn_id),
+        ).fetchall()
+        if turns != [(1,)]:
+            raise ValueError("MCP recording has no matching finalized turn")
+    if _file_fingerprint(path) != (size, digest):
+        raise ValueError("MCP recording changed during readback")
+    return {"slot": slot, "profile": "mcp", "path": name, "size": size,
+            "sha256": digest, "run_id": run_id, "turn_id": turn_id}
+
+
+def _mcp_turn_descriptor(value):
+    source = _object(value, _MCP_TURN_FIELDS, _MCP_TURN_FIELDS)
+    slot, profile = _source_key(source)
+    if profile != "mcp" or slot == "attempt":
+        raise ValueError("unsupported MCP companion source")
+    name, size, digest, run_id, _ = _reference(source)
+    return {"slot": slot, "profile": profile, "path": name, "size": size,
+            "sha256": digest, "run_id": run_id, "turn_id": _text(source["turn_id"])}
 
 
 def _source_binding_id(source, execution_id):
@@ -432,7 +488,7 @@ def _recorded_events(reader, run_id, execution_id):
     ))
 
 
-def _binding_owners(attempts, records, paths):
+def _binding_owners(attempts, records, paths, *, kind=_SOURCE_BINDING):
     owners = defaultdict(set)
     for key in {_slot_from_process(attempt) for attempt in attempts} & paths.keys():
         run_id = records[key]["run_id"]
@@ -441,7 +497,7 @@ def _binding_owners(attempts, records, paths):
                 for binding, execution in reader.execute(
                     "SELECT source_event_id, execution_id FROM events WHERE run_id=? AND source_id='pytest' "
                     "AND family='lifecycle' AND kind=? AND provenance='declared' AND witness_class='test_reported'",
-                    (run_id, _SOURCE_BINDING),
+                    (run_id, kind),
                 ):
                     owners[binding].add((run_id, execution))
         except _ERROR:
@@ -742,6 +798,190 @@ def reconcile_manifests(start_path, final_path, *, inventory_path=None, receipt_
         return _unavailable(inventory, "final_manifest_unavailable")
 
 
+def _mcp_turn_key(source):
+    return source["sha256"], source["run_id"], source["turn_id"]
+
+
+def _companion_execution(attempt, identity, source, path, manifest):
+    execution_id = _text(attempt["execution_id"])
+    with _source_reader(path) as reader:
+        rows = reader.execute(
+            "SELECT r.project_id, r.suite_id, r.build_id, e.scenario_id, e.scenario_version, e.conditions_json "
+            "FROM scenario_executions AS e JOIN runs AS r ON r.run_id=e.run_id "
+            "WHERE e.run_id=? AND e.execution_id=? AND e.ended_at IS NOT NULL",
+            (source["run_id"], execution_id),
+        ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("MCP companion owner has no finalized execution")
+    project, suite, build, scenario, version, conditions_json = rows[0]
+    conditions = {"scope": "test", "parameters": identity["variant"]}
+    if (scenario != identity["scenario"] or version != identity["version"] or build != manifest["build_id"]
+            or json.loads(conditions_json) != conditions):
+        raise ValueError("MCP companion execution identity does not match")
+    return {
+        "project_id": _text(project), "suite_id": _text(suite), "suite_run_id": manifest["manifest_id"],
+        "logical_execution_id": _label(attempt["slot"]), "attempt_id": _text(attempt["id"]),
+        "execution_id": execution_id, "behavior_run_id": source["run_id"], "behavior_source_slot": source["slot"],
+        "scenario": scenario, "version": version, "conditions": conditions,
+    }
+
+
+def _companion_claims(start, final, directory):
+    """Rebuild mappings from controller assignment and the two portable files."""
+    if (final.get("collection_status") not in {"reconciled", "complete"}
+            or final.get("attribution") not in {"verified", "supported", "partial"}
+            or (start.get("collection_status") in {"reconciled", "complete"}
+                and start["collection"] != final["collection"])):
+        return [], {"companion_assignment_unavailable"}
+    slots = {_identity_key(entry): set(entry.get("mcp_slots", ())) for entry in start["inventory"]["required"]}
+    declared = set().union(*slots.values())
+    collection = defaultdict(list)
+    for entry in _array(final["collection"]):
+        collection[entry["slot"]].append(entry)
+    expected_workers = defaultdict(list)
+    for worker in _array(start["expected_workers"]):
+        expected_workers[worker.get("worker")].append(worker)
+    final_workers = _array(final["workers"])
+    workers = defaultdict(list)
+    for worker in final_workers:
+        workers[worker.get("worker"), worker.get("generation")].append(worker)
+    attempts = _array(final["attempts"])
+    attempt_ids, executions = defaultdict(int), defaultdict(int)
+    for attempt in attempts:
+        attempt_ids[attempt.get("id")] += 1
+        executions[_slot_from_process(attempt), attempt.get("execution_id")] += 1
+    candidates = defaultdict(list)
+    for source in _array(final["sources"]):
+        candidates[_source_key(source)].append((source, directory, False))
+    records, paths = _source_status(candidates, candidates)
+    bindings = _binding_owners([*attempts, *final_workers], records, paths, kind=_MCP_TURN_BINDING)
+    issues, mappings, conflicts = set(), {}, set()
+    for attempt in attempts:
+        claims = attempt.get("mcp_turns", [])
+        if claims == []:
+            continue
+        try:
+            claim_list = _array(claims)
+            entries = collection[attempt.get("slot")]
+            process = _slot_from_process(attempt)
+            worker_id, generation = attempt["worker"], attempt["generation"]
+            worker_list = workers[worker_id, generation]
+            expected = expected_workers[worker_id]
+            if (len(entries) != 1 or len(worker_list) != 1 or worker_list[0].get("state") != "finished"
+                    or _slot_from_process(worker_list[0]) != process or process not in paths
+                    or attempt_ids[attempt.get("id")] != 1 or executions[process, attempt.get("execution_id")] != 1
+                    or attempt.get("state") not in (_FINISHED_ATTEMPTS | {"skipped"})):
+                raise ValueError("MCP companion attempt is unavailable or ambiguous")
+            worker = worker_list[0]
+            if (type(generation) is not int or len(expected) != 1
+                    or type(expected[0].get("generation")) is not int or generation < expected[0]["generation"]
+                    or (generation == expected[0]["generation"] and process != _slot_from_process(expected[0]))
+                    or (worker.get("path") is not None and worker["path"] != records[process]["path"])):
+                raise ValueError("MCP companion attempt worker is unsupported")
+            identity = _identity(entries[0])
+            owner = _companion_execution(attempt, identity, records[process], paths[process], final)
+        except (*_ERROR, KeyError, TypeError):
+            issues.add("companion_owner_unavailable")
+            continue
+        for claim in claim_list:
+            try:
+                source = _mcp_turn_descriptor(claim)
+                if source["slot"] not in slots.get(_identity_key(identity), ()):
+                    raise ValueError("MCP companion source slot is undeclared")
+                verified = snapshot_mcp_turn(directory / source["path"], slot=source["slot"],
+                                             run_id=source["run_id"], turn_id=source["turn_id"])
+                if source != verified:
+                    raise ValueError("MCP companion source fingerprint does not match")
+                witnesses = {
+                    (slot, scope) for slot in declared
+                    for scope in bindings.get(_source_binding_id({**source, "slot": slot}, source["turn_id"]), ())
+                }
+                expected = (source["slot"], (owner["behavior_run_id"], owner["execution_id"]))
+                if len(witnesses) > 1:
+                    issues.add("companion_ownership_conflict")
+                    continue
+                if witnesses != {expected}:
+                    raise ValueError("MCP companion does not have a unique authorized owner")
+            except _ERROR:
+                issues.add("companion_claim_unverified")
+                continue
+            key = _mcp_turn_key(source)
+            mapping = {"source": source, "owner": owner}
+            if key in mappings and mappings[key] != mapping:
+                conflicts.add(key)
+            mappings[key] = mapping
+    if conflicts:
+        issues.add("companion_ownership_conflict")
+    unchanged = set()
+    for process, path in paths.items():
+        source = records[process]
+        try:
+            if _file_fingerprint(path) == (source["size"], source["sha256"]):
+                unchanged.add(source["run_id"])
+        except OSError:
+            continue
+    admitted = [mappings[key] for key in sorted(mappings.keys() - conflicts)
+                if mappings[key]["owner"]["behavior_run_id"] in unchanged]
+    if len(admitted) < len(mappings) - len(conflicts):
+        issues.add("companion_owner_unavailable")
+    return admitted, issues
+
+
+def _companion_value(start, final, start_sha, final_sha, directory):
+    mappings, issues = _companion_claims(start, final, directory)
+    return {"schema": _SCHEMA, "kind": _COMPANION, "manifest_id": final["manifest_id"],
+            "build_id": final["build_id"], "start_sha256": start_sha, "final_sha256": final_sha,
+            "mappings": mappings, "issues": sorted(issues)}
+
+
+def reconcile_companion(start_path, final_path, companion_path, *, inventory_path=None):
+    """Return locally verified MCP turn mappings and reasons for rejected evidence.
+
+    Bring the schema 6 and schema 7 files beside the controller manifests.
+    Invalid, missing or conflicting evidence cannot establish an owner.
+    """
+    try:
+        start, start_sha = _read_json(start_path)
+        final, final_sha = _read_json(final_path)
+        companion, _ = _read_json(companion_path)
+        _valid_manifest(start, _START)
+        _valid_manifest(final, _FINAL)
+        _valid_manifest(companion, _COMPANION)
+        inventory = _norm_inventory(start["inventory"])
+        inventory_sha = sha256(_json_bytes(inventory)).hexdigest()
+        if (not any(entry.get("mcp_slots") for entry in inventory["required"])
+                or final.get("complete") is not True or final["manifest_id"] != start["manifest_id"]
+                or final.get("start_sha256") != start_sha or final.get("build_id") != start.get("build_id")
+                or inventory_sha != final.get("inventory_sha256") or inventory_sha != start.get("inventory_sha256")
+                or (inventory_path is not None and _norm_inventory(_read_json(inventory_path)[0]) != inventory)):
+            raise ValueError("MCP companion does not match the controller manifests")
+        start["inventory"] = inventory
+        verified = _companion_value(start, final, start_sha, final_sha, Path(final_path).parent)
+        fields = verified.keys() - {"mappings", "issues"}
+        if any(companion.get(key) != verified[key] for key in fields):
+            raise ValueError("MCP companion does not match the controller manifests")
+        supplied = _array(companion.get("mappings"))
+    except (*_ERROR, AttributeError, KeyError, TypeError, RecursionError):
+        return {"mappings": [], "issues": ["companion_unavailable"]}
+
+    expected = {_mcp_turn_key(mapping["source"]): mapping for mapping in verified["mappings"]}
+    admitted = {}
+    issues = set(verified["issues"])
+    for mapping in supplied:
+        try:
+            key = _mcp_turn_key(_mcp_turn_descriptor(mapping["source"]))
+            if mapping != expected.get(key):
+                raise ValueError("MCP companion mapping is unsupported")
+            if key in admitted:
+                issues.add("duplicate_companion_mapping")
+            admitted[key] = expected[key]
+        except (KeyError, TypeError, ValueError):
+            issues.add("companion_mapping_unverified")
+    if expected.keys() - admitted.keys():
+        issues.add("companion_mapping_missing")
+    return {**verified, "mappings": [admitted[key] for key in sorted(admitted)], "issues": sorted(issues)}
+
+
 def _slots_ledger(collection, deselected, attempts, attribution, stop):
     by_slot = defaultdict(list)
     for attempt in attempts:
@@ -771,9 +1011,12 @@ class InventoryManifest:
     def __init__(self, inventory_path, base_path, *, build_id, scheduler):
         self.start_path = Path(f"{base_path}.start.json")
         self.final_path = Path(f"{base_path}.final.json")
-        if self.start_path.exists() or self.final_path.exists():
-            raise FileExistsError("pytest manifest output already exists")
+        self.companion_path = Path(f"{base_path}.companion.json")
         self.inventory = _norm_inventory(_read_json(inventory_path)[0])
+        self._has_companion = any(entry.get("mcp_slots") for entry in self.inventory["required"])
+        if (self.start_path.exists() or self.final_path.exists()
+                or (self._has_companion and self.companion_path.exists())):
+            raise FileExistsError("pytest manifest output already exists")
         self._common = {"schema": _SCHEMA, "manifest_id": uuid4().hex, "build_id": _text(build_id),
                         "scheduler": _label(scheduler), "inventory_sha256": sha256(_json_bytes(self.inventory)).hexdigest()}
         self._start = None
@@ -801,4 +1044,7 @@ class InventoryManifest:
             value["coverage"] = _unavailable(self.inventory, "start_manifest_unavailable")
         else:
             value["coverage"] = _coverage(self._start, value, self.final_path.parent, receipt_paths)
-        atomic_json(self.final_path, value)
+        final_sha = atomic_json(self.final_path, value)
+        if self._has_companion and self._start is not None:
+            companion = _companion_value(self._start, value, self._start_sha, final_sha, self.final_path.parent)
+            atomic_json(self.companion_path, companion)

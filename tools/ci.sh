@@ -88,6 +88,7 @@ else
         tests/test_tool_roundtrip.py tests/test_openai_mcp_example.py
         tests/test_easy_sdk.py tests/test_proxy_sdk.py
         tests/test_mcp_client.py tests/test_mcp_inspection.py tests/test_openai_chat.py
+        tests/test_pytest_companion.py
         tests/test_inspection_checks.py tests/test_inspection_commands.py
         tests/test_inspection_content.py tests/test_inspection_inputs.py
         tests/test_inspection_navigation.py tests/test_inspection_slice.py

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from ._pytest_inventory import _skip_condition, _skipped_before_teardown, atomic_json
+from ._pytest_inventory import _mcp_turn_descriptor, _skip_condition, _skipped_before_teardown, atomic_json
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -281,6 +281,19 @@ class DistributedCapture:
                 "initial_outcome": _outcome(report.get("initial_outcome")),
             })
         attempt["reports"] = merged + list(received.values())
+        turns = evidence.get("mcp_turns")
+        if turns is not None and worker.transport and worker.state == "finished" and slot is not None:
+            if type(turns) is list:
+                accepted = []
+                for turn in turns:
+                    try:
+                        accepted.append(_mcp_turn_descriptor(turn))
+                    except ValueError:
+                        self._issues.add("worker_attempt_metadata_invalid")
+                if accepted:
+                    attempt["mcp_turns"] = accepted
+            else:
+                self._issues.add("worker_attempt_metadata_invalid")
         state = evidence.get("state")
         if attempt["state"] in {"started", "completed"} and type(state) is str and state in _STATES:
             attempt["state"] = state

@@ -40,6 +40,17 @@ differ. A completed
 controller document can report unknown evidence. A missing document or
 recording cannot establish coverage.
 
+For a legacy MCP companion, list the authorized slot strings in the
+required case's optional ``mcp_slots``. In the fixture or harness, use
+``with authorize_mcp_turn(recorder.turn(...), slot=...) as (turn, authorization)``
+around the existing native turn. Close the legacy file beside the pytest
+recording, then call ``bind_mcp_turn(path, authorization=authorization)``
+inside the same live attempt. Reopen ``PATH.companion.json`` with
+``reconcile_companion(start_path, final_path, companion_path, inventory_path=...)``.
+The companion describes exact turn ownership. Its slots are independent of
+behavioral coverage requirements. Authorization works in serial and on
+supported local pytest-xdist workers. The native turn runs with capture off.
+
 Capture points use ``current_scenario()`` and the ordinary BehaviorRecorder
 scenario API. Capture a live token before dispatch and use ``bind_scope(token)``
 inside the destination. Submit each thread via a new
@@ -61,26 +72,29 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 from uuid import uuid4
 
 import pytest
 
 from ._behavior_retention import BehaviorRetention
 from ._pytest_inventory import (
-    InventoryManifest, _SOURCE_BINDING, _skip_condition, _skip_condition_kind, _skipped_before_teardown,
-    _source_binding_id, reconcile_manifests, snapshot_source,
+    InventoryManifest, _MCP_TURN_BINDING, _SOURCE_BINDING, _skip_condition, _skip_condition_kind,
+    _skipped_before_teardown, _source_binding_id, reconcile_companion, reconcile_manifests,
+    snapshot_mcp_turn, snapshot_source,
 )
+from ._recorder import _ScopeContext
 from .behavior import BehaviorObservation, BehaviorRecorder, _EVENT_PHASE, _Scenario
 
 __all__ = [
-    "bind_scope", "bind_source", "capture_scope", "current_scenario", "reconcile_manifests",
-    "skip_condition", "snapshot_source",
+    "authorize_mcp_turn", "bind_mcp_turn", "bind_scope", "bind_source", "capture_scope",
+    "current_scenario", "reconcile_companion", "reconcile_manifests", "skip_condition", "snapshot_source",
 ]
 _logger = logging.getLogger(__name__)
 _PHASES = ("setup", "call", "teardown")
@@ -100,6 +114,20 @@ class _Lifetime:
     active: bool = True
     source_slot: str | None = None
     side_slots: frozenset[tuple[str, str]] = frozenset()
+    mcp_slots: frozenset[str] = frozenset()
+    mcp_directory: Path | None = None
+    mcp_lock: Lock = field(default_factory=Lock)
+    mcp_turns: dict[_McpTurn, dict | None] = field(default_factory=dict)
+
+
+@dataclass(eq=False, frozen=True, slots=True)
+class _McpTurn:
+    owner: _Lifetime
+    slot: str
+    path: Path
+    file_id: tuple[int, int]
+    run_id: str
+    turn_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +178,72 @@ def bind_source(path, *, slot: str, execution_id: str, profile: str = "pytest") 
         _logger.warning("Evidattice could not bind the pytest side recording.")
         return None
     return source
+
+
+@contextmanager
+def authorize_mcp_turn(turn, *, slot: str) -> Iterator[tuple[_ScopeContext, _McpTurn | None]]:
+    """Enter a native Recorder.turn() and authorize its new turn for the live test."""
+    token = capture_scope()
+    with turn as opened:
+        authorization = None
+        if (token is not None and type(slot) is str and slot in token.scope.mcp_slots
+                and type(opened) is _ScopeContext and opened.kind == "turn"
+                and opened.receipt.status == "accepted"):
+            scope = token.scope
+            try:
+                path = opened.recorder._path
+                path = path.parent.resolve(strict=True) / path.name
+                if path.parent == scope.mcp_directory and not path.is_symlink():
+                    file_info = path.stat()
+                    native = opened.scope
+                    with scope.mcp_lock:
+                        if scope.active:
+                            authorization = _McpTurn(scope, slot, path, (file_info.st_dev, file_info.st_ino),
+                                                     native.run_id, native.turn_id)
+                            scope.mcp_turns[authorization] = None
+            except _CAPTURE_ERRORS:
+                _logger.warning("Evidattice could not authorize the pytest MCP turn.")
+        yield opened, authorization
+
+
+def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = None,
+                  turn_id: str | None = None) -> dict | None:
+    """Witness a finalized turn from its original live pytest attempt, once."""
+    token = capture_scope()
+    if token is None or type(authorization) is not _McpTurn or authorization.owner is not token.scope:
+        return None
+    if ((run_id is not None and (type(run_id) is not str or run_id != authorization.run_id))
+            or (turn_id is not None and (type(turn_id) is not str or turn_id != authorization.turn_id))):
+        return None
+    scope = token.scope
+    with scope.mcp_lock:
+        if not scope.active or scope.mcp_turns.get(authorization, False) is not None:
+            return None
+    try:
+        path = Path(path)
+        path = path.parent.resolve(strict=True) / path.name
+        if path != authorization.path:
+            return None
+        before = path.stat(follow_symlinks=False)
+        if (before.st_dev, before.st_ino) != authorization.file_id:
+            return None
+        source = snapshot_mcp_turn(path, slot=authorization.slot, run_id=authorization.run_id,
+                                   turn_id=authorization.turn_id)
+        after = path.stat(follow_symlinks=False)
+        if not os.path.samestat(before, after):
+            return None
+        with scope.mcp_lock:
+            if not scope.active or scope.mcp_turns.get(authorization, False) is not None:
+                return None
+            scope.scenario._record_source_event(
+                "pytest", "lifecycle", _MCP_TURN_BINDING, 1, "pytest", "declared", "test_reported",
+                BehaviorObservation(_source_binding_id(source, authorization.turn_id)), defer=False,
+            )
+            scope.mcp_turns[authorization] = source
+    except (*_CAPTURE_ERRORS, TypeError):
+        _logger.warning("Evidattice could not bind the pytest MCP turn.")
+        return None
+    return source.copy()
 
 
 @contextmanager
@@ -263,11 +357,14 @@ class _PytestCapture:
         }
         inventory = manifest.inventory if manifest is not None else (worker or {}).get("inventory", {})
         self._side_slots = {}
+        self._mcp_slots = {}
         for required in inventory.get("required", []):
             identity = (required["scenario"], required["version"], tuple(sorted(required["variant"].items())))
             keys = {(self._source["source_slot"] if source["slot"] == "attempt" else source["slot"], source["profile"])
                     for source in required["sources"]}
             self._side_slots[identity] = frozenset(keys - {(self._source["source_slot"], self._source["profile"])})
+            if required.get("mcp_slots"):
+                self._mcp_slots[identity] = frozenset(required["mcp_slots"])
         self._scopes: dict[_Lifetime, None] = {}
         self._closed = False
         self._item = None
@@ -295,13 +392,17 @@ class _PytestCapture:
         return scope
 
     def _finish(self, scope: _Lifetime | None) -> None:
-        if scope is not None and scope.active:
+        if scope is None:
+            return
+        with scope.mcp_lock:
+            if not scope.active:
+                return
             scope.active = False
-            del self._scopes[scope]
-            try:
-                scope.manager.__exit__(None, None, None)
-            except _CAPTURE_ERRORS:
-                _logger.warning("Evidattice could not finish a pytest recording scope.")
+        del self._scopes[scope]
+        try:
+            scope.manager.__exit__(None, None, None)
+        except _CAPTURE_ERRORS:
+            _logger.warning("Evidattice could not finish a pytest recording scope.")
 
     def close(self) -> None:
         if self._closed:
@@ -457,12 +558,16 @@ class _PytestCapture:
                 comparison = (identity, version, tuple(sorted(conditions["parameters"].items())))
                 scope.source_slot = self._source["source_slot"]
                 scope.side_slots = self._side_slots.get(comparison, frozenset())
+                if comparison in self._mcp_slots and self._attempt["slot"] is not None:
+                    scope.mcp_slots = self._mcp_slots[comparison]
+                    scope.mcp_directory = self._path.parent
             self._native_event(scope.scenario, f"pytest.identity.{basis}")
 
     def _source_fields(self):
         return {key: self._source[key] for key in ("worker", "generation", "source_slot", "profile")}
 
     def _end_attempt(self):
+        self._finish(self._test_scope)
         if self._attempt is not None:
             reports = self._attempt["reports"]
             outcomes = {report["outcome"] for report in reports}
@@ -476,8 +581,12 @@ class _PytestCapture:
                 state = "interrupted"
             self._attempt["state"] = state
             if self._manifest is not None or self._worker is not None:
+                if self._test_scope is not None:
+                    turns = [source for source in self._test_scope.mcp_turns.values() if source is not None]
+                    self._test_scope.mcp_turns.clear()
+                    if turns:
+                        self._attempt["mcp_turns"] = turns
                 self._attempts.append(self._attempt)
-        self._finish(self._test_scope)
         self._attempt = None
         self._test_scope = None
 
