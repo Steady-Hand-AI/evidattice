@@ -201,6 +201,7 @@ tests/test_openai_mcp_example.py
 tests/test_proxy.py
 tests/test_proxy_sdk.py
 tests/test_pytest_attempts.py
+tests/test_pytest_companion.py
 tests/test_pytest_distributed.py
 tests/test_pytest_inventory.py
 tests/test_pytest_propagation.py
