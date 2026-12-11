@@ -574,7 +574,9 @@ def _scope_coverage(required, collected, deselected, matching, records, paths, w
     physical_ids = set()
     execution_ids = set()
     for attempt in matching:
-        if attempt.get("state") == "skipped" and _skipped_before_teardown(attempt.get("reports", [])):
+        # A teardown failure can schedule a retry after a native setup or call skip.
+        if (attempt.get("state") in {"skipped", "rerun"}
+                and _skipped_before_teardown(attempt.get("reports", []))):
             skipped += 1
             if not blanket_skip and conditions and not _verified_condition_skip(
                 required, attempt, conditions, records, paths, workers,

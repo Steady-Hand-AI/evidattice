@@ -544,3 +544,142 @@ def test_pytest_inventory_assesses_executed_call_with_teardown_skip(tmp_path, mo
         if key.endswith("-recorded") else ("completed", "unknown", [], "skipped", "na", "unknown")
         for key, row in findings.items()
     }
+
+
+@pytest.mark.parametrize("scheduler", ["serial", "load"])
+def test_pytest_inventory_counts_qualifying_calls_on_teardown_retry(tmp_path, scheduler):
+    from tests.test_pytest_distributed import _CONTROLLER_REPORTS
+    from tests.test_pytest_scope import _portable_read, _run_pytest, _source_hashes, _suite
+
+    directory = tmp_path / "suite"
+    _suite(directory, {"test_teardown_retry.py": """
+        import pytest
+
+        from evidattice.pytest_scope import skip_condition
+
+
+        @pytest.fixture
+        def retry(request):
+            execution = request.node.execution_count
+            yield execution
+            if execution == 1:
+                pytest.fail("synthetic native teardown failure")
+
+
+        @pytest.mark.evidattice(scenario="retry.two-skips")
+        def test_two_skips(retry):
+            pytest.skip("synthetic private skip reason")
+
+
+        @pytest.mark.evidattice(scenario="retry.replacement-only")
+        def test_replacement_only(retry):
+            if retry == 1:
+                pytest.skip("synthetic private skip reason")
+
+
+        @pytest.mark.evidattice(scenario="retry.two-calls")
+        def test_two_calls(retry):
+            assert retry in (1, 2)
+
+
+        @pytest.mark.evidattice(scenario="retry.allowed-skips")
+        def test_allowed_skips(retry):
+            with skip_condition("maintenance"):
+                pytest.skip("synthetic private skip reason")
+
+
+        @pytest.mark.evidattice(scenario="healthy.neighbor")
+        def test_healthy_neighbor():
+            assert True
+    """}, _CONTROLLER_REPORTS)
+    inventory = _write(directory / "required.json", {"schema": 1, "required": [
+        {"scenario": "retry.two-skips", "min_attempts": 1},
+        {"scenario": "retry.replacement-only", "min_attempts": 2},
+        {"scenario": "retry.two-calls", "min_attempts": 2},
+        {"scenario": "retry.allowed-skips", "min_attempts": 1,
+         "allow_na": [{"outcome": "skipped", "condition": "maintenance"}]},
+        {"scenario": "healthy.neighbor"},
+    ]})
+    distributed = ("-p", "xdist", "-n", "1", "--dist=load") if scheduler == "load" else ()
+    common = (*distributed, "-p", "pytest_rerunfailures", "--reruns", "1")
+    original = _source_hashes(directory)
+    off, native, _ = _run_pytest(directory, "off", options=common)
+    on, captured, base = _run_pytest(
+        directory, "on", build="teardown-retry", options=(*common, f"--evidattice-inventory={inventory}"),
+    )
+    assert (off.returncode, on.returncode, captured) == (0, 0, native)
+    assert _source_hashes(directory) == original
+
+    start, final = (base.with_suffix(f".sqlite.{part}.json") for part in ("start", "final"))
+    published = json.loads(final.read_text())
+    assert published["session_exit"] == 0
+    reopened = reconcile_manifests(start, final, inventory_path=inventory)
+    assert reopened == published["coverage"]
+    requirements = {row["scenario"]: row for row in reopened["requirements"]}
+    slots = {row["scenario"]: row["slot"] for row in published["collection"]}
+    attempts = {
+        scenario: [attempt for attempt in published["attempts"] if attempt["slot"] == slot]
+        for scenario, slot in slots.items()
+    }
+    assert set(attempts) == set(requirements)
+    assert len({row["id"] for row in published["attempts"]}) == len(published["attempts"]) == 9
+    assert len({row["execution_id"] for row in published["attempts"]}) == 9
+
+    source, = published["sources"]
+    recording = directory / source["path"]
+    assert all(b"private skip reason" not in path.read_bytes() for path in (start, final, recording))
+    cases = (
+        ("retry.two-skips", "two_skips", ("skipped", "skipped"), "unknown", ()),
+        ("retry.replacement-only", "replacement_only", ("skipped", "passed"), "unknown", (1,)),
+        ("retry.two-calls", "two_calls", ("passed", "passed"), "observed", (0, 1)),
+        ("retry.allowed-skips", "allowed_skips", ("skipped", "skipped"), "na", ()),
+    )
+    expected_coverage = {}
+    findings = {}
+    with _portable_read(recording, tmp_path / "readback") as reader:
+        for scenario, test, calls, status, credited in cases:
+            physical = attempts[scenario]
+            assert [row["state"] for row in physical] == [
+                "rerun", "skipped" if calls[1] == "skipped" else "completed",
+            ]
+            expected_native = []
+            observations = []
+            for index, (attempt, call) in enumerate(zip(physical, calls, strict=True)):
+                teardown = "rerun" if index == 0 else "passed"
+                assert [(row["phase"], row["initial_outcome"], row["outcome"]) for row in attempt["reports"]] == [
+                    ("setup", "passed", "passed"), ("call", call, call),
+                    ("teardown", "failed" if index == 0 else "passed", teardown),
+                ]
+                node = f"test_teardown_retry.py::test_{test}"
+                expected_native.extend([[node, "setup", "passed"], [node, "call", call], [node, "teardown", teardown]])
+                rows = reader.execute(
+                    "SELECT source_id, kind FROM events WHERE run_id=? AND execution_id=? ORDER BY rowid",
+                    (source["run_id"], attempt["execution_id"]),
+                ).fetchall()
+                required_events = {("pytest", "pytest.setup.passed"), ("pytest", f"pytest.call.{call}"),
+                                   ("pytest", f"pytest.teardown.{teardown}")}
+                if index == 0:
+                    required_events.add(("pytest", "pytest.teardown.failed"))
+                if scenario == "retry.allowed-skips":
+                    required_events.add(("pytest", "pytest.skip.condition.call.maintenance"))
+                assert required_events <= set(rows)
+                observations.append(rows)
+            assert sorted(expected_native) == [row for row in native["phases"] if row[0] == node]
+            expected_coverage[scenario] = (status, [physical[index]["id"] for index in credited])
+            findings[scenario] = {
+                "physical_attempts": physical,
+                "actual_event_rows": observations,
+                "published_requirement": requirements[scenario],
+            }
+
+    neighbor, = attempts["healthy.neighbor"]
+    expected_coverage["healthy.neighbor"] = ("observed", [neighbor["id"]])
+    findings["healthy.neighbor"] = {
+        "physical_attempts": [neighbor],
+        "published_requirement": requirements["healthy.neighbor"],
+    }
+    _write(directory / "teardown-retry-readback.json", {
+        "native": native, "portable_source": source, "cases": findings, "suite_coverage": reopened["status"],
+    })
+    assert {name: (row["status"], row["attempts"]) for name, row in requirements.items()} == expected_coverage
+    assert reopened["status"] == "unknown"
