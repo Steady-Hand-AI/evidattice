@@ -33,6 +33,7 @@ def test_neighbor(echo):
 _HARNESS = '''
 import asyncio
 from contextlib import closing
+from enum import Enum
 from hashlib import sha256
 import json
 import os
@@ -67,7 +68,10 @@ def echo(request):
     key = f"{mode}-{retry}" if retry else mode
     suffix = ""
     if mode == "primary" and _CONTROLS.get("private_filename"):
-        suffix = f"--{request.node.callspec.params['payload']}"
+        copied = request.node.callspec.params["payload"]
+        if isinstance(copied, Enum):
+            copied = copied.value
+        suffix = f"--{copied}"
     path = Path(f"{_STEM}-{key}{suffix}.sqlite").resolve()
     slot = _CONTROLS.get("primary_slot", "legacy") if mode == "primary" else "legacy"
     rec = Recorder(path, capture="metadata", coverage={"producers": {
@@ -685,11 +689,26 @@ def test_pytest_companion_rejects_copied_strenum_filename(tmp_path):
     reopened = reconcile_companion(start, final, companion, inventory_path=inventory)
     ordinary_reopened = reconcile_companion(ordinary_start, ordinary_final, ordinary_companion,
                                            inventory_path=ordinary_inventory)
+    plain_enum = directory / "plain-enum"
+    *plain_files, native_plain = _revision9_run(plain_enum, primary, controls={"private_filename": True},
+                                                test_source=_APPROVED_ENUM_CASE.replace("StrEnum", "Enum"))
+    plain_inventory, plain_start, plain_final, plain_companion = plain_files
+    assert native_plain == native and _read(plain_start)["collection"] == _read(start)["collection"]
+    assert _read(plain_enum / "capture-on-primary.observation.json")["file"] == raw_path
+    plain_hashes = _database_hashes(plain_enum)
+    assert raw_path in plain_hashes
+    plain_reopened = reconcile_companion(plain_start, plain_final, plain_companion, inventory_path=plain_inventory)
+    assert _database_hashes(plain_enum) == plain_hashes
+    assert all(_PRIVATE_FILENAME not in file.read_bytes() for file in (plain_start, plain_final, plain_companion))
+    assert _PRIVATE_FILENAME not in json.dumps(plain_reopened).encode()
+    assert {row["owner"]["scenario"] for row in plain_reopened["mappings"]} == {"mixed.neighbor"}
+    assert plain_reopened == _read(plain_companion)
     assert reopened == published and ordinary_reopened == _read(ordinary_companion)
     assert _database_hashes(directory / "ordinary") == ordinary_hashes
     assert _read(start)["collection"] == _read(ordinary_start)["collection"]
     _revision10_witness(directory, "enum-filename", files, hashes, native, published=published, reopened=reopened,
-                        ordinary_reopened=ordinary_reopened, ordinary_source_hashes=ordinary_hashes)
+                        ordinary_reopened=ordinary_reopened, ordinary_source_hashes=ordinary_hashes,
+                        plain_enum_reopened=plain_reopened, plain_enum_source_hashes=plain_hashes)
     assert all(_PRIVATE_FILENAME not in file.read_bytes() for file in (start, final, companion))
     assert _PRIVATE_FILENAME not in json.dumps(reopened).encode()
     assert _PRIVATE_FILENAME not in json.dumps(ordinary_reopened).encode()

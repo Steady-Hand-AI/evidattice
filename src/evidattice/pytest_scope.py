@@ -82,6 +82,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import Enum
 import logging
 import os
 from pathlib import Path
@@ -208,6 +209,11 @@ def _mcp_private_parts(item):
     for value in callspec.params.values():
         if issubclass(type(value), str):
             parts.append(str.__str__(value))
+        elif issubclass(type(value), Enum):
+            # The base dictionary descriptor avoids invoking member access hooks.
+            member_value = Enum.__dict__["__dict__"].__get__(value).get("_value_")
+            if issubclass(type(member_value), str):
+                parts.append(str.__str__(member_value))
         elif type(value) is bytes:
             parts.append(value.decode("ascii", errors="ignore"))
         elif type(value) in (bool, float) or (type(value) is int and value.bit_length() < 534):
