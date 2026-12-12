@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
 import re
 import sqlite3
 from time import monotonic
@@ -17,6 +18,34 @@ def _same_file(path, before):
     # holds the replacement. Refuse a changed file even if its name returned.
     current = os.stat(path)
     return os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns
+
+
+def _directory_state(database):
+    path = Path(database)
+    resolved = path.resolve(strict=True)
+    # A directory swap can leave the main file's inode and ctime intact.
+    # Include ancestors on both sides of any symlink, without listing them.
+    parents = {p: p.lstat() for p in set(path.parents).union(resolved.parents)}
+    sidecars = (Path(str(resolved) + suffix) for suffix in ("-wal", "-shm"))
+    return parents, resolved.parent, tuple(p for p in sidecars if not p.exists())
+
+
+def _same_directories(state):
+    parents, containing, absent = state
+    for path, before in parents.items():
+        current = path.lstat()
+        if not os.path.samestat(before, current):
+            return False
+        if before.st_ctime_ns == current.st_ctime_ns:
+            continue
+        # Renaming a directory changes its ctime without updating its
+        # contents. Ordinary child creation updates mtime and ctime together.
+        if before.st_mtime_ns == current.st_mtime_ns or current.st_mtime_ns != current.st_ctime_ns:
+            return False
+        # Even a read-only connection can create WAL sidecars on first use.
+        if path == containing and not any(p.is_file() for p in absent):
+            return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,10 +148,13 @@ class StateQuery:
                 if target is not None and not os.path.samestat(target, before):
                     return QueryResult(None, "unsupported_db_mode")
                 target = before
+                directories = _directory_state(self.database)
             reader = self.factory()
             if reader is application or getattr(reader, "connection", None) is application:
                 return QueryResult(None, "unsupported_db_mode")
             with closing(reader), closing(reader.cursor()) as cursor:
+                if self.dialect == "sqlite" and not _same_directories(directories):
+                    return QueryResult(None, "unsupported_db_mode")
                 if not self._verified(reader, cursor, application, target):
                     return QueryResult(None, "unsupported_db_mode")
                 schema, marker = ("main", "?") if self.dialect == "sqlite" else ("public", "%s")
@@ -138,7 +170,9 @@ class StateQuery:
                 for count in range(self.limit + 1):
                     row = cursor.fetchone()
                     if row is None:
-                        if self.dialect == "sqlite" and not _same_file(self.database, target):
+                        if self.dialect == "sqlite" and not (
+                            _same_file(self.database, target) and _same_directories(directories)
+                        ):
                             return QueryResult(None, "unsupported_db_mode")
                         return QueryResult(count, None)
                     if type(row) is not tuple or len(row) != 1 or type(row[0]) is not int or row[0] != 1:

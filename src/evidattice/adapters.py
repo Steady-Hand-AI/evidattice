@@ -10,7 +10,7 @@ from uuid import uuid4
 from ._behavior_authority import BehaviorObservation
 from ._behavior_operations import HTTPClient, SQLiteConnection, WorkerQueue
 from ._behavior_query import PostgreSQLConnection, StateQuery
-from ._behavior_sink import SinkSnapshot, _Sink, _identifier
+from ._behavior_sink import SinkSnapshot, _Sink, _identifier, _request_id
 from ._behavior_values import _DefinitionConflict
 from ._values import MISSING
 from .behavior import BehaviorRecorder, _Scenario
@@ -52,8 +52,7 @@ class _Window:
         self._messages = {}
         self.http_subjects = None
         self._approved = {}
-        self._begin = None
-        self._start = None
+        self._pending = None
         self.sink = None
         if self.scenario is None:
             return
@@ -90,52 +89,59 @@ class _Window:
         # Match only the fixture's explicit mapping. Never retain headers,
         # lookup values or labels in an event, object key or operation.
         header, approved = self.http_subjects
-        if type(headers) is dict and len(headers) <= 100:
-            values = [v for k, v in headers.items()
-                      if type(k) is str and len(k) <= 128 and k.lower() == header]
-            if len(values) == 1 and _identifier(values[0]) and values[0] in approved:
-                label = approved[values[0]]
-                if label not in self._approved:
-                    self._approved[label] = self.scenario.record_object("http.subject")
-                return self._approved[label]
+        request = _request_id(headers, header)
+        if request in approved:
+            label = approved[request]
+            if label not in self._approved:
+                self._approved[label] = self.scenario.record_object("http.subject")
+            return self._approved[label]
         self.partial("subject_unresolved")
         return None
 
-    def _link_subject(self, event, kind, headers):
-        if self.family == "db":
+    def _link_subject(self, event, kind, headers, pending):
+        subject = self.subject
+        qualifier = "subject"
+        if self.family == "http" and self.http_subjects is None:
+            if self.subject is None:
+                self.subject = self.scenario.record_object("http.client")
+            subject, qualifier = self.subject, "client"
+        if kind in ("http.start", "db.begin"):
+            if pending is not None:
+                self.partial("request_untracked" if self.family == "http" else "commit_boundary_unverified")
             if kind == "db.begin":
-                self.subject = self.scenario.record_object("transaction")
-                self._begin = event
-            elif self._begin is None:
+                subject = self.scenario.record_object("transaction")
+            elif self.http_subjects is not None:
+                subject = self._http_subject(headers)
+        elif self.family in ("http", "db"):
+            if pending is None:
+                self.partial("request_untracked" if self.family == "http" else "commit_boundary_unverified")
                 return
-            else:
-                begin, self._begin = self._begin, None
+            begin, subject = pending
+            if self.family == "db":
                 self.scenario.link_events(begin, event, witness=event, relation="parent", qualifier="transaction")
-        elif self.family == "http":
-            if self.http_subjects is None:
-                if self.subject is None:
-                    self.subject = self.scenario.record_object("http.client")
-                return self.scenario.link_event_object(event, self.subject, qualifier="client")
-            if kind == "http.start":
-                self.subject = self._http_subject(headers)
-        if self.subject is not None:
-            self.scenario.link_event_object(event, self.subject, qualifier="subject")
+        if subject is not None:
+            self.scenario.link_event_object(event, subject, qualifier=qualifier)
+        if kind in ("http.start", "db.begin"):
+            self._pending = (event, subject)
 
     def event(self, kind, *, payload=MISSING, headers=None, **fields):
         with self._lock:
             if self.scenario is None or self._closed:
                 return
+            # Consume the previous start at the native boundary, even when this
+            # event cannot be admitted. Only a witnessed start can arm a pair.
+            pending, self._pending = self._pending, None
             if len(self.events) >= self.limit:
                 self.partial("event_limit", lost=1)
                 return
             try:
                 event = self._observe(kind, fields, payload=payload)
                 self.events.append(event.event_id)
-                self._link_subject(event, kind, headers)
+                self._link_subject(event, kind, headers, pending)
                 if kind in self.counts:
                     self.counts[kind] += 1
-                if self.family == "http":
-                    self._http_operation(kind, event, fields)
+                if kind == "http.attempt" and pending is not None:
+                    self._http_operation(pending[0].event_id, event, fields)
                 if self.family == "messaging" and fields.get("message") is not None:
                     number = fields["message"]
                     if number not in self._messages:
@@ -145,16 +151,7 @@ class _Window:
             except _CAPTURE_ERRORS:
                 self.partial("capture_failed", lost=1)
 
-    def _http_operation(self, kind, event, fields):
-        if kind == "http.start":
-            if self._start is not None:
-                self.partial("request_untracked")
-            self._start = event.event_id
-            return
-        if self._start is None:
-            self.partial("request_untracked")
-            return
-        start, self._start = self._start, None
+    def _http_operation(self, start, event, fields):
         if self.sink is not None:
             self.sink.attempt(event)
         error = fields["error"]

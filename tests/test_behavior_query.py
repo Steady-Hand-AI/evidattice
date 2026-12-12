@@ -294,6 +294,71 @@ def test_behavior_wal_rejects_swapped_back_reader(tmp_path):
     assert result == ("missing", None, "unsupported_db_mode")
 
 
+@pytest.mark.parametrize("case", ["matching", "empty", "replaced", "ancestor"])
+def test_behavior_wal_reader_directory_continuity(tmp_path, case):
+    # A factory can still hold the empty database after the original name,
+    # inode and file timestamp have all been restored.
+    directory = tmp_path / "on"
+    source = directory / "data" / "ledger.sqlite"
+    source.parent.mkdir(parents=True)
+    replacement = tmp_path / "replacement"
+    alternate = replacement / "data" / "ledger.sqlite"
+    alternate.parent.mkdir(parents=True)
+    with closing(_application(alternate)):
+        pass
+    observed = {}
+    swapped = case in ("replaced", "ancestor")
+
+    def reader():
+        before = source.stat()
+        active = directory if case == "ancestor" else source.parent
+        spare = replacement if case == "ancestor" else alternate.parent
+        parked = tmp_path / "parked"
+        if swapped:
+            active.rename(parked)
+            spare.rename(active)
+        try:
+            db = _readonly(source)
+            # Pin the reader's view, allowing SQLite to open its WAL sidecars
+            # in both the positive controls and the replacement cases.
+            observed["reader_rows"] = db.execute("SELECT item FROM ledger").fetchall()
+        finally:
+            if swapped:
+                active.rename(spare)
+                parked.rename(active)
+        after = source.stat()
+        observed["same_target"] = os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+        return db
+
+    def commit_and_close(connection):
+        _insert(connection)
+        connection.close()
+
+    reports = {}
+    for mode in ("off", "on"):
+        path = source if mode == "on" else tmp_path / "off.sqlite"
+        with closing(_application(path)) as app:
+            body = sha256(getsource(commit_and_close).encode()).hexdigest()
+            if mode == "off":
+                commit_and_close(app)
+            else:
+                query = _query(reader, source, subject="other" if case == "empty" else "widget")
+                result = _capture(tmp_path, app, query, commit_and_close)
+        with closing(sqlite3.connect(path)) as owner:
+            reports[mode] = {"body_sha256": body, "rows": owner.execute("SELECT item FROM ledger").fetchall()}
+    (tmp_path / "directory-native.json").write_text(json.dumps(reports))
+    (tmp_path / "directory-reader.json").write_text(json.dumps({"case": case, **observed, "recorded": result}))
+    assert reports["off"] == reports["on"] and reports["on"]["rows"] == [("widget",)]
+    assert observed["same_target"] and observed["reader_rows"] == ([] if swapped else [("widget",)])
+    recording = tmp_path / "detached" / "behavior.sqlite"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM events WHERE kind='db.commit'").fetchone() == (1,)
+    if swapped:
+        assert result == ("missing", None, "unsupported_db_mode")
+    else:
+        assert result == ("present", int(case == "matching"), None)
+
+
 def _check_snapshot(query, writer):
     # Commit through a different connection after the reader establishes its snapshot.
     class RacingCursor:

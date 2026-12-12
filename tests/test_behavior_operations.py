@@ -675,3 +675,130 @@ def test_behavior_queue_delivery_identity_under_overlap(tmp_path, case):
         assert db.execute("SELECT status, reason FROM coverage").fetchone() == (
             ("partial", "delivery_ambiguous") if ambiguous else ("complete", None)
         )
+
+
+@contextmanager
+def _pressure(path, monkeypatch, drops):
+    # Hold a real deferred write in the only slot for the chosen boundaries.
+    # Wait for its commit before letting the next occurrence reach admission.
+    seen = {}
+    with BehaviorRecorder(path, max_pending_items=1) as recorder, recorder.scenario("pressure") as execution:
+        submit = execution._record_source_event
+
+        def compete(source, family, kind, *args, **kwargs):
+            seen[kind] = seen.get(kind, 0) + 1
+            if (kind, seen[kind]) not in drops:
+                return submit(source, family, kind, *args, **kwargs)
+            with recorder._write_lock:
+                busy = execution.business_event("fixture.busy", source_id="fixture", component="setup",
+                                                source_event_id=kind, defer=True)
+                assert busy.state == "pending"
+                kwargs["defer"] = True
+                rejected = submit(source, family, kind, *args, **kwargs)
+            assert busy.result(5).event_id
+            assert rejected.state == "rejected" and rejected.reason == "queue_items"
+            return rejected.result(5)
+
+        monkeypatch.setattr(execution, "_record_source_event", compete)
+        with Adapters(execution, recorder=recorder) as setup:
+            yield setup
+        assert recorder.loss_counts == {"queue_items": len(drops)}
+
+
+def _partial_pairs(db, family, drops):
+    assert db.execute("SELECT close_state FROM runs").fetchone() == ("incomplete",)
+    assert db.execute("SELECT status,reason,loss_count FROM coverage").fetchone() == (
+        "partial", "lost_inputs", len(drops),
+    )
+    assert db.execute("SELECT count(*) FROM events WHERE kind='fixture.busy'").fetchone() == (len(drops),)
+    assert _counts(db) and set(_counts(db).values()) == {("missing", None)}
+    return db.execute(
+        "SELECT kind,event_id,object_id FROM events LEFT JOIN event_objects USING(run_id,execution_id,event_id) "
+        "WHERE family=? AND kind IN ('http.start','http.attempt','db.begin','db.rollback','db.commit') "
+        "ORDER BY monotonic_ns", (family,)
+    ).fetchall()
+
+
+def _send_batch(client):
+    statuses = []
+    for name, route in (("a", "/accept"), ("b", "/retry"), ("c", "/accept"), ("d", "/retry")):
+        client.request("POST", route, headers={"X-Request-ID": name})
+        with client.getresponse() as response:
+            statuses.append(response.status)
+    return statuses
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_http_writer_pressure_cannot_join_requests(tmp_path, service, monkeypatch, lose_response):
+    address, received = service
+    path = tmp_path / "http-loss.sqlite"
+    drops = {("http.start", 3)}
+    if lose_response:
+        drops.add(("http.attempt", 2))
+    pair = {}
+    for mode in ("off", "on"):
+        received.clear()
+        with closing(HTTPConnection(*address, timeout=5)) as native:
+            with _pressure(path, monkeypatch, drops) if mode == "on" else Adapters(None) as setup:
+                client = setup.http(native, exclusive=True, exposed=True, request_header="X-Request-ID",
+                                    subjects={"a": "first", "b": "second", "c": "third", "d": "first"})
+                statuses = _send_batch(client)
+        pair[mode] = {"body_sha256": sha256(getsource(_send_batch).encode()).hexdigest(),
+                      "wire": received.copy(), "statuses": statuses}
+    (tmp_path / "pressure-native.json").write_text(json.dumps(pair))
+    assert pair["off"] == pair["on"]
+    assert statuses == [201, 503, 201, 503] and received == ["/accept", "/retry"] * 2
+    with _reopen(path) as db:
+        rows = _partial_pairs(db, "http", drops)
+        expected = ["http.start", "http.attempt"] * 4
+        del expected[4]
+        if lose_response:
+            del expected[3]
+        assert [kind for kind, _, _ in rows] == expected
+        linked = [(rows[0][1], rows[1][1], "201"), (rows[-2][1], rows[-1][1], "503")]
+        if not lose_response:
+            linked.insert(1, (rows[2][1], rows[3][1], "503"))
+            assert rows[2][2] == rows[3][2]
+        assert db.execute(
+            "SELECT start_event_id,end_event_id,native_outcome FROM operations ORDER BY started_at"
+        ).fetchall() == linked
+        assert rows[0][2] and rows[0][2] == rows[1][2] == rows[-2][2] == rows[-1][2]
+        assert rows[2][2] and rows[2][2] != rows[0][2]
+        assert rows[-3][2] is None
+
+
+def _transact_batch(db):
+    for item in ("before", "cancelled", "after", "last"):
+        db.execute("INSERT INTO ledger VALUES (?)", (item,))
+        if item == "cancelled":
+            db.rollback()
+        else:
+            db.commit()
+    return db.in_transaction
+
+
+def test_sqlite_writer_pressure_cannot_join_transactions(tmp_path, monkeypatch):
+    path = tmp_path / "db-loss.sqlite"
+    drops = {("db.rollback", 1), ("db.begin", 3)}
+    pair = {}
+    for mode in ("off", "on"):
+        ledger = tmp_path / f"{mode}.db"
+        with closing(sqlite3.connect(ledger)) as native:
+            native.execute("CREATE TABLE ledger(item TEXT)")
+            with _pressure(path, monkeypatch, drops) if mode == "on" else Adapters(None) as setup:
+                active = _transact_batch(setup.sqlite(native, exclusive=True))
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as owner:
+            rows = owner.execute("SELECT item FROM ledger ORDER BY rowid").fetchall()
+        pair[mode] = {"body_sha256": sha256(getsource(_transact_batch).encode()).hexdigest(),
+                      "active": active, "rows": rows}
+    (tmp_path / "pressure-native.json").write_text(json.dumps(pair))
+    assert pair["off"] == pair["on"] and not active
+    assert rows == [("before",), ("after",), ("last",)]
+    with _reopen(path) as db:
+        events = _partial_pairs(db, "db", drops)
+        assert [kind for kind, _, _ in events] == ["db.begin", "db.commit"] * 3
+        edges = db.execute("SELECT source_event_id,target_event_id FROM event_edges").fetchall()
+        assert len(edges) == 2 and set(edges) == {(events[i][1], events[i + 1][1]) for i in (0, 4)}
+        first, committed, orphan, end, last, finished = [item for _, _, item in events]
+        assert first == committed and last == finished
+        assert None not in (first, last, orphan) and len({first, last, orphan}) == 3 and end is None

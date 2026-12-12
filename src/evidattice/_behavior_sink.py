@@ -25,6 +25,23 @@ def _identifier(value):
     return type(value) is str and 0 < len(value) <= 256 and value.isprintable() and bool(value.strip())
 
 
+def _request_id(headers, header):
+    """Accept one approved string value only when every header name is known."""
+    if type(headers) is not dict or len(headers) > 100:
+        return None
+    request = None
+    for name, value in headers.items():
+        # HTTPConnection can also send bytes and string subclasses. Skipping
+        # such a key could hide a second occurrence of the designated header.
+        if type(name) is not str or len(name) > 128:
+            return None
+        if name.lower() == header:
+            if request is not None or not _identifier(value):
+                return None
+            request = value
+    return request
+
+
 class _Sink:
     def __init__(self, window, read, subject, header):
         self.window = window
@@ -38,13 +55,10 @@ class _Sink:
         # Keep correlation private. Never iterate a caller-defined mapping or
         # persist raw headers, hashes, application claims or unapproved keys.
         self._pending = None
-        if type(headers) is dict and len(headers) <= 100:
-            matches = [value for key, value in headers.items()
-                       if type(key) is str and len(key) <= 128 and key.lower() == self.header]
-            if len(matches) == 1 and _identifier(matches[0]) and matches[0] not in self._attempts:
-                self._pending = matches[0]
-                return
-        self.window.partial("correlation_unresolved")
+        request = _request_id(headers, self.header)
+        if request is None or request in self._attempts:
+            return self.window.partial("correlation_unresolved")
+        self._pending = request
 
     def attempt(self, event):
         if self._pending is not None:

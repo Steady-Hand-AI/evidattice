@@ -420,3 +420,138 @@ def test_atomic_counts_preserve_a_conflicting_declared_measurement(tmp_path):
     with _portable_read(path, tmp_path / "copy") as db:
         assert db.execute("SELECT origin, value_int FROM measurements").fetchall() == [("declared", 34)]
         assert db.execute("SELECT status,reason FROM coverage").fetchone() == ("partial", "definition_conflict")
+
+
+_HEADER_CANARY = "syntheticHTTPcanary"
+
+
+def _send_header_batch(client, alternate):
+    statuses = []
+    for request, other in (("wire-before", None), ("wire-a", "wire-b"),
+                           ("wire-b", "wire-a"), ("wire-after", None)):
+        headers = {"Authorization": _HEADER_CANARY}
+        if other and alternate:
+            headers[alternate] = request
+            request = other
+        headers["X-Request-ID"] = request
+        client.request("POST", "/deliver", headers=headers)
+        with client.getresponse() as response:
+            statuses.append(response.status)
+    return statuses
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("name_type", ["plain", "bytes", "subclass"])
+def test_adapter_designated_header_identity(tmp_path, name_type, mapped):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from http.client import HTTPConnection
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from inspect import getsource
+    from threading import Thread
+    from evidattice.adapters import Adapters, SinkSnapshot
+
+    class Header(str):
+        pass
+
+    alternate = {"bytes": b"x-request-id", "subclass": Header("x-request-id")}.get(name_type)
+    requests = ("wire-before", "wire-a", "wire-b", "wire-after")
+    subjects = dict(zip(requests, ("first", "second", "third", "last")))
+    mapping = {"subjects": subjects, "request_header": "X-Request-ID"} if mapped else {}
+    recording = tmp_path / "headers.sqlite"
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            # The provider takes the first value. A second ordinary string key
+            # swaps the middle two IDs while leaving the set of receipts intact.
+            names = self.headers.get_all("X-Request-ID")
+            request = names[0]
+            with closing(sqlite3.connect(store)) as db, db:
+                db.execute("INSERT INTO receipts VALUES (?,?)", (request, json.dumps(names)))
+                if request in ("wire-a", "wire-after"):
+                    db.execute("INSERT INTO deliveries VALUES (?,?)", ("sent-" + request, request))
+            self.send_response(200 + requests.index(request))
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    def snapshot():
+        with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            return SinkSnapshot(subject="delivery",
+                                receipts=tuple(r for r, in db.execute("SELECT request FROM receipts")),
+                                effects=tuple(db.execute("SELECT effect,request FROM deliveries")),
+                                terminal=db.execute("SELECT done FROM terminal").fetchall() == [(1,)])
+
+    pairs = {}
+    for mode in ("off", "on"):
+        store = tmp_path / (mode + ".provider")
+        with closing(sqlite3.connect(store)) as db:
+            db.executescript("CREATE TABLE receipts(request TEXT PRIMARY KEY, wire TEXT);"
+                             "CREATE TABLE deliveries(effect TEXT PRIMARY KEY, request TEXT);"
+                             "CREATE TABLE terminal(done INTEGER);")
+        with ExitStack() as stack:
+            recorder = scenario = None
+            if mode == "on":
+                recorder = stack.enter_context(BehaviorRecorder(recording))
+                scenario = stack.enter_context(recorder.scenario("delivery"))
+            capture = stack.enter_context(Adapters(scenario, recorder=recorder))
+            server = stack.enter_context(HTTPServer(("127.0.0.1", 0), Provider))
+            raw = stack.enter_context(closing(HTTPConnection(*server.server_address, timeout=5)))
+            client = capture.http(raw, exclusive=True, exposed=True, **mapping)
+            capture.sink(snapshot, subject="delivery", request_header="X-Request-ID")
+            thread = Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                statuses = _send_header_batch(client, alternate)
+            finally:
+                server.shutdown()
+                thread.join()
+            with closing(sqlite3.connect(store)) as db, db:
+                db.execute("INSERT INTO terminal VALUES (1)")
+        with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+            wire = [json.loads(v) for v, in db.execute("SELECT wire FROM receipts ORDER BY rowid")]
+            effects = db.execute("SELECT request FROM deliveries ORDER BY rowid").fetchall()
+            pairs[mode] = {"body_sha256": sha256(getsource(_send_header_batch).encode()).hexdigest(),
+                           "statuses": statuses, "wire": wire, "effects": [r for r, in effects],
+                           "terminal": db.execute("SELECT done FROM terminal").fetchone()[0]}
+    (tmp_path / "headers-native.json").write_text(json.dumps(pairs))
+    assert pairs["off"] == pairs["on"]
+    expected = [[r] for r in requests]
+    if alternate:
+        expected[1:3] = [["wire-a", "wire-b"], ["wire-b", "wire-a"]]
+    assert wire == expected and statuses == [200, 201, 202, 203]
+    assert pairs["on"]["effects"] == ["wire-a", "wire-after"] and pairs["on"]["terminal"] == 1
+    stored = recording.read_bytes()
+    assert all(value.encode() not in stored for value in (*requests, _HEADER_CANARY))
+    with _portable_read(recording, tmp_path / "detached") as db:
+        operations = db.execute(
+            "SELECT native_outcome, a.object_id, b.object_id FROM operations o "
+            "LEFT JOIN event_objects a ON a.event_id=o.start_event_id AND a.qualifier='subject' "
+            "LEFT JOIN event_objects b ON b.event_id=o.end_event_id AND b.qualifier='subject' "
+            "WHERE o.kind='http' ORDER BY o.started_at"
+        ).fetchall()
+        assert [status for status, _, _ in operations] == list(map(str, statuses))
+        assert all(a == b for _, a, b in operations)
+        if mapped:
+            first, second, third, last = [a for _, a, _ in operations]
+            assert first and last and first != last
+            if alternate:
+                assert second is None and third is None
+            else:
+                assert second and third and len({first, second, third, last}) == 4
+        edges = db.execute(
+            "SELECT o.native_outcome FROM operations o JOIN event_edges r ON r.source_event_id=o.end_event_id "
+            "JOIN event_edges e ON e.source_event_id=r.target_event_id WHERE r.qualifier='request' "
+            "AND e.qualifier='simulated' ORDER BY o.started_at"
+        ).fetchall()
+        assert edges == ([] if alternate else [("201",), ("203",)])
+        assert db.execute("SELECT count(*) FROM event_edges WHERE qualifier='request'").fetchone() == (
+            0 if alternate else 4,
+        )
+        assert _counts(db) == {"http.attempt": None if mapped and alternate else 4,
+                               "sink.receipt": None if alternate else 4, "sink.effect": None if alternate else 2}
+        reasons = dict(db.execute("SELECT source_id,reason FROM coverage"))
+        assert reasons["adapter.http"] == ("subject_unresolved" if mapped and alternate else None)
+        assert reasons["adapter.sink"] == ("correlation_unresolved" if alternate else None)
