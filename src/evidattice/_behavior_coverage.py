@@ -24,6 +24,7 @@ class _CoverageCompletion:
     loss_count: int
     sampled: bool
     reason: str | None
+    adapter: bool = False
 
 
 @dataclass(slots=True)
@@ -141,7 +142,7 @@ def close_coverage(
     capture_loss: int,
     pending: int,
     refresh: bool = False,
-) -> None:
+) -> str | None:
     identifier = coverage_id(coverage, scope)
     key = (scope["run_id"], scope["execution_id"], identifier)
     row = connection.execute(
@@ -215,7 +216,7 @@ def close_coverage(
         reason = "unexpected_inputs"
     elif any(count > 1 for count in on_time.values()):
         reason = "duplicate_inputs"
-    elif available != expected:
+    elif available != expected and not (completion.adapter and reason):
         reason = "missing_inputs"
     elif reason is None and pending:
         reason = "pending_observations"
@@ -225,6 +226,7 @@ def close_coverage(
         "sampling_json=?, reason=? WHERE run_id=? AND execution_id=? AND coverage_id=?",
         (coverage_json(available), witness_id, status, loss_count, coverage_json({"sampled": sampled}), reason, *key),
     )
+    return reason
 
 
 def record_capture_loss(connection: Connection, scope: dict[str, str], identifier: str, count: int) -> None:

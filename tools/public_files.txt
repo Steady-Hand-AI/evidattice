@@ -89,7 +89,10 @@ src/evidattice/__main__.py
 src/evidattice/_artifacts.py
 src/evidattice/_behavior_authority.py
 src/evidattice/_behavior_coverage.py
+src/evidattice/_behavior_operations.py
+src/evidattice/_behavior_query.py
 src/evidattice/_behavior_retention.py
+src/evidattice/_behavior_sink.py
 src/evidattice/_behavior_values.py
 src/evidattice/_behavior_writer.py
 src/evidattice/_capture.py
@@ -116,6 +119,7 @@ src/evidattice/_snapshot.py
 src/evidattice/_storage.py
 src/evidattice/_types.py
 src/evidattice/_values.py
+src/evidattice/adapters.py
 src/evidattice/behavior.py
 src/evidattice/cli.py
 src/evidattice/demo.py
@@ -162,6 +166,9 @@ tests/test_admission.py
 tests/test_agent_guide.py
 tests/test_async_shutdown.py
 tests/test_behavior.py
+tests/test_behavior_adapters.py
+tests/test_behavior_operations.py
+tests/test_behavior_query.py
 tests/test_bindings.py
 tests/test_capture_values.py
 tests/test_cli_messages.py

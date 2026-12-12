@@ -1,4 +1,4 @@
-"""Validate and store typed, application-reported behavior measurements."""
+"""Validate and store typed behavior measurements."""
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -212,6 +212,10 @@ def validate_stored_measurement(row: Row, scale: MetricScale, *, source_id: str)
         raise ValueError("stored measurement columns do not match the declared type")
 
 
+class _DefinitionConflict(ValueError):
+    """A metric version already has incompatible semantics."""
+
+
 def _definition_id(
     connection: Connection,
     namespace: str,
@@ -222,6 +226,7 @@ def _definition_id(
     unit: str,
     *,
     is_duration: bool = False,
+    metadata: dict = _DEFINITION_METADATA,
 ) -> str:
     definition = {
         "namespace": namespace,
@@ -234,7 +239,7 @@ def _definition_id(
         "cardinality": "occurrences",
         "is_duration": int(is_duration),
     }
-    digest = _definition_digest(definition, _DEFINITION_METADATA)
+    digest = _definition_digest(definition, metadata)
     existing = connection.execute(
         "SELECT definition_id, value_type, scale, unit, definition_hash FROM metric_definitions "
         "WHERE namespace = ? AND metric_key = ? AND metric_version = ?",
@@ -243,13 +248,13 @@ def _definition_id(
     if existing is not None:
         definition_id, existing_type, existing_scale, existing_unit, existing_digest = existing
         if (existing_type, existing_scale, existing_unit, existing_digest) != (value_type, scale, unit, digest):
-            raise ValueError("the metric version already has a different definition")
+            raise _DefinitionConflict("the metric version already has a different definition")
         return definition_id
 
     definition_id = uuid4().hex
     insert_row(connection, "metric_definitions", {
         **definition,
-        **{f"{name}_json": canonical_bytes(value).decode("ascii") for name, value in _DEFINITION_METADATA.items()},
+        **{f"{name}_json": canonical_bytes(value).decode("ascii") for name, value in metadata.items()},
         "definition_id": definition_id,
         "definition_hash": digest,
     })
@@ -269,6 +274,29 @@ def _measurement_fields(scope, definition_id, event_id, value_type, status, reas
         "status": status,
         "reason": reason,
     }
+
+
+def record_adapter_counts(connection, scope, source_id, witness_id, counts, reason):
+    """Store a single execution's terminal counts with their scoped boundary witness."""
+    for kind, count in counts.items():
+        # A snapshot supplies a single bounded row count. For other sources
+        # each distinct occurrence of the selected event contributes one.
+        aggregation = ({"kind": "none", "source_kind": "state.snapshot"} if kind == "state.rows"
+                       else {"kind": "count", "event_kind": kind})
+        metadata = {
+            "aggregation": aggregation,
+            "population": {"scope": "execution", "coverage": "required", "predicate": "coverage.predicate_json"},
+            "source": {"source_id": source_id},
+            "witness": {"class": "boundary_adapter"},
+            "retention": {"kind": "structure"},
+        }
+        definition = _definition_id(connection, "adapter", kind, 1, "int", "count", "1", metadata=metadata)
+        status = "present" if reason is None else "missing"
+        value = _present_columns("int", count, "count")[0] if reason is None else None
+        insert_row(connection, "measurements", {
+            **_measurement_fields(scope, definition, witness_id, "int", status, reason),
+            "origin": "observed", "source_id": source_id, "value_int": value,
+        })
 
 
 def record_censored_duration(

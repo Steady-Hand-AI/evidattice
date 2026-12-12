@@ -190,6 +190,34 @@ The worker was still unfinished at 0.03125 seconds, so any time to completion is
 
 After the recorder closes successfully, copy the main SQLite file and reopen it read-only. Query `measurements` and use Python `Decimal` for comparisons of decimal text. The legacy CLI readers return `incompatible_profile` with exit 3 for this file.
 
+## Observe a local test through its fixtures
+
+Load the pytest plugin with `-p evidattice.pytest_scope --evidattice-recording run.sqlite` for a fresh recording. Supply application resources from a function fixture. For example, given a stdlib HTTPConnection fixture and a trusted provider reader, yield the existing client's replacement.
+
+```python
+import pytest
+from evidattice.adapters import Adapters
+from evidattice.pytest_scope import current_scenario
+
+
+@pytest.fixture
+def client(connection, read_provider):
+    with Adapters(current_scenario()) as capture:
+        client = capture.http(connection, exclusive=True, exposed=True)
+        capture.sink(read_provider, subject="delivery", request_header="X-Request-ID")
+        yield client
+```
+
+Bind once per attempt. Outside pytest use `Adapters(scenario, recorder=recorder)`. Give application code only the returned clients. Declare `exclusive=True` only for owned populations and `exposed=True` only for individually visible request/getresponse attempts. Timings end at response headers or failure. Hidden retries and outside clients leave totals open.
+
+The fixture supplies a fresh sink per attempt. Its callback reads one consistent independent snapshot after the provider finishes. Return `SinkSnapshot(subject=..., receipts=(request_id, ...), effects=((effect_id, request_id), ...), terminal=...)` from committed records and the sink's own terminal marker. Use distinct request IDs from the designated header. Two receipts can yield one or two simulated effects. HTTP, queue acknowledgment and app claims cannot establish a production outcome.
+
+Use `capture.queue(queue, exclusive=True)` for a dedicated FIFO Queue. Its `worker(handler)` consumes one item per call and acknowledges in finally. Require `join()` or successful `drain(timeout=5)`.
+
+Use `capture.sqlite(connection, database=absolute_path, exclusive=True)` or `capture.postgresql(connection, database=dbname, exclusive=True)`. Bind the actual application target. Use explicit commits. Scripts and savepoints alone cannot establish state. After binding workers, call `capture.state(StateQuery(dialect="sqlite", database=absolute_path, factory=reader, approved=(("ledger","item"),), table="ledger", column="item", subject="A", limit=100), require_worker=True)`. Import StateQuery from evidattice.adapters. Omit require_worker for synchronous work. Each reader must open a fresh read-only connection. SQLite requires file-backed WAL, URI mode=ro and query_only=ON. For PostgreSQL 16.2 with psycopg 3.3.10 use dialect postgresql, synchronous execute, autocommit disabled, SELECT-only privileges, read-only repeatable read or serializable and a 1–10000 ms statement timeout.
+
+Read v7 measurements under namespace adapter with their terminal events and coverage. Check status and reason before using counts. T0 keeps structure and witnessed counts. T1 allows selected non-PII SinkSnapshot.state fields via state.delivery and exact object.key grants. T2 adds approved payload members. Configure `allow_members`, `allow_values`, `deny_values` and `max_field_bytes` on BehaviorRecorder. For instance, `tier="T1", allow_members={"state.delivery": ["/accepted"]}` retains that field when available. The default field limit is 4,096 UTF-8 bytes. Lower tiers omit unapproved fields. Adapters default to 256 events per family, up to 512. Loss or sampling leaves affected totals open. The committed-state reader accepts 1 through 10,000 rows per predicate and reports truncation if another row exists.
+
 ## Check evidence in a test
 
 ```python

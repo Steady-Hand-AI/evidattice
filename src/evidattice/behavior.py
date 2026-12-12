@@ -49,6 +49,7 @@ from ._behavior_values import (
     MeasurementType,
     MeasurementValue,
     MetricScale,
+    record_adapter_counts,
     record_censored_duration,
     record_measurement,
 )
@@ -439,6 +440,8 @@ class _Scenario:
         self._recording = True
         self._coverage_captures: dict[str, _CoverageCapture] = {}
         self._coverage_close_lock = Lock()
+        self._adapter_sources: set[str] = set()
+        self._pytest_attempt = False
 
     def _finish(self, outcome: str) -> None:
         with self._coverage_close_lock, self._recorder._write() as connection:
@@ -607,7 +610,7 @@ class _Scenario:
     def _record_source_event(
         self, source_id: str, family: str, kind: str, version: int, component: str,
         provenance: str, witness_class: str, observation: BehaviorObservation, *, defer: bool,
-        producer_id: str | None = None,
+        producer_id: str | None = None, adapter: dict | None = None,
     ) -> BehaviorEvent | BehaviorSubmission[BehaviorEvent]:
         self._require_recording()
         if type(defer) is not bool:
@@ -618,6 +621,8 @@ class _Scenario:
         details = {}
         if producer_id is not None:
             details["producer_id"] = producer_id
+        if adapter is not None:
+            details["adapter"] = policy.scope_value(adapter)
         if observation.source_metadata is not MISSING:
             metadata, dispositions = policy.mapping("source_metadata", observation.source_metadata)
             details.update(metadata=metadata, retention=dispositions)
@@ -690,7 +695,7 @@ class _Scenario:
             ).fetchone()
             if existing is not None:
                 stored = parse_original_arguments(existing[-1])
-                source_fields = ("producer_id", "metadata", "retention", "coverage", "payload_retention")
+                source_fields = ("producer_id", "metadata", "retention", "coverage", "payload_retention", "adapter")
                 source_details = {field: stored[field] for field in source_fields if field in stored}
                 if existing[2:-1] != identity or canonical_bytes(source_details) != canonical_bytes(details):
                     raise ValueError("the source occurrence is already recorded with different metadata")
@@ -1030,7 +1035,10 @@ class _Scenario:
         reason = self._recorder._retention.reason(
             reason, "coverage reason", nullable=True, code="completion_reported_incomplete",
         )
-        completion = _CoverageCompletion(self._event_id(witness), loss_count, sampled, reason)
+        self._complete_coverage(coverage, witness, loss_count, sampled, reason)
+
+    def _complete_coverage(self, coverage, witness, loss_count, sampled, reason, *, counts=None):
+        completion = _CoverageCompletion(self._event_id(witness), loss_count, sampled, reason, counts is not None)
         scope = self._scope()
         identifier = coverage_id(coverage, scope)
         recorder = self._recorder
@@ -1044,7 +1052,9 @@ class _Scenario:
                             capture = declared
                             capture.attempt = _CoverageAttempt()
                     pending, lost = recorder._writer.coverage_state(capture) if capture is not None else (0, 0)
-                    close_coverage(connection, scope, coverage, completion, capture_loss=lost, pending=pending)
+                    resolved = close_coverage(connection, scope, coverage, completion, capture_loss=lost, pending=pending)
+                    if counts and capture is not None:
+                        record_adapter_counts(connection, scope, capture.source_id, completion.witness_id, counts, resolved)
             except BaseException:
                 if capture is not None:
                     self._resolve_coverage_attempt(capture, rolled_back=True)
@@ -1054,6 +1064,7 @@ class _Scenario:
                 capture.stored = lost
                 capture.needs_refresh = pending > 0
                 self._resolve_coverage_attempt(capture, rolled_back=False)
+            return resolved
 
     def _resolve_coverage_attempt(self, capture: _CoverageCapture, *, rolled_back: bool) -> None:
         recorder = self._recorder

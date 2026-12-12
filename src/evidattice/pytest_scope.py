@@ -654,6 +654,8 @@ class _PytestCapture:
         identity, version, conditions, basis = self._identity(self._item)
         scope = self._scope(identity, version=version, conditions=conditions)
         self._test_scope = scope
+        if scope is not None:
+            scope.scenario._pytest_attempt = True
         self._attempt = {
             "id": uuid4().hex, "slot": self._slots.get(self._item), **self._source_fields(),
             "execution_id": None if scope is None else scope.scenario._execution_id,
