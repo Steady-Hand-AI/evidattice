@@ -49,11 +49,12 @@ inside the same live attempt. Use a neutral basename with ASCII letters,
 digits, dots, underscores or hyphens, starting with a letter or digit.
 Choose a filename independent of the pytest item ID and parameter values.
 The collector checks native parameter text and IDs case-insensitively,
-including underlying text from string-valued enums. It declines copied
-text that occupies whole filename components separated by dots, underscores
-or hyphens. Incidental text within a component remains usable anywhere in
-the basename, including the extension. The collector verifies the recorded
-bytes in place. Reopen ``PATH.companion.json`` with
+including underlying text from string-valued enums. It declines matches
+that occupy whole filename components separated by dots, underscores or
+hyphens. For other overlaps, including inside the extension, binding
+verifies the closed recording and creates a neutral sibling hard link.
+A companion bundle uses the path returned by binding. Keep the referenced
+file beside its manifests. Reopen ``PATH.companion.json`` with
 ``reconcile_companion(start_path, final_path, companion_path, inventory_path=...)``.
 The companion describes exact turn ownership. ``mcp_slots`` only authorizes
 capture. To require coverage, also put the concrete slot with ``profile: "mcp"``
@@ -88,7 +89,9 @@ import logging
 import os
 from pathlib import Path
 import re
+from secrets import choice
 import sqlite3
+from string import ascii_lowercase, digits
 from threading import Lock
 from uuid import uuid4
 
@@ -146,10 +149,11 @@ class _McpTurn:
     owner: _Lifetime
     execution: _McpOwner
     slot: str
-    path: Path
+    path: Path = field(repr=False)
     file_id: tuple[int, int]
     run_id: str
     turn_id: str
+    needs_alias: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +223,7 @@ def _mcp_private_parts(item):
             parts.append(value.decode("ascii", errors="ignore"))
         elif type(value) in (bool, float) or (type(value) is int and value.bit_length() < 534):
             parts.append(str(value))
-    return tuple(part for part in parts if part)
+    return tuple(part.casefold() for part in parts if part.strip("._-"))
 
 
 def _mcp_filename_has_private_part(name, private_parts):
@@ -238,6 +242,24 @@ def _mcp_filename_has_private_part(name, private_parts):
                 return True
             start = folded.find(private, start + 1)
     return False
+
+
+def _link_mcp_alias(path, private_parts):
+    alphabet = "".join(character for character in ascii_lowercase + digits if character not in private_parts)
+    if not alphabet:
+        raise ValueError("no neutral MCP filename characters available")
+    suffix = next(suffix for suffix in (".sqlite", ".db", "") if not any(part in suffix for part in private_parts))
+    for _ in range(32):
+        name = "".join(choice(alphabet) for _ in range(24)) + suffix
+        if any(part in name for part in private_parts):
+            continue
+        alias = path.with_name(name)
+        try:
+            os.link(path, alias, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        return alias
+    raise ValueError("could not reserve a neutral MCP filename")
 
 
 @contextmanager
@@ -260,8 +282,11 @@ def authorize_mcp_turn(turn, *, slot: str) -> Iterator[tuple[_ScopeContext, _Mcp
                     native = opened.scope
                     with scope.mcp_lock:
                         if scope.active and scope.mcp_owner is not None:
+                            folded_name = name.casefold()
+                            needs_alias = any(part in folded_name for part in scope.mcp_private_parts)
                             authorization = _McpTurn(scope, scope.mcp_owner, slot, path,
-                                                     (file_info.st_dev, file_info.st_ino), native.run_id, native.turn_id)
+                                                     (file_info.st_dev, file_info.st_ino), native.run_id,
+                                                     native.turn_id, needs_alias)
                             scope.mcp_turns[authorization] = None
             except _CAPTURE_ERRORS:
                 _logger.warning("Evidattice could not authorize the pytest MCP turn.")
@@ -281,6 +306,7 @@ def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = 
     with scope.mcp_lock:
         if not scope.active or scope.mcp_turns.get(authorization, False) is not None:
             return None
+    alias = None
     try:
         path = Path(path)
         path = path.parent.resolve(strict=True) / path.name
@@ -297,6 +323,14 @@ def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = 
         with scope.mcp_lock:
             if not scope.active or scope.mcp_turns.get(authorization, False) is not None:
                 return None
+            if authorization.needs_alias:
+                alias = _link_mcp_alias(path, scope.mcp_private_parts)
+                linked = snapshot_mcp_turn(alias, slot=authorization.slot, run_id=authorization.run_id,
+                                           turn_id=authorization.turn_id)
+                if (not os.path.samestat(before, alias.stat(follow_symlinks=False))
+                        or linked != {**source, "path": alias.name}):
+                    raise ValueError("MCP filename alias does not match the verified recording")
+                source = linked
             owner = authorization.execution
             binding = _mcp_owner_binding_id(source, suite_run_id=owner.suite_run_id,
                                             logical_slot=owner.logical_slot, attempt_id=owner.attempt_id)
@@ -305,9 +339,16 @@ def bind_mcp_turn(path, *, authorization: _McpTurn | None, run_id: str | None = 
                 BehaviorObservation(binding), defer=False,
             )
             scope.mcp_turns[authorization] = source
+            alias = None
     except (*_CAPTURE_ERRORS, TypeError):
         _logger.warning("Evidattice could not bind the pytest MCP turn.")
         return None
+    finally:
+        if alias is not None:
+            try:
+                alias.unlink(missing_ok=True)
+            except OSError:
+                _logger.warning("Evidattice could not remove an unused MCP recording alias.")
     return source.copy()
 
 
