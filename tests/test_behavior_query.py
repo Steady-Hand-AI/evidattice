@@ -359,6 +359,74 @@ def test_behavior_wal_reader_directory_continuity(tmp_path, case):
         assert result == ("present", int(case == "matching"), None)
 
 
+@pytest.mark.parametrize("item,alternate", [("widget", "other"), ("other", "widget")])
+@pytest.mark.parametrize("swap", [False, True], ids=["stable", "restored"])
+def test_behavior_wal_second_observer(tmp_path, item, alternate, swap):
+    source = tmp_path / "original" / "ledger.sqlite"
+    spare = tmp_path / "alternate" / "ledger.sqlite"
+    parked = tmp_path / "parked"
+    source.parent.mkdir()
+    spare.parent.mkdir()
+    with closing(_application(spare)) as replacement:
+        replacement.execute("INSERT INTO ledger VALUES (?)", (alternate,))
+        replacement.commit()
+
+    observed = {}
+
+    def factory():
+        if swap:
+            source.parent.rename(parked)
+            spare.parent.rename(source.parent)
+        try:
+            reader = _readonly(source)
+            observed["reader_rows"] = reader.execute("SELECT item FROM ledger").fetchall()
+        finally:
+            if swap:
+                source.parent.rename(spare.parent)
+                parked.rename(source.parent)
+        # A second read at the restored path can create both sidecars while
+        # the first connection still holds the replacement.
+        with closing(_readonly(source)) as observer:
+            observed["observer_rows"] = observer.execute("SELECT item FROM ledger").fetchall()
+        observed["sidecars"] = [suffix for suffix in ("-wal", "-shm") if Path(str(source) + suffix).is_file()]
+        return reader
+
+    def write(connection):
+        connection.execute("INSERT INTO ledger VALUES (?)", (item,))
+        connection.commit()
+        connection.close()
+
+    reports = {}
+    for mode in ("off", "on"):
+        path = source if mode == "on" else tmp_path / "off.sqlite"
+        with closing(_application(path)) as app:
+            body = sha256(getsource(write).encode()).hexdigest()
+            if mode == "on":
+                result = _capture(tmp_path, app, _query(factory, source), write)
+            else:
+                write(app)
+        with closing(_readonly(path)) as owner:
+            reports[mode] = {"body_sha256": body, "rows": owner.execute("SELECT item FROM ledger").fetchall()}
+
+    recording = tmp_path / "detached" / "behavior.sqlite"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        commits, = db.execute("SELECT count(*) FROM events WHERE kind='db.commit'").fetchone()
+        snapshots = [json.loads(details)["adapter"]["rows"] for (details,) in db.execute(
+            "SELECT details_json FROM events WHERE kind='state.snapshot'"
+        )]
+    (tmp_path / "observer-native.json").write_text(json.dumps(reports))
+    (tmp_path / "observer-reader.json").write_text(json.dumps({
+        "swap": swap, **observed, "commits": commits, "snapshots": snapshots, "recorded": result,
+    }))
+    assert reports["off"] == reports["on"] and reports["on"]["rows"] == [(item,)]
+    assert observed["reader_rows"] == [(alternate if swap else item,)]
+    assert observed["observer_rows"] == [(item,)] and observed["sidecars"] == ["-wal", "-shm"]
+    assert commits == 1
+    matches = int(item == "widget")
+    assert result == (("missing", None, "unsupported_db_mode") if swap else ("present", matches, None))
+    assert snapshots == ([] if swap else [matches])
+
+
 def _check_snapshot(query, writer):
     # Commit through a different connection after the reader establishes its snapshot.
     class RacingCursor:

@@ -32,6 +32,7 @@ def _directory_state(database):
 
 def _same_directories(state):
     parents, containing, absent = state
+    changed = set()
     for path, before in parents.items():
         current = path.lstat()
         if not os.path.samestat(before, current):
@@ -45,7 +46,11 @@ def _same_directories(state):
         # Even a read-only connection can create WAL sidecars on first use.
         if path == containing and not any(p.is_file() for p in absent):
             return False
-    return True
+        changed.add(path)
+    # A rename also changes the entry in the parent. A second reader can
+    # create sidecars after restoration, masking the moved directory's own
+    # timestamp pattern. Never excuse changes at both levels together.
+    return all(path.parent not in changed for path in changed)
 
 
 @dataclass(frozen=True, slots=True)
