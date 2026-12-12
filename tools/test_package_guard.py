@@ -89,7 +89,7 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 68)
+        self.assertEqual(len(wheel_members), 72)
         self.assertIn("evidattice/behavior.py", wheel_members)
         for name in ("pytest_scope.py", "_pytest_inventory.py", "_pytest_distributed.py"):
             self.assertIn(f"evidattice/{name}", wheel_members)
@@ -98,6 +98,7 @@ class PackageGuardTests(unittest.TestCase):
         sdist_members = {entry["path"] for entry in result["sdist"]["members"]}
         self.assertGreater(len(sdist_members), 140)
         for name in ("_behavior_authority.py", "_behavior_coverage.py", "_behavior_retention.py", "_behavior_writer.py",
+                     "adapters.py", "_behavior_operations.py", "_behavior_query.py", "_behavior_sink.py",
                      "_metric_admissibility.py", "stage1_vocabulary.json"):
             with self.subTest(name=name):
                 self.assertIn(f"evidattice/{name}", wheel_members)
