@@ -30,6 +30,12 @@ class HTTPClient:
         if type(client) not in (HTTPConnection, HTTPSConnection):
             window.partial("client_unverified")
 
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._client, name, value)
+
     def __getattr__(self, name):
         if name in ("putrequest", "endheaders", "send"):
             self._window.partial("client_unverified")
@@ -44,12 +50,13 @@ class HTTPClient:
 
     def request(self, *args, **kwargs):
         self.finish()
+        headers = args[3] if len(args) > 3 else kwargs.get("headers", {})
         if self._correlate is not None:
             try:
-                self._correlate(args[3] if len(args) > 3 else kwargs.get("headers", {}))
+                self._correlate(headers)
             except Exception:
                 self._window.partial("correlation_failed")
-        self._window.event("http.start")
+        self._window.event("http.start", headers=headers)
         self._started = monotonic_ns()
         try:
             return self._client.request(*args, **kwargs)
@@ -87,6 +94,12 @@ class _Cursor:
         self._cursor = cursor
         self.connection = connection
 
+    def __setattr__(self, name, value):
+        if name in ("_cursor", "connection"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._cursor, name, value)
+
     def __getattr__(self, name):
         return getattr(self._cursor, name)
 
@@ -122,6 +135,18 @@ class SQLiteConnection:
         if type(connection) is not sqlite3.Connection or getattr(connection, "autocommit", None) is False:
             self._unverified("unsupported_db_mode")
         self._check()
+
+    def __setattr__(self, name, value):
+        if name.startswith("_") or name == "connection":
+            object.__setattr__(self, name, value)
+        elif name in ("isolation_level", "autocommit"):
+            # The driver can commit as part of the assignment itself. Observe
+            # that transition without issuing a second operation on the client.
+            self._observe(setattr, "COMMIT", (self.connection, name, value), {})
+            if getattr(self.connection, "autocommit", None) is False:
+                self._unverified("unsupported_db_mode")
+        else:
+            setattr(self.connection, name, value)
 
     def __getattr__(self, name):
         return getattr(self.connection, name)
@@ -244,9 +269,12 @@ class WorkerQueue:
         self._window = window
         self._lock = Lock()
         self._pending = defaultdict(deque)
+        self._reserved = set()
+        self._ambiguous = set()
         self._outstanding = 0
         self._next = 0
         self._busy = 0
+        self._getting = 0
         self._putting = 0
         self._joined = False
         self._tracked = True
@@ -272,7 +300,12 @@ class WorkerQueue:
             if self._outstanding < 4096:
                 self._next += 1
                 message = self._next
-                self._pending[id(item)].append(message)
+                entries = self._pending[id(item)]
+                # Concurrent puts can insert in the opposite order to reservation.
+                if entries and entries[-1] in self._reserved:
+                    self._ambiguous.add(id(item))
+                entries.append(message)
+                self._reserved.add(message)
                 self._outstanding += 1
             else:
                 self._partial("messages_dropped", lost=1)
@@ -288,6 +321,7 @@ class WorkerQueue:
         with self._lock:
             self._putting -= 1
             if message is not None:
+                self._reserved.discard(message)
                 self._window.event("messaging.enqueue", message=message)
         return result
 
@@ -300,14 +334,26 @@ class WorkerQueue:
             self._partial("worker_untracked")
             return None
         if cancelled is None:
+            # A different get may have popped the very same object but not
+            # returned yet. Keep the observations without guessing links.
+            if self._getting and len(entries) > 1:
+                self._ambiguous.add(key)
             message = entries.popleft()
+            if key in self._ambiguous:
+                self._partial("delivery_ambiguous")
+                fields = {}
+            else:
+                fields = {"message": message}
         else:
             entries.remove(cancelled)
-            message = None
+            message = cancelled
+            fields = None
+        self._reserved.discard(message)
         self._outstanding -= 1
         if not entries:
             del self._pending[key]
-        return message
+            self._ambiguous.discard(key)
+        return fields
 
     def worker(self, handler):
         """Return a callable consuming one item and acknowledging in finally."""
@@ -315,28 +361,31 @@ class WorkerQueue:
             # A native join can succeed while a worker is still waiting on get.
             with self._lock:
                 self._busy += 1
+                self._getting += 1
             try:
                 item = self._queue.get(*args, **kwargs)
             except BaseException:
                 with self._lock:
+                    self._getting -= 1
                     self._busy -= 1
                 raise
             with self._lock:
-                message = self._take(id(item))
-                if message is not None:
-                    self._window.event("messaging.consume", message=message)
+                self._getting -= 1
+                fields = self._take(id(item))
+                if fields is not None:
+                    self._window.event("messaging.consume", **fields)
             try:
                 return handler(item)
             except BaseException:
-                if message is not None:
-                    self._window.event("messaging.error", message=message, error="exception")
+                if fields is not None:
+                    self._window.event("messaging.error", error="exception", **fields)
                 raise
             finally:
                 with self._lock:
                     self._busy -= 1
                     self._queue.task_done()
-                    if message is not None:
-                        self._window.event("messaging.ack", message=message)
+                    if fields is not None:
+                        self._window.event("messaging.ack", **fields)
 
         return run
 

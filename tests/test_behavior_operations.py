@@ -30,6 +30,11 @@ def service():
             if self.path == "/disconnect":
                 self.close_connection = True
                 return
+            if self.path == "/slow":
+                Event().wait(0.25)
+                self.send_response(204)
+                self.end_headers()
+                return
             self.send_response(503 if self.path.startswith("/retry") else 201)
             self.end_headers()
 
@@ -183,6 +188,163 @@ def test_behavior_operations_preserve_native_results_and_ownership(tmp_path, ser
         ).fetchall()
         assert [row[0] for row in links] == enqueued
         assert len({row[1] for row in links}) == 2 and [row[2] for row in links] == [3, 4]
+
+
+def _request_with_timeout(client):
+    outcomes = []
+    for timeout in (0.05, 3):
+        client.timeout = timeout
+        client.request("POST", "/slow")
+        try:
+            with client.getresponse() as response:
+                outcomes.append(response.status)
+        except TimeoutError as exc:
+            outcomes.append(type(exc).__name__)
+        finally:
+            client.close()
+    return outcomes
+
+
+def test_behavior_http_settings_and_native_timeout(tmp_path, service):
+    address, received = service
+    path = tmp_path / "timeout.sqlite"
+    pairs = {}
+    for mode in ("off", "on"):
+        received.clear()
+        with closing(HTTPConnection(*address, timeout=5)) as raw:
+            with _capture(path) if mode == "on" else Adapters(None) as setup:
+                client = setup.http(raw, exclusive=True, exposed=True)
+                result = _request_with_timeout(client)
+            pairs[mode] = {"body_sha256": sha256(getsource(_request_with_timeout).encode()).hexdigest(),
+                           "outcomes": result, "requests": received.copy(), "timeout": raw.timeout}
+    (tmp_path / "http-comparison.json").write_text(json.dumps(pairs))
+    assert pairs["off"]["outcomes"] == ["TimeoutError", 204]
+    assert pairs["on"] == pairs["off"]
+    assert pairs["on"]["requests"] == ["/slow", "/slow"] and pairs["on"]["timeout"] == 3
+    with _reopen(path) as db:
+        assert _counts(db)["http.attempt"] == ("present", 2)
+        attempts = _events(db, "http.attempt")
+        assert [(a["status"], a["error"]) for a in attempts] == [(None, "timeout"), (204, None)]
+        assert all(type(a["elapsed_ns"]) is int and a["elapsed_ns"] > 0 for a in attempts)
+        assert db.execute(
+            "SELECT status, native_outcome, exception_type FROM operations ORDER BY started_at"
+        ).fetchall() == [("timeout", "timeout", "TimeoutError"), ("returned", "204", None)]
+
+
+def _post_requests(client):
+    result = []
+    for request in ("first", "again", "independent"):
+        client.request("POST", "/accept?key=" + _PRIVATE, headers={"X-Request-ID": request})
+        with client.getresponse() as response:
+            result.append(response.status)
+    return result
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_behavior_http_approved_subjects(tmp_path, service, complete):
+    address, received = service
+    path = tmp_path / "subjects.sqlite"
+    approved = {"first": _PRIVATE, "again": _PRIVATE}
+    if complete:
+        approved["independent"] = "unrelated"
+    pairs = {}
+    for mode in ("off", "on"):
+        received.clear()
+        with closing(HTTPConnection(*address, timeout=3)) as raw:
+            with _capture(path) if mode == "on" else Adapters(None) as setup:
+                mapping = approved.copy()
+                client = setup.http(raw, exclusive=True, exposed=True,
+                                    request_header="x-request-id", subjects=mapping)
+                mapping.clear()
+                result = _post_requests(client)
+            pairs[mode] = {"body_sha256": sha256(getsource(_post_requests).encode()).hexdigest(),
+                           "statuses": result, "requests": received.copy()}
+    (tmp_path / "subjects-comparison.json").write_text(json.dumps(pairs))
+    assert pairs["on"] == pairs["off"]
+    assert pairs["on"]["statuses"] == [201, 201, 201]
+    assert pairs["on"]["requests"] == ["/accept"] * 3
+    with _reopen(path) as db:
+        links = db.execute(
+            "SELECT a.object_id, b.object_id FROM operations o "
+            "LEFT JOIN event_objects a ON o.start_event_id=a.event_id AND a.qualifier='subject' "
+            "LEFT JOIN event_objects b ON o.end_event_id=b.event_id AND b.qualifier='subject' "
+            "WHERE o.kind='http' ORDER BY o.started_at"
+        ).fetchall()
+        assert len(links) == 3 and all(start == end for start, end in links)
+        first, retry, other = (start for start, end in links)
+        assert first and first == retry
+        assert len(_events(db, "http.attempt")) == 3
+        if complete:
+            assert other and other != first
+            assert _counts(db)["http.attempt"] == ("present", 3)
+        else:
+            assert other is None and _counts(db)["http.attempt"] == ("missing", None)
+            assert db.execute("SELECT reason FROM coverage").fetchone() == ("subject_unresolved",)
+    assert b"/accept?key=" not in path.read_bytes() and b"unrelated" not in path.read_bytes()
+
+
+def _change_settings(db):
+    cursor = db.cursor()
+    db.row_factory = sqlite3.Row
+    inherited = db.execute("SELECT 1 AS n").fetchone()
+    cursor.row_factory = sqlite3.Row
+    chosen = cursor.execute("SELECT 2 AS n").fetchone()
+    cursor.execute("INSERT INTO ledger VALUES ('discard')")
+    db.rollback()
+    db.execute("INSERT INTO ledger VALUES ('survive')")
+    active = db.in_transaction
+    db.isolation_level = None
+    return {"rows": [[type(row).__name__, row[0]] for row in (inherited, chosen)],
+            "transactions": [active, db.in_transaction]}
+
+
+def test_behavior_sqlite_settings_preserve_native_commit(tmp_path):
+    path = tmp_path / "settings.sqlite"
+    pairs = {}
+    for mode in ("off", "on"):
+        ledger = tmp_path / f"{mode}.db"
+        with closing(sqlite3.connect(ledger)) as raw:
+            raw.execute("CREATE TABLE ledger(item TEXT)")
+            with _capture(path) if mode == "on" else Adapters(None) as setup:
+                db = setup.sqlite(raw, exclusive=True)
+                result = _change_settings(db)
+            result.update(isolation=raw.isolation_level, factory=raw.row_factory is sqlite3.Row,
+                          body_sha256=sha256(getsource(_change_settings).encode()).hexdigest())
+        with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as reader:
+            result["durable"] = [row[0] for row in reader.execute("SELECT item FROM ledger")]
+        pairs[mode] = result
+    (tmp_path / "sqlite-settings-comparison.json").write_text(json.dumps(pairs))
+    assert pairs["off"]["rows"] == [["Row", 1], ["Row", 2]]
+    assert pairs["off"]["durable"] == ["survive"] and pairs["off"]["transactions"] == [True, False]
+    assert pairs["off"]["factory"] and pairs["off"]["isolation"] is None
+    assert pairs["on"] == pairs["off"]
+    with _reopen(path) as db:
+        assert _counts(db) == {"db.begin": ("present", 2), "db.commit": ("present", 1),
+                               "db.rollback": ("present", 1)}
+
+
+def test_behavior_sqlite_outer_transaction_links(tmp_path):
+    path = tmp_path / "links.sqlite"
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as raw, _capture(path) as setup:
+        connection = setup.sqlite(raw, exclusive=True)
+        connection.execute("CREATE TABLE ledger(item TEXT)")
+        connection.execute("INSERT INTO ledger VALUES ('discard')")
+        connection.rollback()
+        with connection:
+            connection.execute("INSERT INTO ledger VALUES ('later')")
+    with _reopen(path) as db:
+        events = db.execute(
+            "SELECT kind,object_id FROM events JOIN event_objects USING(event_id) "
+            "WHERE kind IN ('db.begin','db.commit','db.rollback') ORDER BY monotonic_ns"
+        ).fetchall()
+        assert [kind for kind, _ in events] == ["db.begin", "db.rollback", "db.begin", "db.commit"]
+        first, abort, second, commit = [obj for _, obj in events]
+        assert first == abort and second == commit and first != second
+        assert db.execute(
+            "SELECT a.kind,b.kind FROM event_edges e JOIN events a ON a.event_id=e.source_event_id "
+            "JOIN events b ON b.event_id=e.target_event_id WHERE e.witness_event_id=b.event_id "
+            "AND e.qualifier='transaction' ORDER BY a.monotonic_ns"
+        ).fetchall() == [("db.begin", "db.rollback"), ("db.begin", "db.commit")]
 
 
 @pytest.mark.parametrize("case", ["hidden", "outside", "unfinished"])
@@ -401,3 +563,115 @@ def test_behavior_failed_sqlite_insert_retains_begin_and_rollback(tmp_path):
     with _reopen(path) as db:
         assert _counts(db) == {"db.begin": ("present", 1), "db.commit": ("present", 0),
                                "db.rollback": ("present", 1)}
+
+
+def _queue_batch(jobs, worker, first, second, paused, resume, case):
+    handled = []
+
+    def accept(item):
+        assert item is first
+        handled.append("accepted")
+        return "ok"
+
+    def reject(item):
+        assert item is second
+        handled.append("rejected")
+        raise ValueError(_PRIVATE)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if case == "producers":
+            put = pool.submit(jobs.put, first)
+            try:
+                assert paused.wait(5)
+                pool.submit(jobs.put, second).result(timeout=5)
+            finally:
+                resume.set()
+            put.result(timeout=5)
+        else:
+            jobs.put(first)
+            jobs.put(second)
+        success = pool.submit(worker(accept))
+        try:
+            if case in ("consumers", "distinct"):
+                assert paused.wait(5)
+            else:
+                assert success.result(timeout=5) == "ok"
+            with pytest.raises(ValueError) as error:
+                pool.submit(worker(reject)).result(timeout=5)
+            assert str(error.value) == _PRIVATE
+        finally:
+            resume.set()
+        assert success.result(timeout=5) == "ok"
+    assert jobs.unfinished_tasks == 0
+    jobs.join()
+    return {"handled": handled, "unfinished": jobs.unfinished_tasks, "error": type(error.value).__name__}
+
+
+@pytest.mark.parametrize("case", ["consumers", "distinct", "sequential", "producers"])
+def test_behavior_queue_delivery_identity_under_overlap(tmp_path, case):
+    path = tmp_path / "overlap.sqlite"
+    comparison = {}
+    for mode in ("off", "on"):
+        raw, paused, resume = Queue(), Event(), Event()
+        first = [_PRIVATE]
+        second = first.copy() if case == "distinct" else first
+        native_get, native_put = raw.get, raw.put
+
+        def pause_first():
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(5)
+
+        def get():
+            item = native_get(timeout=5)
+            pause_first()
+            return item
+
+        def put(item):
+            pause_first()
+            native_put(item)
+
+        def native_worker(handler):
+            def run():
+                item = raw.get()
+                try:
+                    return handler(item)
+                finally:
+                    raw.task_done()
+            return run
+
+        if case in ("consumers", "distinct"):
+            # The second handler fails before the first pop returns to the observer.
+            raw.get = get
+        if case == "producers":
+            raw.put = put
+        with _capture(path) if mode == "on" else nullcontext(None) as setup:
+            jobs = setup.queue(raw, exclusive=True) if setup else raw
+            worker = jobs.worker if setup else native_worker
+            outcome = _queue_batch(jobs, worker, first, second, paused, resume, case)
+            outcome["body_sha256"] = sha256(getsource(_queue_batch).encode()).hexdigest()
+            comparison[mode] = outcome
+
+    assert comparison["off"] == comparison["on"]
+    reversed_order = case in ("consumers", "distinct")
+    assert outcome["handled"] == (["rejected", "accepted"] if reversed_order else ["accepted", "rejected"])
+    (tmp_path / "queue-comparison.json").write_text(json.dumps(comparison))
+    with _reopen(path) as db:
+        links = db.execute(
+            "SELECT kind, json_extract(details_json, '$.adapter.message'), object_id FROM events "
+            "LEFT JOIN (SELECT * FROM event_objects WHERE qualifier='message') USING(run_id, execution_id, event_id) "
+            "WHERE kind IN ('messaging.enqueue','messaging.consume','messaging.error','messaging.ack') "
+            "ORDER BY monotonic_ns"
+        ).fetchall()
+        enqueued = [(number, obj) for kind, number, obj in links if kind == "messaging.enqueue"]
+        assert len(enqueued) == 2 and all(enqueued[0][i] != enqueued[1][i] for i in (0, 1))
+        ambiguous = case in ("consumers", "producers")
+        order = enqueued[::-1] if reversed_order else enqueued
+        for kind, expected in (("enqueue", enqueued), ("consume", order), ("ack", order), ("error", [enqueued[1]])):
+            key = "messaging." + kind
+            actual = [(number, obj) for name, number, obj in links if name == key]
+            assert actual == ([(None, None)] * len(expected) if ambiguous and kind != "enqueue" else expected)
+            assert _counts(db)[key] == (("missing", None) if ambiguous else ("present", len(expected)))
+        assert db.execute("SELECT status, reason FROM coverage").fetchone() == (
+            ("partial", "delivery_ambiguous") if ambiguous else ("complete", None)
+        )

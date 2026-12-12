@@ -2,6 +2,8 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from hashlib import sha256
+from inspect import getsource
 import json
 import os
 from pathlib import Path
@@ -221,6 +223,77 @@ def test_behavior_state_refuses_mismatched_application_database(tmp_path):
         assert application.execute("SELECT item FROM ledger").fetchall() == [("widget",)]
 
 
+@pytest.mark.parametrize("swap", [False, True])
+def test_behavior_wal_target_survives_reader_open(tmp_path, swap):
+    path = tmp_path / "on.sqlite"
+    original = tmp_path / "committed.sqlite"
+    empty = tmp_path / "empty.sqlite"
+    with closing(_application(empty)):
+        pass
+
+    def factory():
+        if swap:
+            path.rename(original)
+            empty.rename(path)
+        return _readonly(path)
+
+    def write_and_close(connection):
+        connection.execute("INSERT INTO ledger VALUES ('widget')")
+        connection.commit()
+        connection.close()
+
+    reports = {}
+    for mode in ("off", "on"):
+        source = tmp_path / f"{mode}.sqlite"
+        with closing(_application(source)) as app:
+            body = sha256(getsource(write_and_close).encode()).hexdigest()
+            if mode == "on":
+                result = _capture(tmp_path, app, _query(factory, path), write_and_close)
+            else:
+                write_and_close(app)
+        # Reopen both stores as the test owner after the recorder has closed.
+        with closing(sqlite3.connect(original if mode == "on" and swap else source)) as check:
+            reports[mode] = {"body_sha256": body, "rows": check.execute("SELECT item FROM ledger").fetchall()}
+    (tmp_path / "wal-comparison.json").write_text(json.dumps(reports))
+    assert reports["off"] == reports["on"] and reports["on"]["rows"] == [("widget",)]
+    with closing(sqlite3.connect(path)) as current:
+        assert current.execute("SELECT count(*) FROM ledger").fetchone() == (0 if swap else 1,)
+    recording = tmp_path / "detached" / "behavior.sqlite"
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        assert reader.execute("SELECT count(*) FROM events WHERE kind='db.commit'").fetchone() == (1,)
+    assert result == (("missing", None, "unsupported_db_mode") if swap else ("present", 1, None))
+
+
+def test_behavior_wal_rejects_swapped_back_reader(tmp_path):
+    path = tmp_path / "on.sqlite"
+    original = tmp_path / "committed.sqlite"
+    empty = tmp_path / "empty.sqlite"
+    with closing(_application(empty)):
+        pass
+    opened = []
+
+    def factory():
+        path.rename(original)
+        empty.rename(path)
+        reader = _readonly(path)
+        # The handle still points at the replacement after restoring the name.
+        opened.append(reader.execute("SELECT count(*) FROM ledger").fetchone())
+        path.rename(empty)
+        original.rename(path)
+        return reader
+
+    def write(connection):
+        _insert(connection)
+        connection.close()
+
+    with closing(_application(path)) as writer:
+        result = _capture(tmp_path, writer, _query(factory, path), write)
+    with closing(sqlite3.connect(path)) as owner:
+        assert owner.execute("SELECT item FROM ledger").fetchall() == [("widget",)]
+    assert opened == [(0,)]
+    assert result == ("missing", None, "unsupported_db_mode")
+
+
 def _check_snapshot(query, writer):
     # Commit through a different connection after the reader establishes its snapshot.
     class RacingCursor:
@@ -248,7 +321,7 @@ def _check_snapshot(query, writer):
 
 
 @contextmanager
-def _postgres():
+def _postgres(setup_report=None):
     """Create the live local service only in the explicit PG_BIN selection."""
     import psycopg
 
@@ -275,7 +348,11 @@ def _postgres():
                 owner.execute("ALTER ROLE observer SET default_transaction_isolation='repeatable read'")
                 owner.execute("ALTER ROLE observer SET statement_timeout='500ms'")
                 assert owner.execute("SHOW listen_addresses").fetchone() == ("",)
-                yield root, owner, time.monotonic() - started
+                elapsed = time.monotonic() - started
+                if setup_report is not None:
+                    setup_report.write_text(json.dumps({"setup_seconds": elapsed, "driver": psycopg.__version__,
+                                                        "version": owner.execute("SHOW server_version").fetchone()[0]}))
+                yield root, owner, elapsed
         finally:
             run("pg_ctl", "-m", "fast", "-w", "stop")
 
@@ -371,6 +448,80 @@ def test_behavior_sqlite_native_ledger(tmp_path, monkeypatch):
 
 
 if "PG_BIN" in os.environ:
+    def test_behavior_postgresql_application_read_only(tmp_path):
+        import psycopg
+
+        def transact(connection):
+            connection.read_only = True
+            setting, = connection.execute("SELECT current_setting('transaction_read_only')").fetchone()
+            try:
+                connection.execute("INSERT INTO ledger VALUES ('blocked')")
+            except psycopg.errors.ReadOnlySqlTransaction as exc:
+                error = exc.sqlstate
+                connection.rollback()
+            else:
+                error = None
+                connection.commit()
+            connection.read_only = False
+            connection.execute("INSERT INTO ledger VALUES ('widget')")
+            connection.commit()
+            return setting, error
+
+        reports = {}
+        with _postgres(tmp_path / "pg-setup.json") as (socket, owner, _):
+            def reader():
+                return psycopg.connect(host=socket, dbname="postgres", user="observer")
+
+            query = _query(reader, "postgres", dialect="postgresql")
+            for mode in ("off", "on"):
+                owner.execute("DELETE FROM ledger")
+                with closing(psycopg.connect(host=socket, dbname="postgres", user="actor")) as app:
+                    outcomes = []
+                    body = sha256(getsource(transact).encode()).hexdigest()
+                    if mode == "on":
+                        result = _capture(tmp_path, app, query, lambda db: outcomes.append(transact(db)))
+                    else:
+                        outcomes.append(transact(app))
+                    assert app.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+                rows = owner.execute("SELECT item FROM ledger ORDER BY item").fetchall()
+                reports[mode] = {"body_sha256": body, "native": outcomes, "rows": rows}
+        (tmp_path / "pg-settings-comparison.json").write_text(json.dumps(reports))
+        assert reports["off"] == reports["on"]
+        assert reports["on"]["native"] == [("on", "25006")] and reports["on"]["rows"] == [("widget",)]
+        assert result == ("present", 1, None)
+
+    def test_behavior_postgresql_population_visibility(tmp_path):
+        import psycopg
+
+        reports = {}
+        with _postgres(tmp_path / "pg-setup.json") as (socket, owner, _):
+            def reader():
+                return psycopg.connect(host=socket, dbname="postgres", user="observer")
+
+            for mode in ("empty", "matching", "filtered"):
+                folder = tmp_path / mode
+                folder.mkdir()
+                owner.execute("DELETE FROM ledger")
+                if mode == "filtered":
+                    owner.execute("ALTER TABLE ledger ENABLE ROW LEVEL SECURITY")
+                    owner.execute("CREATE POLICY actor_all ON ledger TO actor USING (true)")
+                    owner.execute("CREATE POLICY visible ON ledger FOR SELECT TO observer USING (item <> 'widget')")
+                subject = "absent" if mode == "empty" else "widget"
+                query = _query(reader, "postgres", dialect="postgresql", subject=subject)
+                with closing(psycopg.connect(host=socket, dbname="postgres", user="actor")) as app:
+                    result = _capture(folder, app, query, _insert)
+                sql = "SELECT count(*) FROM ledger WHERE item = %s"
+                with closing(reader()) as observer:
+                    visible, = observer.execute(sql, (subject,)).fetchone()
+                committed, = owner.execute(sql, (subject,)).fetchone()
+                reports[mode] = {"owner": committed, "observer": visible, "recorded": result}
+        (tmp_path / "pg-visibility.json").write_text(json.dumps(reports))
+        assert reports == {
+            "empty": {"owner": 0, "observer": 0, "recorded": ("present", 0, None)},
+            "matching": {"owner": 1, "observer": 1, "recorded": ("present", 1, None)},
+            "filtered": {"owner": 1, "observer": 0, "recorded": ("missing", None, "unsupported_db_mode")},
+        }
+
     def test_behavior_postgresql_native_ledger_and_isolation(tmp_path, monkeypatch):
         import psycopg
 

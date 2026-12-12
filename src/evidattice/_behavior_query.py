@@ -12,6 +12,13 @@ from time import monotonic
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,62}")
 
 
+def _same_file(path, before):
+    # A rename away and back can restore the inode while the reader still
+    # holds the replacement. Refuse a changed file even if its name returned.
+    current = os.stat(path)
+    return os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns
+
+
 @dataclass(frozen=True, slots=True)
 class QueryResult:
     count: int | None
@@ -62,7 +69,7 @@ class StateQuery:
             return None
         return "subject_unresolved"
 
-    def _verified(self, reader, cursor, application):
+    def _verified(self, reader, cursor, application, target):
         if self.dialect == "sqlite":
             if reader.in_transaction:
                 return False
@@ -75,7 +82,7 @@ class StateQuery:
             )
             filename, query_only, dirty, journal = cursor.fetchone()
             return (query_only == 1 and dirty == 0 and journal == "wal" and bool(filename)
-                    and os.path.samefile(filename, self.database))
+                    and os.path.samefile(filename, self.database) and _same_file(filename, target))
 
         # In psycopg, a non-autocommit SELECT starts the transaction. A reader
         # already in a transaction could have a snapshot older than the commit.
@@ -83,29 +90,40 @@ class StateQuery:
         if (reader.autocommit or info.transaction_status != 0 or info.dbname != self.database
                 or (info.host, info.port, info.dbname) != (app.host, app.port, app.dbname)):
             return False
+        # SELECT privilege alone does not establish visibility of all rows.
+        # Check the observer's effective policy in this same snapshot.
+        table = f'public."{self.table}"'
         cursor.execute(
             "SELECT current_database(), current_setting('transaction_read_only'), "
             "current_setting('transaction_isolation'), "
             "(SELECT setting::int BETWEEN 1 AND 10000 FROM pg_settings WHERE name='statement_timeout'), "
             "has_table_privilege(%s, 'INSERT, UPDATE, DELETE, TRUNCATE') "
-            "OR has_any_column_privilege(%s, 'INSERT, UPDATE')",
-            (f'public."{self.table}"', f'public."{self.table}"'),
+            "OR has_any_column_privilege(%s, 'INSERT, UPDATE') "
+            "OR pg_catalog.row_security_active(%s::regclass)",
+            (table, table, table),
         )
-        name, readonly, isolation, bounded, writes = cursor.fetchone()
+        name, readonly, isolation, bounded, unsafe = cursor.fetchone()
         return (name == self.database and readonly == "on" and isolation in ("repeatable read", "serializable")
-                and bounded is True and writes is False)
+                and bounded is True and unsafe is False)
 
-    def read(self, *, application) -> QueryResult:
+    def read(self, *, application, target=None) -> QueryResult:
         """Read one snapshot after the owning adapter establishes commit and worker barriers."""
         try:
             reason = self.mode_reason(application=application)
             if reason:
                 return QueryResult(None, reason)
+            # A writer can legitimately change the file before committing and
+            # closing. Check the binding, then pin metadata for this read only.
+            if self.dialect == "sqlite":
+                before = os.stat(self.database)
+                if target is not None and not os.path.samestat(target, before):
+                    return QueryResult(None, "unsupported_db_mode")
+                target = before
             reader = self.factory()
             if reader is application or getattr(reader, "connection", None) is application:
                 return QueryResult(None, "unsupported_db_mode")
             with closing(reader), closing(reader.cursor()) as cursor:
-                if not self._verified(reader, cursor, application):
+                if not self._verified(reader, cursor, application, target):
                     return QueryResult(None, "unsupported_db_mode")
                 schema, marker = ("main", "?") if self.dialect == "sqlite" else ("public", "%s")
                 # Qualify the column. SQLite otherwise treats a missing
@@ -120,6 +138,8 @@ class StateQuery:
                 for count in range(self.limit + 1):
                     row = cursor.fetchone()
                     if row is None:
+                        if self.dialect == "sqlite" and not _same_file(self.database, target):
+                            return QueryResult(None, "unsupported_db_mode")
                         return QueryResult(count, None)
                     if type(row) is not tuple or len(row) != 1 or type(row[0]) is not int or row[0] != 1:
                         return QueryResult(None, "state_read_failed")
@@ -139,6 +159,12 @@ class PostgreSQLConnection:
         self.committed = False
         self._supported = (type(connection).__module__, type(connection).__name__) == ("psycopg", "Connection")
         self._check()
+
+    def __setattr__(self, name, value):
+        if name.startswith("_") or name in ("connection", "committed"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self.connection, name, value)
 
     def __getattr__(self, name):
         if name in ("cursor", "transaction", "pipeline"):

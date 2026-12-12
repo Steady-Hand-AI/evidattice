@@ -50,6 +50,9 @@ class _Window:
         self._lock = RLock()
         self._closed = False
         self._messages = {}
+        self.http_subjects = None
+        self._approved = {}
+        self._begin = None
         self._start = None
         self.sink = None
         if self.scenario is None:
@@ -61,7 +64,7 @@ class _Window:
                 predicate=predicate, window_start=start, window_end=start + timedelta(days=1),
                 expected_inputs=inputs, terminal_barrier=barrier,
             )
-            self.subject = self.scenario.record_object(family + ".subject")
+            self.subject = None if family in ("db", "http") else self.scenario.record_object(family + ".subject")
         except _CAPTURE_ERRORS:
             self.scenario = None
             self.reason = "capture_unavailable"
@@ -83,7 +86,42 @@ class _Window:
             observation, defer=False, producer_id=self.source, adapter=fields,
         )
 
-    def event(self, kind, *, payload=MISSING, **fields):
+    def _http_subject(self, headers):
+        # Match only the fixture's explicit mapping. Never retain headers,
+        # lookup values or labels in an event, object key or operation.
+        header, approved = self.http_subjects
+        if type(headers) is dict and len(headers) <= 100:
+            values = [v for k, v in headers.items()
+                      if type(k) is str and len(k) <= 128 and k.lower() == header]
+            if len(values) == 1 and _identifier(values[0]) and values[0] in approved:
+                label = approved[values[0]]
+                if label not in self._approved:
+                    self._approved[label] = self.scenario.record_object("http.subject")
+                return self._approved[label]
+        self.partial("subject_unresolved")
+        return None
+
+    def _link_subject(self, event, kind, headers):
+        if self.family == "db":
+            if kind == "db.begin":
+                self.subject = self.scenario.record_object("transaction")
+                self._begin = event
+            elif self._begin is None:
+                return
+            else:
+                begin, self._begin = self._begin, None
+                self.scenario.link_events(begin, event, witness=event, relation="parent", qualifier="transaction")
+        elif self.family == "http":
+            if self.http_subjects is None:
+                if self.subject is None:
+                    self.subject = self.scenario.record_object("http.client")
+                return self.scenario.link_event_object(event, self.subject, qualifier="client")
+            if kind == "http.start":
+                self.subject = self._http_subject(headers)
+        if self.subject is not None:
+            self.scenario.link_event_object(event, self.subject, qualifier="subject")
+
+    def event(self, kind, *, payload=MISSING, headers=None, **fields):
         with self._lock:
             if self.scenario is None or self._closed:
                 return
@@ -93,7 +131,7 @@ class _Window:
             try:
                 event = self._observe(kind, fields, payload=payload)
                 self.events.append(event.event_id)
-                self.scenario.link_event_object(event, self.subject, qualifier="subject")
+                self._link_subject(event, kind, headers)
                 if kind in self.counts:
                     self.counts[kind] += 1
                 if self.family == "http":
@@ -120,6 +158,8 @@ class _Window:
         if self.sink is not None:
             self.sink.attempt(event)
         error = fields["error"]
+        status = "timeout" if error == "timeout" else "exception" if error else "returned"
+        exception = "TimeoutError" if error == "timeout" else error
         with self.scenario._write() as connection:
             if error == "incomplete":
                 connection.execute(
@@ -135,8 +175,8 @@ class _Window:
                 "SELECT a.run_id,a.execution_id,?,'http',a.event_id,b.event_id,a.observed_at,b.observed_at,?,?,?,? "
                 "FROM events a JOIN events b USING(run_id,execution_id) "
                 "WHERE a.run_id=? AND a.execution_id=? AND a.event_id=? AND b.event_id=?",
-                (uuid4().hex, fields["elapsed_ns"], "exception" if error else "returned",
-                 error or str(fields["status"]), error, event._run_id, event._execution_id, start, event.event_id),
+                (uuid4().hex, fields["elapsed_ns"], status, error or str(fields["status"]),
+                 exception, event._run_id, event._execution_id, start, event.event_id),
             )
 
     def close(self):
@@ -246,9 +286,17 @@ class Adapters:
         self._bindings[family] = binding
         return binding
 
-    def http(self, client, *, exclusive=False, exposed=False):
-        """Wrap one HTTPConnection. Pass exposed=True only for individually visible attempts."""
-        return self._bind("http", client, HTTPClient, exclusive, exposed=exposed)
+    def http(self, client, *, exclusive=False, exposed=False, request_header=None, subjects=None):
+        """Optionally map a designated request header's values to setup-approved local subjects."""
+        if subjects is not None or request_header is not None:
+            if (not _identifier(request_header) or len(request_header) > 128 or type(subjects) is not dict
+                    or not 1 <= len(subjects) <= self._limit
+                    or not all(_identifier(key) and _identifier(value) for key, value in subjects.items())):
+                raise ValueError("provide a bounded request header and approved subject mapping")
+        binding = self._bind("http", client, HTTPClient, exclusive, exposed=exposed)
+        if subjects is not None:
+            self._windows["http"].http_subjects = (request_header.lower(), subjects.copy())
+        return binding
 
     def sqlite(self, connection, *, exclusive=False, database=None):
         """Observe outer boundaries on one stdlib SQLite connection."""
@@ -307,7 +355,7 @@ class Adapters:
                 return window.partial("worker_incomplete")
             window.available.add("drain")
             window.dependencies["drain"] = worker.terminal
-        result = query.read(application=binding.connection)
+        result = query.read(application=binding.connection, target=self._target)
         if result.reason is not None:
             return window.partial(result.reason)
         event = window.event("state.snapshot", rows=result.count)
