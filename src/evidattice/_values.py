@@ -157,23 +157,6 @@ def pointer_get(value, pointer):
         raise InvalidInput("JSON Pointer is absent from exposed JSON") from error
 
 
-def pointer_replace(value, pointer, replacement):
-    """Replace one existing nonroot location in a private frozen JSON copy."""
-    tokens = pointer_tokens(pointer)
-    if not tokens:
-        raise InvalidInput("an extracted path must be a nonroot JSON Pointer")
-    parent = value
-    try:
-        for token in tokens[:-1]:
-            parent = parent[_pointer_index(parent, token)]
-        index = _pointer_index(parent, tokens[-1])
-        previous = parent[index]
-        parent[index] = replacement
-        return previous
-    except (KeyError, IndexError, TypeError, ValueError) as error:
-        raise InvalidInput("JSON Pointer is absent from exposed JSON") from error
-
-
 def unavailable_digest(run_id, projection, reason):
     return {"value": None, "scope": run_id, "projection": projection,
             "basis": BASIS, "reason": reason}

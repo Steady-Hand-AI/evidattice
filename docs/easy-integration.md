@@ -131,13 +131,13 @@ with conversation.model_call({"messages": messages}, message_keys=message_keys) 
 
 ## Complete SDK-free host example
 
-Start in the supplied checkout's root directory, which contains `pyproject.toml`. Use a new `run.sqlite` output file.
+Run in a directory where `run.sqlite` does not yet exist.
 
 ```sh
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install .
+python -m pip install evidattice==0.5.26
 python - run.sqlite <<'PYTHON'
 import sys
 from evidattice.easy import AgentRecorder

@@ -1,10 +1,10 @@
 # Releasing
 
-**Target version and planned tag `0.5.26` · Python 3.11+ · SQLite schemas 6 and 7**
+**Version and tag `0.5.26` · Python 3.11+ · SQLite schemas 6 and 7**
 
-For local review, build from the matching checkout. Follow the [agent guide](agent-guide.md) to read a closed schema 7 recording and check the schema 6 inspection commands. Hosted validation, tagging and publication require separate authorization.
+The [README](../README.md) pins the package and documentation links to `0.5.26`. For development, follow the [agent guide](agent-guide.md) at the exact source commit and use its checkout instructions.
 
-The manual [publish workflow](../.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Between releases, start in the supplied checkout's root directory containing `pyproject.toml`, activate a fresh virtual environment and run `python -m pip install .` as shown in the [README](../README.md). Keep repository links to the [agent guide](agent-guide.md) relative so the guide opens at the revision being read. Share a commit permalink for development instructions. At release, switch install commands to `evidattice==VERSION` and use `blob/VERSION` for published links to that release's documentation. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
+The manual [publish workflow](../.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Hosted validation, tagging and publication require separate authorization. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
 
 ## Modes and identity
 

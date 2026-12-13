@@ -3,14 +3,11 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 from textwrap import dedent
-
-import pytest
 
 
 _NATIVE_REPORT_PLUGIN = """

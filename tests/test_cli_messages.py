@@ -5,7 +5,6 @@ synthetic demo, and only public output is asserted.
 """
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess

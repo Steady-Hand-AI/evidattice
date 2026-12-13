@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-### 0.5.26 local candidate
+## 0.5.26
 
 - Opt in to `BehaviorRecorder` for schema 7 scenario events, typed measurements, their sources and coverage. The [agent guide](docs/agent-guide.md) reads a detached copy and shows why a truncated count is unknown (`NULL`) even when the application commits both rows.
 - Attribute observations to pytest attempts and approved scenario variants with `evidattice.pytest_scope`. Incomplete parameter mappings stay local.
 - Observe HTTP attempts, SQLite and PostgreSQL transactions, bounded reads of committed state, worker queues and committed effects in a simulated sink through explicitly supplied local adapters. The application retains its own return values and exceptions.
 - Keep schema 6 for MCP host inspection. Legacy CLI readers refuse schema 7 with `incompatible_profile` (exit 3).
-- Add `docs/agent-guide.md`: commands, exit codes, JSON fields, MCP call order and host configuration for agents. The test suite runs its commands.
+- Add `docs/agent-guide.md`: commands, exit codes, JSON fields, MCP call order and host configuration for agents. Tests run the committed-row walkthrough, first-use example and CLI commands marked with exit codes.
 - Shorten the documentation. `docs/agent-workflow.md` is merged into the agent guide, `docs/examples.md` replaces `docs/openai_mcp.md` and `docs/tool_roundtrip.md`, and `docs/architecture.html` is a one-page diagram. README examples use directory destinations so a restarted host records again.
 - `AgentRecorder` logs each kind of integration mistake once at `WARNING` on `evidattice.easy`. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
 - MCP inspection tools carry titles, read-only annotations and argument descriptions. The server instructions give the call order. Argument errors and startup refusals say what is wrong.

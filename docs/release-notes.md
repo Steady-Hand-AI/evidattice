@@ -1,6 +1,6 @@
 # Evidattice 0.5.26
 
-This local candidate collects evidence for evaluating Python application behavior. Start with the [agent guide](agent-guide.md) from this revision. It installs the checkout with `python -m pip install .` in a fresh environment and runs a complete example without credentials or an SDK.
+Install with `python -m pip install evidattice==0.5.26` in a fresh environment. Follow the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/agent-guide.md) to collect and read evidence from a Python function without an SDK or credentials.
 
 ## Collect and read scenario evidence
 
@@ -10,9 +10,9 @@ Opt in with `evidattice.behavior.BehaviorRecorder`. A schema 7 SQLite recording 
 - Supply local clients explicitly to `evidattice.adapters.Adapters`. Observe HTTP attempts, SQLite or PostgreSQL transactions, and operations on a worker queue you own. A simulated sink can report receipts and committed effects separately. A successful request alone cannot establish that an effect occurred.
 - Use a bounded `StateQuery` with a separate read-only connection to observe committed rows in SQLite (WAL) or PostgreSQL (synchronous psycopg). Close the recorder, copy its file and open the copy read-only. Match each measurement to the coverage for its execution, source and completion event.
 
-In the walkthrough, the function returns the number of rows it commits with capture both off and on. The query has a one-row limit. Each row below describes both runs for that input.
+With capture off and on, the function returns the number of rows it commits. Only the capture-on run records a measurement, coverage and reason. The query has a one-row limit.
 
-| Application return and committed rows | Coverage | Recorded count | Reason |
+| Return and committed rows (both runs) | Coverage (on) | Recorded count (on) | Reason (on) |
 |---|---|---|---|
 | 1 | complete | `1` | `NULL` |
 | 2 | partial | `NULL` | `state_read_truncated` |

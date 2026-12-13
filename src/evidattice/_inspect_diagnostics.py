@@ -6,8 +6,8 @@ that a run is complete, or identify an unobserved host call.
 from ._inspect_common import InspectionError, encode, error_envelope, json_object, json_value, run_read, validate_int
 from ._inspect_records import event_complete, run_record
 from ._inspect_relations import (
-    _slot_pointer_state, answer_rows, artifact_row, association_diagnostics_reason,
-    compare_tokens, event_row, pointer_exists, pointer_parts,
+    _slot_pointer_state, answer_rows, artifact_row,
+    compare_tokens, event_row, pointer_exists,
     relation_state, request_info, occurrence_uncertainty as _occurrence_uncertainty,
 )
 

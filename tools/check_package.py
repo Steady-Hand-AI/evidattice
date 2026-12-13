@@ -43,7 +43,7 @@ CONTENT_PATTERNS = {
 URLS = {
     "Repository": "https://github.com/Steady-Hand-AI/evidattice",
     "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
-    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md",
+    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/README.md",
 }
 SCHEMA_RESOURCES = ("schema.sql", "schema_behavior.sql")
 

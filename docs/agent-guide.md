@@ -4,7 +4,17 @@
 
 Use a POSIX shell and GIL-enabled CPython 3.11+ (`python3`). SQLite 3.35+ must support JSON1, foreign keys and WAL on a local filesystem. No SDK, credentials or service required.
 
-If you have the matching checkout, open the directory containing `pyproject.toml` and skip the clone block. For a guide on GitHub, [press `y` for a permalink](https://docs.github.com/en/repositories/working-with-files/using-files/getting-permanent-links-to-files). Replace `PASTE_FULL_COMMIT_SHA` with the SHA from `/blob/<commit-sha>/docs/agent-guide.md`.
+Create a fresh environment. Check that the printed path is inside it.
+
+```sh
+env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
+python -m pip install evidattice==0.5.26
+python -IB -c 'import evidattice; print(evidattice.__file__)'
+```
+
+**Source alternative.** For a matching checkout, skip the clone block. Otherwise [press `y` on GitHub for a permalink](https://docs.github.com/en/repositories/working-with-files/using-files/getting-permanent-links-to-files). Replace `PASTE_FULL_COMMIT_SHA` with the SHA from `/blob/<commit-sha>/docs/agent-guide.md`.
 
 ```sh
 revision=PASTE_FULL_COMMIT_SHA
@@ -14,7 +24,7 @@ git checkout --detach "$revision"
 git rev-parse HEAD
 ```
 
-Verify the checkout matches the guide’s commit. Install from the checkout root and confirm that the printed path is inside the new environment.
+Verify that the checkout matches the guide’s commit. From the checkout root containing `pyproject.toml`, install into a fresh environment.
 
 ```sh
 env_dir=$(mktemp -d)

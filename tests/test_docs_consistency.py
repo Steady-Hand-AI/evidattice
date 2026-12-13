@@ -187,14 +187,14 @@ def test_readme_revision_explains_both_recording_schemas():
 
 
 def test_readme_revision_source_links_target_files_in_this_revision():
-    from urllib.parse import urlsplit
-
+    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/"
     text = README.read_text(encoding="utf-8")
     links = re.findall(r"\[([^\]]+)\]\(([^\s)]+)\)", text)
     expected = {
-        "unreleased changes": ("CHANGELOG.md", "unreleased"),
+        "Changes in 0.5.26": ("CHANGELOG.md", "0526"),
         "Changelog": ("CHANGELOG.md", ""),
         "agent guide": ("docs/agent-guide.md", ""),
+        "Agent guide": ("docs/agent-guide.md", ""),
         "Easy integration": ("docs/easy-integration.md", ""),
         "Recording proxy": ("docs/proxy.md", ""),
         "Inspection": ("docs/inspection.md", ""),
@@ -210,15 +210,14 @@ def test_readme_revision_source_links_target_files_in_this_revision():
         "LICENSE": ("LICENSE", ""),
         "NOTICE": ("NOTICE", ""),
     }
-    for label, (target, fragment) in expected.items():
-        destinations = [urlsplit(link) for name, link in links if name == label]
-        check.is_true(bool(destinations), msg=f"README links {label}")
-        for destination in destinations:
-            check.equal((destination.scheme, destination.netloc, destination.query), ("", "", ""), msg=label)
-            check.is_true(destination.path in (target, "./" + target), msg=f"{label}: {destination.geturl()}")
-            check.equal(destination.fragment, fragment, msg=label)
+    assert {label for label, _ in links} == set(expected)
+    for label, destination in links:
+        target, fragment = expected[label]
+        url = tagged + target + ("#" + fragment if fragment else "")
+        check.equal(destination, url, msg=label)
         path = ROOT / target
         assert path.is_file(), f"README destination is absent from this revision: {target}"
         if fragment:
-            headings = re.findall(r"^#+\s+(.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
-            assert fragment in {heading.lower().replace(" ", "-") for heading in headings}
+            headings = re.findall(r"^## (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+            assert "0.5.26" in headings
+            assert fragment in {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}

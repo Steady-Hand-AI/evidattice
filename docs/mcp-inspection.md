@@ -4,13 +4,13 @@
 
 ## Configure a host
 
-To install the `mcp` extra, start in the supplied checkout's root directory, which contains `pyproject.toml`.
+Install the `mcp` extra in a fresh environment.
 
 ```sh
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install '.[mcp]'
+python -m pip install 'evidattice[mcp]==0.5.26'
 ```
 
 Many MCP hosts read a `mcpServers` object. Check your host's documentation for the file and exact keys. Use just the inspection entry to read an existing file, or include the proxy entry to record a server before investigating its recordings.
@@ -83,4 +83,4 @@ Without `--allow-content` there is no `read_payload` and other tools return no b
 - Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a file that is not SQLite, a nonportable recording, or an incompatible recording profile. For a behavior recording, choose a closed legacy schema-6 file instead.
 - Without the MCP SDK the command exits 1 and names the extra to install.
 
-`examples/inspect_recording.py` is a complete client that launches the server and walks these tools.
+The [example client](examples.md) `examples/inspect_recording.py` launches the server and expects the two model calls and raw text mismatch from `tool_roundtrip.py`. It does not call `gate`.

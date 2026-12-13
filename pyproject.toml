@@ -17,7 +17,7 @@ dependencies = []
 [project.urls]
 Repository = "https://github.com/Steady-Hand-AI/evidattice"
 Issues = "https://github.com/Steady-Hand-AI/evidattice/issues"
-Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md"
+Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/README.md"
 
 [project.scripts]
 evidattice = "evidattice.cli:main"

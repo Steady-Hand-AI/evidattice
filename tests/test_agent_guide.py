@@ -344,9 +344,14 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
 
 
 def test_guide_is_reachable_from_the_readme():
-    links = LINK.findall(README.read_text(encoding="utf-8"))
-    assert [link for link in links if "agent-guide.md" in link] == ["docs/agent-guide.md"] * 2
+    readme = README.read_text(encoding="utf-8")
+    links = LINK.findall(readme)
+    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/agent-guide.md"
+    assert [link for link in links if "agent-guide.md" in link] == [tagged] * 2
     assert (README.parent / "docs/agent-guide.md").resolve() == GUIDE.resolve() and GUIDE.is_file()
+    for text in (readme, section(guide_text(), "install")):
+        first = fenced(text, "sh")[0].splitlines()
+        assert "python -m pip install evidattice==0.5.26" in first
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):

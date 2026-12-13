@@ -47,7 +47,7 @@ legacy-env/bin/python -m pytest -n 4 -p no:cacheprovider compatibility_tests/leg
 - Recordings are created in temporary directories. No recorded database is shipped.
 - `tests/producers/` holds the scenario producers; `tests/fixtures/integration/` holds the JSON inputs of the integration scenario.
 - SDK tests use the real SDKs against deterministic local peers. Nothing contacts a network service.
-- `tests/test_agent_guide.py` runs every command in the agent guide; `tests/test_docs_consistency.py` checks the one-page diagram against the product.
+- `tests/test_agent_guide.py` runs the first schema 7 and schema 6 recording examples and checks annotated CLI exit codes against the installed package. `tests/test_docs_consistency.py` checks the one-page diagram against the product.
 
 ## Package contents
 

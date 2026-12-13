@@ -48,7 +48,7 @@ def replay(conv, messages, keys=None):
 
 def test_inert_core_import_and_disabled_host(tmp_path):
     destination = tmp_path / 'inert.sqlite'
-    rec = AgentRecorder(destination)
+    _ = AgentRecorder(destination)
     assert not destination.exists()
     code = "import sys; from evidattice.easy import AgentRecorder; assert not any(x in sys.modules for x in ['openai','mcp','httpx2'])"
     assert subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path).returncode == 0

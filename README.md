@@ -1,8 +1,8 @@
 # Evidattice
 
-**0.5.26 local candidate · Python 3.11+**
+**0.5.26 · Python 3.11+**
 
-Evidattice collects evidence from Python applications, pytest runs and MCP hosts in portable SQLite files. Install from this checkout to try the [unreleased changes](CHANGELOG.md#unreleased).
+Evidattice collects evidence from Python applications, pytest runs and MCP hosts in portable SQLite files. [Changes in 0.5.26](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/CHANGELOG.md#0526)
 
 The MCP host `Recorder` writes SQLite schema 6. `BehaviorRecorder` writes SQLite schema 7 for scenario events and typed measurements.
 
@@ -14,15 +14,13 @@ The MCP host `Recorder` writes SQLite schema 6. `BehaviorRecorder` writes SQLite
 
 ## Try it
 
-Follow the [agent guide](docs/agent-guide.md) to run the same function with capture off and on, then open a read-only copy of the closed schema 7 recording. With a one-row limit, one committed match gives a complete count of `1`. Two matches exceed the limit. The ledger still holds both rows, but the recorded count is `NULL` because the total is unknown.
-
-For the schema 6 demo, start in the supplied checkout's root directory, which contains `pyproject.toml`.
+In a POSIX shell with GIL-enabled CPython 3.11 or newer, create a fresh environment and run the schema 6 demo.
 
 ```sh
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install .
+python -m pip install evidattice==0.5.26
 evidattice demo
 ```
 
@@ -35,7 +33,9 @@ The demo needs no credentials, SDK or network. It writes four synthetic recordin
 | `incomplete.sqlite` | UNKNOWN: required evidence is missing | 4 |
 | `mixed.sqlite` | UNKNOWN by default; PASS with `--answers mcp`, which excludes the validated local answer | 4 / 0 |
 
-Exits 1 and 3 are errors (bad request, unreadable recording), not verdicts. Requires GIL-enabled CPython 3.11 or newer.
+Exit 1 means a bad request. Exit 3 means the recording could not be read.
+
+Follow the [agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/agent-guide.md) to run the same function with capture off and on, then open a read-only copy of the closed schema 7 recording. With a one-row limit, one committed match gives a complete count of `1`. Two matches exceed the limit. The ledger still holds both rows, but the recorded count is `NULL` because the total is unknown.
 
 ## Record from your host
 
@@ -66,9 +66,9 @@ finally:
 - A destination ending in `/` writes a new file per start. A fixed file name raises `FileExistsError` on the second start. `path=None` disables recording.
 - Pass `strict=True` while integrating so wiring mistakes raise. Otherwise the host keeps running and each kind of mistake is logged once at `WARNING` and listed in `rec.diagnostics`.
 - `capture="metadata"` omits bodies; `capture="content"` retains them.
-- Native model capture supports the async OpenAI Chat Completions client. With the environment active, run `python -m pip install '.[openai-chat,mcp]'` from the checkout root. Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
+- Native model capture supports the async OpenAI Chat Completions client. With the environment active, run `python -m pip install 'evidattice[openai-chat,mcp]==0.5.26'`. Other providers use the manual `call.done(response)` path shown above, which does not record streaming.
 
-Details: [Easy integration](docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](docs/integrations.md).
+Details: [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/easy-integration.md). Lower-level adapters, including any-llm with Ollama: [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/integrations.md).
 
 ## Record an MCP server without code changes
 
@@ -83,7 +83,7 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 - `--capture content` retains bodies. `--require-recording` refuses to start when recording is unavailable.
 - Needs POSIX pipes. Diagnostics go to stderr.
 
-Details: [Recording proxy](docs/proxy.md).
+Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/proxy.md).
 
 ## Inspect and gate
 
@@ -110,7 +110,7 @@ from evidattice.testing import assert_evidence
 assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKNOWN
 ```
 
-For MCP inspection, run `python -m pip install '.[mcp]'` from the checkout root with the environment active. Then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
+For MCP inspection, run `python -m pip install 'evidattice[mcp]==0.5.26'` in the active environment. Then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
 
 ## Logging
 
@@ -141,17 +141,17 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 | Document | Content |
 |---|---|
-| [Agent guide](docs/agent-guide.md) | Install this revision, read schema 7 measurements and inspect a schema 6 turn |
-| [Easy integration](docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
-| [Recording proxy](docs/proxy.md) | Record one stdio MCP server |
-| [Inspection](docs/inspection.md) | Readers, CLI, gate, snapshot |
-| [MCP inspection](docs/mcp-inspection.md) | The read-only MCP server |
-| [Capture](docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
-| [Integrations](docs/integrations.md) | SDK adapters for the core `Recorder` |
-| [Examples](docs/examples.md) | The runnable examples in `examples/` |
-| [Architecture](docs/architecture.md), [one-page diagram](docs/architecture.html) | Modules, data flow, invariants |
-| [Testing](docs/testing.md), [Releasing](docs/releasing.md) | Development |
-| [Changelog](CHANGELOG.md), [release notes](docs/release-notes.md) | History |
+| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/agent-guide.md) | Install this revision, read schema 7 measurements and inspect a schema 6 turn |
+| [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
+| [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/proxy.md) | Record one stdio MCP server |
+| [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/inspection.md) | Readers, CLI, gate, snapshot |
+| [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/mcp-inspection.md) | The read-only MCP server |
+| [Capture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/capture.md) | Core `Recorder` API, limits, shutdown, logging |
+| [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/integrations.md) | SDK adapters for the core `Recorder` |
+| [Examples](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/examples.md) | The runnable examples in `examples/` |
+| [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/architecture.md), [one-page diagram](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/architecture.html) | Schema 6 modules, data flow and invariants |
+| [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/testing.md), [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/releasing.md) | Development |
+| [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/CHANGELOG.md), [release notes](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/release-notes.md) | History |
 
 ## Develop
 
@@ -162,8 +162,8 @@ bash tools/ci.sh core          # SDK-free suite, run against a wheel built from 
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `sql/schema.sql` and `sql/schema_behavior.sql`. See [Testing](docs/testing.md).
+Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `sql/schema.sql` and `sql/schema_behavior.sql`. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/testing.md).
 
 ## License
 
-Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. Copyright 2026 Volodymyr Barylyak. See [LICENSE](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/LICENSE) and [NOTICE](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/NOTICE).

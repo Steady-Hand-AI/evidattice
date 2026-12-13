@@ -1,6 +1,8 @@
-# Architecture
+# Schema 6 architecture
 
 Evidattice captures explicit observations at the model, host and MCP boundaries of a host application, stores them in one SQLite file, and reads that file back without changing it. The host owns its native work; the recorder owns bounded capture and its recording. The [one-page diagram](architecture.html) shows the same structure at a glance.
+
+For schema 7 scenario recordings, see the [agent guide](agent-guide.md) and [`sql/schema_behavior.sql`](../sql/schema_behavior.sql).
 
 ```text
 host ──► AgentRecorder / adapters / Recorder / proxy ──► admission ──► FIFO writer ──► SQLite (schema 6)
@@ -10,7 +12,7 @@ host ──► AgentRecorder / adapters / Recorder / proxy ──► admission �
 
 ## Modules
 
-All paths are under `src/evidattice/`.
+Python modules are under `src/evidattice/`.
 
 | Layer | Files | Responsibility |
 |---|---|---|
@@ -29,7 +31,7 @@ All paths are under `src/evidattice/`.
 | Proxy | `_proxy.py` | Stdio bridge with a separate bounded observer |
 | CLI and snapshot | `cli.py`, `__main__.py`, `_snapshot.py` | Commands, directory selection, portable copy |
 | Helpers | `demo.py`, `_recording_path.py`, `_logging.py` | Synthetic recordings, fresh destination paths, contained logging |
-| Schema | `sql/schema.sql` (copied into the package at build time by `setup.py`) | The one schema definition |
+| Schema | `sql/schema.sql` (copied into the package at build time by `setup.py`) | Schema 6 definition |
 
 ## Storage
 

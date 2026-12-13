@@ -6,7 +6,6 @@ library's view of it. The server itself needs the optional MCP SDK.
 """
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import re
 import shutil

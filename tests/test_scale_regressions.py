@@ -9,7 +9,6 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from pytest_check import check
 
 from evidattice import Recorder, inspect as reader
 from evidattice import _inspect_common as common
