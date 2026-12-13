@@ -1,20 +1,22 @@
 # Evidattice
 
-**Unreleased source after 0.5.25 · Python 3.11+**
+**0.5.26 local candidate · Python 3.11+**
 
-This page documents the source in this repository. PyPI has 0.5.25, which lacks the [unreleased changes](CHANGELOG.md#unreleased), among them `gate` without flags and the MCP `gate` tool. Until the next release, install from a checkout as below.
-
-Evidattice records what an MCP host actually does: the input it sends to the model, the tool the model chooses, the host's dispatch, the MCP call, and the tool result sent back to the model. The observations and their explicit links go into one portable SQLite file that you can inspect and gate in CI.
+Evidattice collects evidence from Python applications, pytest runs and MCP hosts in portable SQLite files. Install from this checkout to try the [unreleased changes](CHANGELOG.md#unreleased).
 
 The MCP host `Recorder` writes SQLite schema 6. `BehaviorRecorder` writes SQLite schema 7 for scenario events and typed measurements.
 
+- **Collect scenario evidence (schema 7).** Opt in with `BehaviorRecorder` or use `evidattice.pytest_scope` to tie observations to individual test attempts. Local adapters observe HTTP requests, SQLite and PostgreSQL transactions, committed rows, worker queues and simulated effects.
+- **Inspect an MCP host (schema 6).** Record model input, tool selection, host dispatch, the MCP call and the result sent back to the model. Inspect their explicit links and run `gate` in CI.
 - The core and the CLI use only the Python standard library. SDK adapters are optional extras.
-- Your host keeps its clients, routing, retries and streams. Capture problems are reported; they do not change what the host does.
+- Your host keeps its clients, routing, retries and streams. Capture problems are reported separately from application results.
 - Evidence is never guessed. Equal text, tool names, timestamps or provider IDs do not establish a link.
 
 ## Try it
 
-Start in the supplied checkout's root directory, which contains `pyproject.toml`.
+Follow the [agent guide](docs/agent-guide.md) to run the same function with capture off and on, then open a read-only copy of the closed schema 7 recording. With a one-row limit, one committed match gives a complete count of `1`. Two matches exceed the limit. The ledger still holds both rows, but the recorded count is `NULL` because the total is unknown.
+
+For the schema 6 demo, start in the supplied checkout's root directory, which contains `pyproject.toml`.
 
 ```sh
 env_dir=$(mktemp -d)
@@ -85,6 +87,8 @@ Details: [Recording proxy](docs/proxy.md).
 
 ## Inspect and gate
 
+These readers require schema 6. The CLI refuses schema 7 with `incompatible_profile` (exit 3).
+
 ```sh
 evidattice gate run.sqlite --text
 evidattice turns run.sqlite --last --text
@@ -93,7 +97,7 @@ evidattice doctor run.sqlite
 ```
 
 - Only `gate` gives a verdict: exit 0 pass, 2 fail, 4 unknown. `check` and `doctor` can exit 0 on a recording that fails the gate.
-- With no flags `gate` requires model, host and MCP evidence and at least one submitted tool answer. State another policy with `--expect` and the `--min-*` flags.
+- The CLI and MCP `gate` default to `--expect model,host,mcp --min-answer-occurrences 1`. This requires model, host and MCP evidence and at least one submitted tool answer. State another policy with `--expect` and the `--min-*` flags.
 - A host whose tools are all local reaches UNKNOWN, not PASS.
 - The gate checks evidence, not answer quality, and cannot prove that no unobserved call happened.
 - Readers print one JSON object; `--text` gives a short human view.
@@ -107,8 +111,6 @@ assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKN
 ```
 
 For MCP inspection, run `python -m pip install '.[mcp]'` from the checkout root with the environment active. Then launch `evidattice mcp /absolute/path/to/recording.sqlite` from an MCP client. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
-
-Follow the [agent guide](docs/agent-guide.md) to install this revision, record a turn in a Python function or test, and inspect the resulting file.
 
 ## Logging
 
@@ -139,7 +141,7 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 | Document | Content |
 |---|---|
-| [Agent guide](docs/agent-guide.md) | Same-revision install and SDK-free recording walkthrough |
+| [Agent guide](docs/agent-guide.md) | Install this revision, read schema 7 measurements and inspect a schema 6 turn |
 | [Easy integration](docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
 | [Recording proxy](docs/proxy.md) | Record one stdio MCP server |
 | [Inspection](docs/inspection.md) | Readers, CLI, gate, snapshot |

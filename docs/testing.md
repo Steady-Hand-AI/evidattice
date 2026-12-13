@@ -38,7 +38,7 @@ Each profile needs its own new environment: install the built wheel, then only t
 ```sh
 python -m pip install build && python -m build --wheel     # writes dist/
 python -m venv legacy-env
-legacy-env/bin/python -m pip install dist/evidattice-0.5.25-py3-none-any.whl -r requirements/legacy.txt
+legacy-env/bin/python -m pip install dist/evidattice-0.5.26-py3-none-any.whl -r requirements/legacy.txt
 legacy-env/bin/python -m pytest -n 4 -p no:cacheprovider compatibility_tests/legacy
 ```
 

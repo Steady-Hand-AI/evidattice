@@ -102,7 +102,7 @@ class PackageGuardTests(unittest.TestCase):
                      "_metric_admissibility.py", "stage1_vocabulary.json"):
             with self.subTest(name=name):
                 self.assertIn(f"evidattice/{name}", wheel_members)
-                self.assertIn(f"evidattice-0.5.25/src/evidattice/{name}", sdist_members)
+                self.assertIn(f"evidattice-0.5.26/src/evidattice/{name}", sdist_members)
 
     def test_unlisted_source_files_are_rejected(self):
         source = self.source_copy()
@@ -189,7 +189,7 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, wheel)
 
     def test_sdist_behavior_schema_must_match_source(self):
-        name = "evidattice-0.5.25/sql/schema_behavior.sql"
+        name = "evidattice-0.5.26/sql/schema_behavior.sql"
         missing = self.sdist_copy(drop=name)
         with self.assertRaisesRegex(guard.Rejected, "sdist inventory differs"):
             guard.check(self.source, sdist=missing)
@@ -205,7 +205,7 @@ class PackageGuardTests(unittest.TestCase):
             top_level = next(n for n in archive.namelist() if n.endswith("/top_level.txt"))
             data = archive.read(metadata)
             for original, changed, reason in (
-                (b"Version: 0.5.25", b"Version: 0.0.0", "metadata Version"),
+                (b"Version: 0.5.26", b"Version: 0.0.0", "metadata Version"),
                 (b"Name: evidattice", b"Name: mcp-flightrecorder", "metadata Name"),
                 (b"https://github.com/Steady-Hand-AI/evidattice/issues", b"https://example.invalid/issues", "Project-URL"),
                 (b"Author: Volodymyr Barylyak", b"Author: Somebody Else", "metadata Author"),
@@ -308,7 +308,7 @@ class PackageGuardTests(unittest.TestCase):
             replacements = {entry.name: archive.extractfile(entry).read().partition(b"\n\n")[0] + b"\n\n" + readme
                             for entry in archive if entry.isfile() and entry.name.endswith("/PKG-INFO")}
         self.assertEqual(len(replacements), 2)
-        replacements["evidattice-0.5.25/README.md"] = readme
+        replacements["evidattice-0.5.26/README.md"] = readme
         sdist = self.sdist_copy(replacements=replacements)
         self.assertEqual(guard.check(source, wheel, sdist)["status"], "PASS")
 
@@ -330,7 +330,7 @@ class PackageGuardTests(unittest.TestCase):
         wheel = self.wheel_copy(additions=[(entry, b"outside")])
         with self.assertRaisesRegex(guard.Rejected, "non-regular wheel"):
             guard.check(self.source, wheel)
-        entry = tarfile.TarInfo("evidattice-0.5.25/link")
+        entry = tarfile.TarInfo("evidattice-0.5.26/link")
         entry.type = tarfile.SYMTYPE
         entry.linkname = "../../outside"
         sdist = self.sdist_copy(addition=(entry, None))
@@ -339,8 +339,8 @@ class PackageGuardTests(unittest.TestCase):
 
     def test_sdist_path_and_private_member_are_rejected(self):
         for name, reason in (("../outside", "unsafe member path"),
-                             ("evidattice-0.5.25/AGENTS.md", "forbidden member"),
-                             ("evidattice-0.5.25/extra.py", "sdist inventory differs")):
+                             ("evidattice-0.5.26/AGENTS.md", "forbidden member"),
+                             ("evidattice-0.5.26/extra.py", "sdist inventory differs")):
             with self.subTest(name=name):
                 entry = tarfile.TarInfo(name)
                 entry.size = 10
@@ -349,10 +349,10 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, sdist=sdist)
 
     def test_sdist_source_bytes_and_manifest_are_checked(self):
-        sdist = self.sdist_copy(replacement=("evidattice-0.5.25/NOTICE", b"changed\n"))
+        sdist = self.sdist_copy(replacement=("evidattice-0.5.26/NOTICE", b"changed\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist content differs"):
             guard.check(self.source, sdist=sdist)
-        sdist = self.sdist_copy(replacement=("evidattice-0.5.25/src/evidattice.egg-info/SOURCES.txt", b"README.md\n"))
+        sdist = self.sdist_copy(replacement=("evidattice-0.5.26/src/evidattice.egg-info/SOURCES.txt", b"README.md\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist build manifest"):
             guard.check(self.source, sdist=sdist)
 
