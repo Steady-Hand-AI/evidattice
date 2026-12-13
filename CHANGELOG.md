@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.5.26
+
+- Opt in to `BehaviorRecorder` for schema 7 scenario events, typed measurements, their sources and coverage. The [agent guide](docs/agent-guide.md) reads a detached copy and shows why a truncated count is unknown (`NULL`) even when the application commits both rows.
+- Attribute observations to pytest attempts and approved scenario variants with `evidattice.pytest_scope`. Incomplete parameter mappings stay local.
+- Observe HTTP attempts, SQLite and PostgreSQL transactions, bounded reads of committed state, worker queues and committed effects in a simulated sink through explicitly supplied local adapters. The application retains its own return values and exceptions.
+- Keep schema 6 for MCP host inspection. Legacy CLI readers refuse schema 7 with `incompatible_profile` (exit 3).
+- Add `docs/agent-guide.md`: commands, exit codes, JSON fields, MCP call order and host configuration for agents. Tests run the committed-row walkthrough, first-use example and CLI commands marked with exit codes.
+- Shorten the documentation. `docs/agent-workflow.md` is merged into the agent guide, `docs/examples.md` replaces `docs/openai_mcp.md` and `docs/tool_roundtrip.md`, and `docs/architecture.html` is a one-page diagram. README examples use directory destinations so a restarted host records again.
+- `AgentRecorder` logs each kind of integration mistake once at `WARNING` on `evidattice.easy`. Strict mode reports `conversation_unavailable`, not `turn_required`, when the conversation is unavailable.
+- MCP inspection tools carry titles, read-only annotations and argument descriptions. The server instructions give the call order. Argument errors and startup refusals say what is wrong.
+- `evidattice gate FILE` works without flags: it defaults to `--expect model,host,mcp --min-answer-occurrences 1` and states the applied policy in its result. `evidattice` with no arguments prints where to start, command summaries are in plain words, and `evidattice demo` prints shorter commands.
+- Only the MCP `gate` tool returns a verdict. It uses the same defaults as the CLI and reports PASS, FAIL or UNKNOWN. On a single-run recording, every tool accepts calls without `run_id`.
+- Command-line usage errors name the argument to fix; every subcommand's `--help` documents its arguments, exit codes and one example. Gate text adds `Expected:` and `Actual:` lines, prints caveats only when they apply and each `UNKNOWN:` line once. JSON output is unchanged.
+
 ## 0.5.25
 
 - Rename the distribution, Python package and sole installed command to `evidattice`, with repository `Steady-Hand-AI/evidattice` and MCP inspection server name `evidattice-inspection`.

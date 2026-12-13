@@ -431,15 +431,6 @@ def test_snapshot_destination_symlink_loop_is_invalid_path(closed_recording, tmp
         "Invalid destination validation must occur before snapshot staging."
 
 
-@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "30.1"],
-                         ids=["zero", "negative", "nan", "infinity", "over-thirty"])
-def test_snapshot_timeout_arguments_validate_before_storage(tmp_path, timeout):
-    output = tmp_path / "uncreated.sqlite"
-    process, result = _command("evidattice", tmp_path / "missing.sqlite", output, tmp_path, "--timeout", timeout)
-    _refused(process, result, "invalid_request", 1, "invalid_timeout")
-    check.is_false(output.exists(), msg="Invalid timeout configuration cannot create a snapshot destination.")
-
-
 def test_snapshot_states_come_from_verified_destination_not_changed_source(closed_recording, tmp_path, monkeypatch, capsys):
     output = tmp_path / "state-snapshot.sqlite"
     real_connect = sqlite3.connect

@@ -66,7 +66,7 @@ def close_dict(result):
 
 
 def record_fixture(output):
-    """Produce the twelve controlled observations described in docs/testing.md, in order."""
+    """Produce the twelve controlled observations in order."""
     recorder = Recorder(output, capture="content", coverage=COVERAGE,
                         environment={"synthetic": True, "fixture": "core_acceptance"})
     summary = {"run_id": recorder.capture_scope().run_id, "turns": {}, "events": {},

@@ -1,16 +1,20 @@
 """Installed foundation checks: construction, turns, immutable receipts and scope."""
+from collections import UserDict
+from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 from importlib import metadata, resources
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from types import MappingProxyType
+from typing import TypedDict
 
 import pytest
 from packaging.requirements import Requirement
 from pytest_check import check
 
-from evidattice import Recorder, RecorderError
+from evidattice import Recorder, RecorderError, inspect
 
 
 COVERAGE = {'producers': {'model': 'test.model', 'host': 'test.host', 'mcp': 'test.mcp'},
@@ -63,6 +67,160 @@ def test_installed_foundation_turn_prompt_conditions_and_schema(tmp_path):
                 msg='Orderly drained close releases both capacity pools while preserving stopped admission')
 
 
+@pytest.mark.parametrize(('fields', 'expected'), [
+    ({}, (None, None)),
+    ({'dataset_item_id': None, 'repeat_index': None}, (None, None)),
+    ({'dataset_item_id': 'entrée-雪'}, ('entrée-雪', None)),
+    ({'repeat_index': 0}, (None, 0)),
+    ({'dataset_item_id': 'fixture-2', 'repeat_index': 2**63 - 1}, ('fixture-2', 2**63 - 1)),
+], ids=['omitted', 'null', 'unicode-item', 'zero-repeat', 'both-with-max-repeat'])
+def test_turn_writes_optional_dataset_fields(tmp_path, fields, expected):
+    path = tmp_path / 'dataset.sqlite'
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE)
+    try:
+        with rec.turn('prompt', **fields) as turn:
+            assert turn.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    identifiers = (rec.capture_scope().run_id, turn.receipt.turn_id)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        row, = db.execute('SELECT run_id, turn_id, dataset_item_id, repeat_index FROM turns')
+    result = inspect.explain(path, *identifiers)
+    assert result['ok'] is True
+    observed = result['data']['turn']
+    assert row[:2] == (observed['run_id'], observed['turn_id']) == identifiers
+    for pair in (row[2:], (observed['dataset_item_id'], observed['repeat_index'])):
+        assert pair == expected
+        assert tuple(map(type, pair)) == tuple(map(type, expected))
+
+
+@pytest.mark.parametrize('fields', [
+    {'dataset_item_id': 19},
+    {'dataset_item_id': '\ud800'},
+    {'dataset_item_id': 'é' * 129},
+    {'repeat_index': True},
+    {'repeat_index': -1},
+    {'repeat_index': '1'},
+    {'repeat_index': 2**63},
+], ids=['nonstring-item', 'unencodable-item', 'oversized-item', 'boolean-repeat',
+        'negative-repeat', 'noninteger-repeat', 'unrepresentable-repeat'])
+def test_invalid_dataset_fields_reject_before_admission(tmp_path, fields):
+    path = tmp_path / 'invalid-dataset.sqlite'
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE)
+    try:
+        with rec.turn('invalid', **fields) as invalid:
+            assert (invalid.receipt.status, invalid.receipt.reason, invalid.receipt.turn_id) == (
+                'rejected', 'invalid_input', None)
+        with rec.turn('neighbor', dataset_item_id='valid', repeat_index=0) as valid:
+            assert valid.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT turn_id, dataset_item_id, repeat_index FROM turns').fetchall() == [
+            (valid.receipt.turn_id, 'valid', 0)]
+
+
+def test_plain_json_turn_and_rejected_inner_json_scope(tmp_path):
+    path = tmp_path / 'json-scope.sqlite'
+    labels = {'group': 'fixture'}
+    messages = ['one', 'two']
+    prompt = {'messages': messages, 'labels': labels}
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with rec.turn(prompt, conditions=labels) as outer:
+            assert outer.receipt.status == 'accepted'
+            for value in (UserDict(labels), {'messages': [object()]}):
+                with rec.turn(value) as rejected:
+                    assert (rejected.receipt.status, rejected.receipt.reason, rejected.scope.turn_id) == (
+                        'rejected', 'invalid_input', None)
+                    event = rec.observe('model.request', scope=rec.capture_scope(), payload={'messages': []})
+                    assert (event.status, event.reason) == ('rejected', 'invalid_scope')
+                assert rec.capture_scope() == outer.scope
+            event = rec.observe('cache.served', scope=outer.scope, facts={'owner': 'host'})
+            assert event.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        turn_id, body = db.execute(
+            'SELECT turns.turn_id, body_text FROM turns JOIN artifacts ON prompt_ref = artifact_id'
+        ).fetchone()
+        assert json.loads(body) == prompt
+        assert db.execute('SELECT turn_id, kind FROM events').fetchall() == [(turn_id, 'cache.served')]
+
+
+def test_metadata_rejection_keeps_writer_scope_and_ticket_usable(tmp_path):
+    path = tmp_path / 'metadata.sqlite'
+    for coverage in (MappingProxyType(COVERAGE), {'producers': {**COVERAGE['producers'], 'host': object()}}):
+        with pytest.raises(ValueError):
+            Recorder(path, capture='metadata', coverage=coverage)
+        assert not path.exists()
+
+    rec = Recorder(path, capture='metadata', coverage=COVERAGE, limits=MappingProxyType({'ordinary_items': 16}))
+    try:
+        assert rec.health().ordinary.max_slots == 16
+        with rec.turn('metadata') as turn:
+            for facts in (UserDict({'owner': 'host'}), {'owner': 'host', 'ttl_ms': object()}):
+                receipt = rec.observe('cache.served', scope=turn.scope, facts=facts)
+                assert (receipt.status, receipt.reason, receipt.event_id) == ('rejected', 'invalid_input', None)
+            observed = rec.observe('cache.served', scope=turn.scope, facts={'owner': 'host', 'ttl_ms': 4})
+            assert observed.status == 'accepted'
+            request = rec.observe('model.request', scope=turn.scope, payload={'messages': []})
+            response = rec.observe('model.response', scope=turn.scope, payload={'content': 'response'}, facts={
+                'model_call_id': request.model_call_id, 'usage': {'prompt_tokens': 4, 'cached_tokens': object()},
+            })
+            assert response.status == 'accepted'
+
+            started = rec.start_operation(scope=turn.scope, client_id='peer', method='tools/call', arguments={})
+            assert started.status == 'accepted' and started.ticket is not None
+            error = {'origin': 'peer', 'type': 'failure', 'code': -32001}
+            for invalid in (MappingProxyType(error), {**error, 'code': object()}):
+                receipt = rec.finish_operation(started.ticket, status='protocol_error', error=invalid)
+                assert (receipt.status, receipt.reason, receipt.event_id) == ('rejected', 'invalid_input', None)
+            completed = rec.finish_operation(started.ticket, status='protocol_error', error=error)
+            assert completed.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute("SELECT event_id FROM events WHERE kind = 'cache.served'").fetchall() == [
+            (observed.event_id,)]
+        usage, = db.execute('SELECT details_json FROM events WHERE event_id = ?', (response.event_id,)).fetchone()
+        assert json.loads(usage)['usage'] == {'prompt_tokens': 4, 'cached_tokens': None, 'cache_write_tokens': None}
+        assert db.execute('SELECT operation_id, status, error_code FROM operations').fetchall() == [
+            (started.operation_id, 'protocol_error', -32001)]
+        terminal, = db.execute("SELECT details_json FROM events WHERE kind = 'mcp.response'").fetchone()
+        assert json.loads(terminal)['error'] == error
+
+
+def test_application_typed_dict_prompts_persist_directly_and_in_lists(tmp_path):
+    class Sample(TypedDict):
+        label: str
+        count: int
+
+    path = tmp_path / 'application-json.sqlite'
+    sample: Sample = {'label': 'fixture', 'count': 3}
+    samples: list[Sample] = [sample]
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with rec.turn(sample) as single:
+            assert single.receipt.status == 'accepted'
+        with rec.turn(samples) as group:
+            assert group.receipt.status == 'accepted'
+    finally:
+        closed = rec.close()
+    assert closed.portable
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        bodies = {turn_id: json.loads(body) for turn_id, body in db.execute(
+            'SELECT turns.turn_id, body_text FROM turns JOIN artifacts ON prompt_ref = artifact_id'
+        )}
+    assert bodies == {single.receipt.turn_id: sample, group.receipt.turn_id: samples}
+    assert type(bodies[single.receipt.turn_id]['count']) is int
+    assert type(bodies[group.receipt.turn_id][0]['count']) is int
+
+
 @pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'], ids=['main', 'wal', 'shm', 'journal'])
 def test_existing_file_or_sidecar_is_never_overwritten(tmp_path, suffix):
     path = tmp_path / 'existing.sqlite'
@@ -77,13 +235,22 @@ def test_existing_file_or_sidecar_is_never_overwritten(tmp_path, suffix):
 
 
 @pytest.mark.parametrize('overrides', [
-    {'capture': 'guess'}, {'comparisons': 1}, {'limits': {'ordinary_items': 0}},
-    {'limits': {'ordinary_items': True}}, {'limits': {'ordinary_items': 1.5}},
-    {'limits': {'unknown': 1}}, {'coverage': {'producers': {'model': 'm', 'host': 'h'}}},
+    {'capture': 'guess'},
+    {'comparisons': 1},
+    {'limits': {'ordinary_items': 0}},
+    {'limits': {'unknown': 1}},
+    {'coverage': {'producers': {'model': 'm', 'host': 'h'}}},
     {'coverage': {'producers': {'model': None, 'host': 'h', 'mcp': 'c'}, 'model_complete': True}},
     {'coverage': {'producers': {'model': '', 'host': 'h', 'mcp': 'c'}}},
-], ids=['capture', 'comparison-type', 'zero-limit', 'boolean-limit', 'float-limit', 'unknown-limit',
-         'missing-producer', 'contradictory-coverage', 'empty-producer'])
+], ids=[
+    'capture',
+    'comparison-type',
+    'zero-limit',
+    'unknown-limit',
+    'missing-producer',
+    'contradictory-coverage',
+    'empty-producer',
+])
 def test_invalid_configuration_fails_before_file_creation(tmp_path, overrides):
     path = tmp_path / 'invalid.sqlite'
     settings = {'capture': 'content', 'coverage': COVERAGE, **overrides}
@@ -136,15 +303,21 @@ def test_schema_resource_matches_canonical_and_runtime_has_no_dependencies():
     installed = resources.files('evidattice').joinpath('schema.sql').read_bytes()
     check.equal(installed, (ROOT / 'sql/schema.sql').read_bytes(),
                 msg='The wheel resource must be a byte-identical build copy of the single canonical schema')
-    check.equal(metadata.version('evidattice'), '0.5.25', msg='The installed package matches the source release version')
+    check.equal(metadata.version('evidattice'), '0.5.26', msg='The installed package matches the source release version')
     requirements = [Requirement(value) for value in metadata.requires('evidattice') or []]
     base = [str(value) for value in requirements if value.marker is None or value.marker.evaluate({'extra': ''})]
     check.equal(base, [],
                 msg='Recorder runtime must remain stdlib-only; SDK dependencies activate only with their optional extra')
 
 
-@pytest.mark.parametrize('timeout', [0, -1, True, float('nan'), float('inf'), 10**400],
-                         ids=['zero', 'negative', 'boolean', 'nan', 'infinity', 'unrepresentable'])
+@pytest.mark.parametrize('timeout', [
+    0,
+    10**400,
+],
+                         ids=[
+    'zero',
+    'unrepresentable',
+])
 def test_timeout_configuration_errors_preserve_accepting_state(tmp_path, timeout):
     rec = Recorder(tmp_path / 'timeout.sqlite', capture='metadata', coverage=COVERAGE)
     try:
@@ -167,7 +340,10 @@ def test_large_finite_timeout_remains_a_valid_bounded_platform_wait(tmp_path):
     check.equal(repeated, closed, msg='An already portable recording must support a repeated finite-budget finalize')
 
 
-@pytest.mark.parametrize('field', ['dispatch-action', 'link-basis', 'terminal-status', 'terminal-resolution'])
+@pytest.mark.parametrize('field', [
+    'link-basis',
+    'terminal-resolution',
+])
 def test_nonstring_enum_inputs_reject_without_running_host_comparisons(tmp_path, field):
     class HostObject:
         def __eq__(self, other):

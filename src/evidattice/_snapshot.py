@@ -7,7 +7,7 @@ import tempfile
 import sqlite3
 import time
 
-from ._inspect_common import (Context, InspectionError, error_envelope, finish_envelope,
+from ._inspect_common import (RECORDING_ERROR_CODES, Context, InspectionError, error_envelope, finish_envelope,
                               open_read, storage_error, validate_path, validate_timeout,
                               verify_schema)
 from ._logging import emit
@@ -66,7 +66,7 @@ def _verified_states(destination, ctx):
         target.execute("BEGIN")
         if str(target.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
             raise InspectionError("recording_unreadable", "destination_verification", "The snapshot did not reopen as a portable DELETE database.")
-        verify_schema(target)
+        verify_schema(target, ctx.check_deadline)
         states = []
         for row in target.execute("SELECT run_id,close_state FROM runs ORDER BY started_at,run_id"):
             ctx.check_deadline()
@@ -190,8 +190,6 @@ def snapshot(path, output, *, timeout=10.0):
             emit(_logger, logging.INFO, "snapshot_completed")
         else:
             error = result["error"]
-            level = logging.WARNING if error["code"] in {
-                "incompatible_schema", "recording_unreadable", "recording_open_wal", "query_timeout"
-            } else logging.DEBUG
+            level = logging.WARNING if error["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
             emit(_logger, level, "snapshot_failed code=%s reason=%s", error["code"], error["reason"])
     return result

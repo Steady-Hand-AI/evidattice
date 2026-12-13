@@ -66,9 +66,9 @@ def test_lifecycle_bundle_is_atomic_even_after_its_sql_was_applied(tmp_path, mon
         try:
             if failed_kind == "mcp.request":
                 assert applied.wait(5), "The start event and running row must both be staged before testing rollback."
-                terminal = accepted(rec.finish_operation(start.ticket, status="ok", result={}))
+                accepted(rec.finish_operation(start.ticket, status="ok", result={}))
             else:
-                terminal = accepted(rec.finish_operation(start.ticket, status="ok", result={}))
+                accepted(rec.finish_operation(start.ticket, status="ok", result={}))
                 assert applied.wait(5), "The terminal event and operation update must both be staged before testing rollback."
                 visible = query(tmp_path / "capture.sqlite", "SELECT status,end_event_id FROM operations")
                 assert len(visible) == 1, "The earlier start must have committed before its terminal transaction begins."

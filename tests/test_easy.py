@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 from copy import deepcopy
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -47,7 +48,7 @@ def replay(conv, messages, keys=None):
 
 def test_inert_core_import_and_disabled_host(tmp_path):
     destination = tmp_path / 'inert.sqlite'
-    rec = AgentRecorder(destination)
+    _ = AgentRecorder(destination)
     assert not destination.exists()
     code = "import sys; from evidattice.easy import AgentRecorder; assert not any(x in sys.modules for x in ['openai','mcp','httpx2'])"
     assert subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path).returncode == 0
@@ -60,6 +61,33 @@ def test_inert_core_import_and_disabled_host(tmp_path):
     assert conv.binding_count == conv.prepared_bytes == 0
     assert disabled.finalize() is None
 
+
+def test_conversation_turn_forwards_dataset_fields(tmp_path):
+    path = tmp_path / 'conversation-dataset.sqlite'
+    with AgentRecorder(path) as agent:
+        with agent.conversation('chat') as conv:
+            with conv.turn('prompt', dataset_item_id='entrée-雪', repeat_index=0):
+                replay(conv, [])
+    row, = rows(path, 'turns')
+    assert (row['conversation_id'], row['dataset_item_id'], row['repeat_index']) == ('chat', 'entrée-雪', 0)
+    assert type(row['repeat_index']) is int
+    request, = [event for event in rows(path) if event['kind'] == 'model.request']
+    assert (request['run_id'], request['turn_id']) == (row['run_id'], row['turn_id'])
+
+
+@pytest.mark.parametrize('fields', [{'dataset_item_id': 19}, {'repeat_index': True}],
+                         ids=['nonstring-item', 'boolean-repeat'])
+def test_invalid_conversation_turn_leaves_only_valid_neighbor(tmp_path, fields):
+    path = tmp_path / 'invalid-conversation-dataset.sqlite'
+    with AgentRecorder(path) as agent:
+        with agent.conversation('invalid') as conv:
+            with conv.turn('invalid', **fields):
+                pass
+        with agent.conversation('neighbor') as conv:
+            with conv.turn('valid', dataset_item_id='valid', repeat_index=0):
+                pass
+    row, = rows(path, 'turns')
+    assert (row['conversation_id'], row['dataset_item_id'], row['repeat_index']) == ('neighbor', 'valid', 0)
 
 def test_manual_local_native_identity_and_cross_turn_replay(tmp_path):
     path = tmp_path / 'local.sqlite'
@@ -631,3 +659,99 @@ def test_actual_writer_failure_never_controls_native_work(tmp_path, monkeypatch,
                 assert attempt.call(lambda: native) is native
         assert rec.health().writer_errors == 1
         assert rec.health().state == 'failed'
+
+
+def test_disabled_recorder_stays_silent_even_when_misused(caplog):
+    caplog.set_level(logging.DEBUG, logger='evidattice')
+    rec = AgentRecorder(None)
+    rec.start()
+    conv = rec.conversation('chat')
+    with conv.model_call({'messages': []}) as call:  # outside a turn
+        assert call.done({'content': 'native'}) == {'content': 'native'}
+    rec.close()
+    assert [note['reason'] for note in rec.diagnostics] == ['turn_required']
+    assert [record for record in caplog.records if record.name == 'evidattice.easy'] == []
+
+
+def test_note_warning_names_the_reason_only(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger='evidattice')
+    rec = AgentRecorder(tmp_path / 'note-warning.sqlite')
+    rec.start()
+    conv = rec.conversation('chat')
+    for _ in range(2):
+        with conv.model_call({'messages': []}) as call:
+            call.done({'content': 'native'})
+    rec.close()
+    notes = [record for record in caplog.records if record.name == 'evidattice.easy']
+    assert [(record.levelno, record.getMessage()) for record in notes] == [
+        (logging.WARNING, 'integration_note reason=turn_required')]
+
+
+def test_broken_log_handler_cannot_change_host_work(tmp_path):
+    class BrokenHandler(logging.Handler):
+        def emit(self, record):
+            raise RuntimeError('handler failure')
+
+    logger = logging.getLogger('evidattice.easy')
+    handler = BrokenHandler()
+    logger.addHandler(handler)
+    try:
+        rec = AgentRecorder(tmp_path / 'broken-handler.sqlite')
+        rec.start()
+        conv = rec.conversation('chat')
+        with conv.model_call({'messages': []}) as call:
+            assert call.done({'content': 'native'}) == {'content': 'native'}
+        assert rec.close().portable
+        assert [note['reason'] for note in rec.diagnostics] == ['turn_required']
+    finally:
+        logger.removeHandler(handler)
+
+
+def test_strict_closed_conversation_reports_unavailable_conversation(tmp_path):
+    with AgentRecorder(tmp_path / 'closed-conversation.sqlite', strict=True) as rec:
+        conv = rec.conversation('chat')
+        conv.close()
+        with pytest.raises(IntegrationError, match='conversation_unavailable'):
+            with conv.model_call({'messages': []}) as call:
+                call.done({})
+
+
+def test_first_note_warning_is_claimed_once_under_threads(tmp_path, caplog, monkeypatch):
+    """Threads that hit the same new mistake together log it once."""
+    import threading
+
+    from evidattice import easy
+    workers = 8
+    together = threading.Barrier(workers)
+
+    def paused_min(*values):
+        # If the note count is updated through min(), hold every thread at the same count.
+        try:
+            together.wait(timeout=2)
+        except threading.BrokenBarrierError:
+            pass
+        return min(*values)
+
+    monkeypatch.setattr(easy, 'min', paused_min, raising=False)
+    caplog.set_level(logging.WARNING, logger='evidattice')
+    rec = AgentRecorder(tmp_path / 'threads/')
+    rec.start()
+    conv = rec.conversation('chat')
+    errors = []
+
+    def work():
+        try:
+            with conv.model_call({'messages': []}) as call:
+                call.done({'content': 'native'})
+        except Exception as error:  # pragma: no cover - reported below
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    rec.close()
+    assert errors == [] and not any(thread.is_alive() for thread in threads)
+    messages = [record.getMessage() for record in caplog.records if record.name == 'evidattice.easy']
+    assert messages == ['integration_note reason=turn_required'], messages

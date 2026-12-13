@@ -8,3 +8,53 @@ from ._inspect_slice import slice
 from ._snapshot import snapshot
 
 __all__ = ["check", "diagnose", "gate", "find_turns", "explain", "payload", "slice", "query", "runs", "schema", "snapshot"]
+
+# Document the reader aliases without wrapping them or changing their signatures.
+check.__doc__ = """Check integrity and evidence availability for a run in a recording.
+
+Supply the file and run ID, with optional expected model, host or MCP boundaries.
+The result reports the status, check items, and observed counts.
+"""
+
+find_turns.__doc__ = """Read a page of turns, counts, and flags for a run in a recording.
+
+Use a cursor to continue paging, or set last=True for the newest matching turn.
+Filters select conditions, turn state, or observed issue flags.
+"""
+
+explain.__doc__ = """Explain a recorded turn using its file, run ID, and turn ID.
+
+The result summarizes model calls and unassigned operations. Pass a model call
+ID to include its observed events and related evidence.
+"""
+
+payload.__doc__ = """Read a bounded UTF-8 window from a retained artifact's body.
+
+Supply the file, run ID, and artifact ID. The result includes a next byte
+offset when more text is available.
+"""
+
+query.__doc__ = """Run one read-only SELECT or WITH statement on a recording file.
+
+Supply SQL and optional scalar bindings. The bounded result contains column
+names, rows, and whether more rows were available.
+"""
+
+slice.__doc__ = """Follow recorded links from a model request event in one run.
+
+Supply the file, run ID, and request event ID. The result includes the linked
+records and a frontier where a read bound or unavailable evidence stopped it.
+"""
+
+runs.__doc__ = """Read a page of runs from a recording, ordered by start time and ID.
+
+The result contains the run metadata and a cursor when more can be read.
+"""
+
+schema.__doc__ = """Return the installed reader contract, schema version, operations, and limits."""
+
+snapshot.__doc__ = """Copy a recording to a new file without overwriting it.
+
+Supply the source and destination paths. The result reports the destination
+and the recorded run states after reopening and verifying the portable copy.
+"""

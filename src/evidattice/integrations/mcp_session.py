@@ -20,7 +20,7 @@ class _SessionObserver(_OperationObserver):
     __slots__ = ()
 
     def list_tools(self, *, params=None, evidence=None):
-        """Capture scope now; freeze the exposed typed params only on execution."""
+        """Return lazy discovery with the native pagination parameters."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         return self._execute(self._native_list, (), {"params": params}, scope, evidence,
@@ -30,7 +30,7 @@ class _SessionObserver(_OperationObserver):
                   progress_callback=None, *, input_responses=None,
                   request_state=None, meta=None, allow_input_required=False,
                   allow_claimed=False, evidence=None, decision=None):
-        """Forward the native invocation without taking over input rounds or cleanup."""
+        """Return lazy tool execution while leaving input rounds with the host."""
         evidence = claim_evidence(evidence, OperationEvidence)
         scope = capture_scope(evidence, self._recorder)
         options = {"input_responses": input_responses, "request_state": request_state,
@@ -56,7 +56,7 @@ class _SessionObserver(_OperationObserver):
         return _freeze_arguments({"params": arguments}, evidence)
 
 def wrap_session(recorder, native_session, *, client_id, server_key=None, retention_policy=None):
-    """Observe a host-owned ClientSession's list_tools and call_tool methods."""
+    """Wrap a host-owned MCP 2 session without taking over its lifecycle."""
     retention_policy = validate_retention_policy(retention_policy)
     client_id = validate_label(client_id, "client_id")
     server_key = validate_label(server_key, "server_key", optional=True)

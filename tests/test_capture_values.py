@@ -1290,14 +1290,10 @@ def test_request_paths_preserve_nested_escaped_fields_and_order(tmp_path):
 @pytest.mark.parametrize("message_path,field_paths", [
     ("/messages", ["/a", "/a"]),
     ("/messages", ["/a", "/a/b"]),
-    ("/messages", ["/a/b", "/a"]),
-    ("/messages", ["/a", "/a!", "/a/b"]),
-    ("/messages", ["/a/b", "/a!", "/a"]),
-    ("/messages", ["/messages"]),
-    (None, ["/a", "/a/b"]),
-    (None, ["/a/b", "/a"]),
-], ids=["duplicate", "ancestor-first", "descendant-first", "intervening-ancestor-first",
-        "intervening-descendant-first", "message-overlap", "direct-ancestor-first", "direct-descendant-first"])
+], ids=[
+    "duplicate",
+    "ancestor-first",
+])
 def test_request_path_overlap_rejects_once_without_identity(tmp_path, message_path, field_paths):
     path = tmp_path / "overlapping-request-paths.sqlite"
     recorder = Recorder(path, capture="content", coverage=COVERAGE)

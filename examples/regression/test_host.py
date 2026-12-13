@@ -1,4 +1,4 @@
-"""Run with an installed candidate and this matching source example.
+"""Run with evidattice 0.5.26 installed and the matching source examples.
 
 From a separate working directory:
     python -I -B /absolute/source/examples/regression/test_host.py

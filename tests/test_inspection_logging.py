@@ -157,7 +157,6 @@ def test_snapshot_cleanup_failure_is_logged_once_even_during_interrupt(
     import shutil
     import evidattice._snapshot as snapshot_module
     real_connect = sqlite3.connect
-    real_cleanup = snapshot_module.tempfile.TemporaryDirectory.cleanup
     owners, closed_at_log = [], []
 
     class FaultConnection(sqlite3.Connection):

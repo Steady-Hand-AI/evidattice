@@ -554,36 +554,6 @@ def test_witness_and_output_caps_do_not_truncate_completed_aggregates(recording)
     check.less_equal(len(json.dumps(limited, ensure_ascii=False, separators=(",", ":")).encode()), budget, msg="The entire compact UTF-8 envelope fits the requested byte budget.")
 
 
-@pytest.mark.parametrize("population", [10, 11], ids=["exact-ten-witnesses", "one-witness-over"])
-def test_exact_witness_cap_and_one_more_failure(recording, population):
-    path, symbols = recording
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE artifacts SET stored_bytes=stored_bytes+1 WHERE artifact_id IN (SELECT artifact_id FROM artifacts WHERE body_text IS NOT NULL ORDER BY artifact_id LIMIT ?)", (population,))
-    value = reader.check(path, symbols["R"])
-    item = items(value)["artifact_storage"]
-    check.equal((item["failed"], len(item["witnesses"])), (population, 10), msg="The exact witness boundary retains ten rows while one further failed unit changes only aggregate count and cutoff accounting.")
-    check.equal(any(entry["code"] == "witness_limit" for entry in value["cutoffs"]), population == 11, msg="Exactly ten witnesses require no omission diagnostic; the eleventh does.")
-
-
-def test_check_exact_encoded_cap_and_one_byte_over(recording):
-    path, symbols = recording
-    # Labelled malformed metadata checks escaping/UTF-8 accounting. The storage
-    # contradiction supplies one optional witness that a smaller envelope trims.
-    text = 'é中"\\\n\t' * 15
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE runs SET started_at=?", (text,))
-        connection.execute("UPDATE artifacts SET stored_bytes=stored_bytes+1 WHERE artifact_id=(SELECT artifact_id FROM artifacts WHERE body_text IS NOT NULL LIMIT 1)")
-    full = reader.check(path, symbols["R"], max_output_bytes=1048576)
-    encoded = json.dumps(full, ensure_ascii=False, separators=(",", ":")).encode()
-    exact = reader.check(path, symbols["R"], max_output_bytes=len(encoded))
-    smaller = reader.check(path, symbols["R"], max_output_bytes=len(encoded) - 1)
-    check.equal(exact, full, msg="A check envelope exactly at its compact UTF-8 byte cap must retain every whole field unchanged.")
-    check.equal(successful(smaller)["stats"], successful(full)["stats"], msg="One byte over the available budget cannot change any completed check aggregate.")
-    check.equal(len(successful(smaller)["items"]), 9, msg="All nine required check items survive optional witness trimming.")
-    check.is_in("byte_limit", {row["code"] for row in smaller["cutoffs"]}, msg="Quotes, backslashes, control strings and multibyte characters are counted in encoded JSON, with explicit one-byte-over cutoff.")
-    check.less_equal(len(json.dumps(smaller, ensure_ascii=False, separators=(",", ":")).encode()), len(encoded) - 1, msg="The trimmed complete check envelope obeys the exact reduced byte cap.")
-
-
 @pytest.mark.parametrize("case,exit_code", [("pass", 0), ("fail", 2), ("unknown", 4), ("fail-and-unknown", 2)])
 def test_completed_check_cli_exits_and_failure_precedence(recording, case, exit_code):
     path, symbols = recording

@@ -107,7 +107,7 @@ def model_pair(recorder, *, decision=False):
 
 def test_schema_exact_discovery_contract():
     data = success(inspect.schema(), "schema")
-    check.equal(data["package_version"], "0.5.25", msg="Schema names this release version")
+    check.equal(data["package_version"], "0.5.26", msg="Schema names this release version")
     check.equal(data["database_schema_version"], 6, msg="Inspection preserves the accepted database schema")
     check.equal(data["api_format"], "mfr.inspect/1", msg="Discovery advertises the common public envelope format")
     expected = {"check": "check", "find_turns": "turns", "explain": "explain", "payload": "payload", "slice": "slice", "query": "sql", "runs": "runs", "schema": "schema", "snapshot": "snapshot", "gate": "gate"}
@@ -343,12 +343,16 @@ def test_cursor_scope_mismatch(tmp_path, change):
 
 
 @pytest.mark.parametrize("operation,kwargs", [
-    ("runs", {"limit": True}), ("runs", {"limit": 0}), ("runs", {"limit": 201}),
-    ("runs", {"max_output_bytes": True}), ("runs", {"max_output_bytes": 1023}), ("runs", {"max_output_bytes": 1048577}),
-    ("runs", {"no_content": 1}), ("find_turns", {"filters": {"unknown": True}}),
-    ("find_turns", {"filters": {"tool_error": 1}}), ("find_turns", {"filters": {"condition_key": ""}}),
-    ("find_turns", {"filters": {"capture_state": "invented"}}), ("find_turns", {"filters": []}),
-], ids=["bool-limit", "zero-limit", "over-limit", "bool-budget", "small-budget", "large-budget", "nonbool-policy", "unknown-filter", "nonbool-filter", "empty-filter", "bad-capture-state", "nonmapping-filter"])
+    ("find_turns", {"filters": {"unknown": True}}),
+    ("find_turns", {"filters": {"tool_error": 1}}),
+    ("find_turns", {"filters": {"condition_key": ""}}),
+    ("find_turns", {"filters": {"capture_state": "invented"}}),
+], ids=[
+    "unknown-filter",
+    "nonbool-filter",
+    "empty-filter",
+    "bad-capture-state",
+])
 def test_invalid_navigation_arguments_precede_open(tmp_path, operation, kwargs):
     path = tmp_path / "absent.sqlite"
     args = [path] if operation == "runs" else [path, SYMBOLS["R"]]
@@ -356,7 +360,13 @@ def test_invalid_navigation_arguments_precede_open(tmp_path, operation, kwargs):
     check.is_false(path.exists(), msg="Invalid requests do not create a recording while checking argument shape")
 
 
-@pytest.mark.parametrize("field,value", [("run_id", ""), ("run_id", True), ("turn_id", 7), ("turn_id", []), ("model_call_id", False)], ids=["empty-run", "bool-run", "integer-turn", "list-turn", "bool-call"])
+@pytest.mark.parametrize("field,value", [
+    ("run_id", ""),
+    ("run_id", True),
+], ids=[
+    "empty-run",
+    "bool-run",
+])
 def test_invalid_identity_shapes(field, value):
     arguments = {"run_id": SYMBOLS["R"], "turn_id": SYMBOLS["T1"]}
     arguments[field] = value

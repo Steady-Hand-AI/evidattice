@@ -6,7 +6,7 @@ __all__ = ["EvidenceReadError", "assert_evidence"]
 
 
 class EvidenceReadError(Exception):
-    """An unavailable verdict, with the original reason in `reason`."""
+    """An unavailable verdict with a display message and the original reason code."""
 
     def __init__(self, reason, message):
         super().__init__(message)
@@ -15,11 +15,13 @@ class EvidenceReadError(Exception):
 
 def assert_evidence(path, *, run=None, expect=("model", "host", "mcp"),
                     min_activity=None, allow_local_tools=False):
-    """Return a passing gate result for an explicit recording file.
+    """Return the passing gate result for a recording file and optional run ID.
 
+    Supply expected boundaries and minimum recorded activity for your test,
+    or use the default model, host, MCP, and one submitted answer policy.
     FAIL and UNKNOWN raise AssertionError with the bounded gate explanation.
     Unavailable evidence and invalid configuration raise EvidenceReadError.
-    Only the Boolean True selects MCP-only answer comparison.
+    Set allow_local_tools=True to compare MCP answers only.
     """
     if type(allow_local_tools) is not bool:
         raise EvidenceReadError("invalid_allow_local_tools", "allow_local_tools must be a boolean.")

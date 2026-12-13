@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evidattice"
-version = "0.5.25"
-description = "Bounded, explicit MCP host evidence capture in portable SQLite"
+version = "0.5.26"
+description = "Local evidence collector for Python scenarios, pytest attempts and MCP hosts in portable SQLite"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ dependencies = []
 [project.urls]
 Repository = "https://github.com/Steady-Hand-AI/evidattice"
 Issues = "https://github.com/Steady-Hand-AI/evidattice/issues"
-Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/main/README.md"
+Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/README.md"
 
 [project.scripts]
 evidattice = "evidattice.cli:main"

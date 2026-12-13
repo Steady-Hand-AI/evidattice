@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "stage": 1,
+  "source_families": {
+    "events": {
+      "event_id": "id",
+      "family": "text",
+      "kind": "text",
+      "event_version": "int",
+      "source_id": "id",
+      "source_event_id": "id",
+      "component": "text",
+      "provenance": "text",
+      "witness_class": "text",
+      "observed_at": "timestamp",
+      "timestamp_source": "text",
+      "timestamp_uncertainty_ns": "optional int",
+      "monotonic_ns": "optional int"
+    },
+    "operations": {
+      "operation_id": "id",
+      "kind": "text",
+      "start_event_id": "id",
+      "end_event_id": "optional id",
+      "status": "text",
+      "native_outcome": "optional text",
+      "exception_type": "optional text",
+      "started_at": "timestamp",
+      "ended_at": "optional timestamp",
+      "elapsed_ns": "optional int"
+    },
+    "measurements": {
+      "measurement_id": "id",
+      "definition_id": "id",
+      "subject_id": "id",
+      "grain": "text",
+      "source_id": "id",
+      "witness_event_id": "id",
+      "origin": "text",
+      "value_type": "text",
+      "status": "text",
+      "value": "typed value by definition",
+      "is_duration": "bool",
+      "censor_lower": "typed bound by definition",
+      "censor_inclusive": "optional bool",
+      "censor_event_id": "optional id",
+      "censor_source_id": "optional id",
+      "reason": "optional text"
+    },
+    "object_states": {
+      "state_id": "id",
+      "object_id": "id",
+      "event_id": "id",
+      "phase": "before or after",
+      "projection": "text",
+      "state_ref": "optional retained projection reference"
+    }
+  },
+  "scope": {
+    "source_slot": "authorized slot tied to scoped source and witness",
+    "subject": "declared execution or validated canonical object",
+    "grain": [
+      "execution",
+      "canonical_object"
+    ],
+    "population": "declared predicate, observation window and terminal barrier with coverage",
+    "occurrence_identity": "run and execution plus source occurrence identity; verified object memberships preserve multiplicity"
+  },
+  "definitions": {
+    "identity": [
+      "namespace",
+      "metric_key",
+      "metric_version"
+    ],
+    "semantics": [
+      "value_type",
+      "scale",
+      "unit",
+      "grain",
+      "cardinality",
+      "aggregation",
+      "population",
+      "source",
+      "witness",
+      "retention",
+      "is_duration"
+    ],
+    "types": [
+      "int",
+      "bool",
+      "real",
+      "decimal",
+      "text",
+      "null"
+    ],
+    "scales": [
+      "nominal",
+      "ordinal",
+      "interval",
+      "ratio",
+      "count"
+    ],
+    "statuses": [
+      "present",
+      "missing",
+      "redacted",
+      "truncated",
+      "invalid",
+      "not_collected",
+      "not_applicable",
+      "censored"
+    ]
+  },
+  "aggregates": {
+    "count": "qualified source occurrences",
+    "distinct_count": "explicit identity or value key and purpose",
+    "sum": "admissible additive values with sound missing-term bounds",
+    "min": "ordered compatible nonempty population",
+    "max": "ordered compatible nonempty population",
+    "value": "single compatible typed value",
+    "state": "one authorized retained projection",
+    "first": "unambiguous relevant order and coverage",
+    "last": "unambiguous relevant order and coverage"
+  },
+  "filters": {
+    "literals": [
+      "equality",
+      "membership",
+      "ordering",
+      "presence",
+      "is_null"
+    ],
+    "composition": [
+      "and",
+      "or",
+      "not"
+    ],
+    "truth": [
+      "T",
+      "F",
+      "U"
+    ],
+    "limits": "bounded literal field filters at fixed grain; unknown membership remains possible; unsupported selectors or aggregates cannot execute",
+    "presence": "Present null is present and null. Present false is present and non-null. Missing is unknown. A trusted redacted-presence witness may establish presence; non-null requires its own guarantee.",
+    "errors": [
+      "missing",
+      "untrusted",
+      "incompatible",
+      "unresolved identity/order",
+      "conflicting evidence",
+      "censoring",
+      "budget failure"
+    ]
+  },
+  "golden_vectors": {
+    "format_version": 2,
+    "sha256": "b1f705fabaf3af26a33d1b969fb3ad9b95a013090c214590d998f19e7a033c1f"
+  },
+  "typed_storage": {
+    "value": {
+      "bool": "value_int",
+      "int": "value_int",
+      "decimal": "value_text",
+      "text": "value_text",
+      "real": "value_real",
+      "null": null
+    },
+    "censor_lower": {
+      "int": "censor_lower_int",
+      "decimal": "censor_lower_text",
+      "real": "censor_lower_real"
+    },
+    "exact_status": "present",
+    "bound_status": "censored"
+  }
+}

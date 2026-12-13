@@ -42,8 +42,8 @@ cp -R "$source_dir" "$work/build-source"
 build_python="$work/build-env/bin/python"
 "$build_python" -I -B -m pip install build 'setuptools>=77.0.3' packaging
 "$build_python" -I -B -m build --no-isolation --wheel --sdist --outdir "$work/dist" "$work/build-source"
-wheel="$work/dist/evidattice-0.5.25-py3-none-any.whl"
-sdist="$work/dist/evidattice-0.5.25.tar.gz"
+wheel="$work/dist/evidattice-0.5.26-py3-none-any.whl"
+sdist="$work/dist/evidattice-0.5.26.tar.gz"
 "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$wheel" --sdist "$sdist" --report "$work/package-report.json"
 EVIDATTICE_GUARD_SOURCE="$source_dir" EVIDATTICE_GUARD_WHEEL="$wheel" EVIDATTICE_GUARD_SDIST="$sdist" \
     "$python" -I -B "$source_dir/tools/test_package_guard.py"
@@ -63,9 +63,14 @@ cd "$work"
 "$test_python" -I -B "$source_dir/tools/installed_smoke.py" --source "$source_dir" --output "$work/smoke" --profile "$profile"
 
 cd "$source_dir"
+pytest_recording_tests=(
+    tests/test_pytest_attempts.py tests/test_pytest_distributed.py tests/test_pytest_inventory.py
+    tests/test_pytest_propagation.py
+)
 if [[ "$profile" == core ]]; then
     tests=(
-        tests/test_admission.py tests/test_async_shutdown.py tests/test_bindings.py
+        tests/test_admission.py tests/test_async_shutdown.py tests/test_behavior.py tests/test_behavior_adapters.py
+        tests/test_behavior_operations.py tests/test_behavior_query.py tests/test_bindings.py
         tests/test_capture_values.py tests/test_comparisons.py tests/test_contract.py
         tests/test_core.py tests/test_deferred.py tests/test_duplicate_transition.py
         tests/test_easy.py tests/test_lifecycle_ownership.py tests/test_inspection_diagnostics.py
@@ -74,6 +79,9 @@ if [[ "$profile" == core ]]; then
         tests/test_inspection_snapshot.py tests/test_inspection_snapshot_api.py
         tests/test_inspection_gate.py tests/test_logging.py tests/test_proxy.py
         tests/test_scope_validation.py tests/test_shutdown.py tests/test_scale_regressions.py tests/test_testing.py
+        tests/test_pytest_scope.py "${pytest_recording_tests[@]}"
+        tests/test_agent_guide.py tests/test_easy_misuse_signals.py tests/test_cli_messages.py
+        tests/test_docs_consistency.py
     )
 else
     tests=(
@@ -81,9 +89,11 @@ else
         tests/test_tool_roundtrip.py tests/test_openai_mcp_example.py
         tests/test_easy_sdk.py tests/test_proxy_sdk.py
         tests/test_mcp_client.py tests/test_mcp_inspection.py tests/test_openai_chat.py
+        tests/test_pytest_companion.py
         tests/test_inspection_checks.py tests/test_inspection_commands.py
         tests/test_inspection_content.py tests/test_inspection_inputs.py
         tests/test_inspection_navigation.py tests/test_inspection_slice.py
+        tests/test_mcp_agent_metadata.py "${pytest_recording_tests[@]}"
     )
 fi
 "$test_python" -I -B -m pytest -n 4 -p no:cacheprovider --junitxml="$work/tests.xml" "${tests[@]}"
@@ -97,8 +107,8 @@ import tarfile
 with tarfile.open(sys.argv[1]) as archive:
     archive.extractall(sys.argv[2], filter="data")
 PYTHON
-    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.25"
-    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.25-py3-none-any.whl"
+    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.26"
+    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.26-py3-none-any.whl"
     "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$rebuilt_wheel" --sdist "$sdist" --report "$work/rebuilt-report.json"
     "$python" -I -B -m venv "$work/rebuilt-env"
     "$work/rebuilt-env/bin/python" -I -B -m pip install "$rebuilt_wheel"

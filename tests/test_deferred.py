@@ -372,7 +372,6 @@ def test_foreign_closed_prefix_preserves_explicit_lazy_snapshot(tmp_path):
     work = None
 
     async def scenario():
-        nonlocal work
         with rec.turn("origin turn") as outer:
             accepted(outer.receipt)
             with rec.dispatch(action="execute", name="outer-tool", arguments={}) as outer_dispatch:

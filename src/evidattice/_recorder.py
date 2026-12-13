@@ -1,6 +1,7 @@
 """Bounded FIFO admission, recorder-issued scopes, and shutdown coordination."""
 import asyncio
 from collections import OrderedDict, deque
+from collections.abc import Mapping
 from contextlib import closing
 from contextvars import ContextVar
 from dataclasses import replace
@@ -14,7 +15,8 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
+from typing import Literal, Protocol, cast, overload
 import uuid
 
 from . import _storage
@@ -24,9 +26,16 @@ from ._config import RESERVATION_BYTES, constructor_config, timeout_seconds
 from ._logging import emit
 from ._types import (
     Capacity, CaptureRejected, CaptureResult, CaptureScope, CloseResult, Health,
-    RecorderError, Ticket,
+    RecorderError, Ticket, _CacheServedFacts, _CaptureMode, _CoverageInput,
+    _JSONObject, _JSONValue, _ModelResponseFacts, _ModelToolCallFacts,
+    _ObservationFactsInput, _OperationRetentionInput, _OptionalObservationFacts,
+    _TerminalErrorInput,
 )
-from ._values import InvalidInput, MISSING, freeze, json_text, validate_control
+from ._values import InvalidInput, MISSING, _Missing, freeze, json_text, validate_control
+
+
+_ObservationKind = Literal["model.request", "model.tool_call", "model.response",
+                           "host.tool_result", "cache.served"]
 
 
 REASONS = frozenset(("invalid_input", "invalid_scope", "unavailable_boundary", "capacity",
@@ -35,6 +44,16 @@ REASONS = frozenset(("invalid_input", "invalid_scope", "unavailable_boundary", "
                     "finalize_busy", "finalize_timeout", "other"))
 _NO_SCOPE = object()
 _logger = logging.getLogger(__name__)
+
+
+def _ordinary_capacity_reason(*, items: int, item_limit: int, used_bytes: int,
+                              byte_limit: int) -> Literal["queue_items", "queue_bytes"] | None:
+    """Check proposed ordinary charge, including work held through commit."""
+    if items > item_limit:
+        return "queue_items"
+    if used_bytes > byte_limit:
+        return "queue_bytes"
+    return None
 
 
 class _IdentityReadScope:
@@ -85,19 +104,38 @@ class _AmbientScope:
         self.foreign_closed = False
 
 
+class _EnteredScope(Protocol):
+    """The receipts and scope available to the host after context entry."""
+
+    @property
+    def receipt(self) -> CaptureResult: ...
+
+    @property
+    def scope(self) -> CaptureScope: ...
+
+    @property
+    def exit_receipt(self) -> CaptureResult | None: ...
+
+
 class _ScopeContext:
-    """Context restoration never owns or suppresses the host's execution."""
+    """Expose the entry receipt, scoped attribution and eventual exit receipt."""
+
+    receipt: CaptureResult | None
+    scope: CaptureScope | None
+    exit_receipt: CaptureResult | None
+
     def __init__(self, recorder, kind, arguments):
         self.recorder, self.kind, self.arguments = recorder, kind, arguments
         self.receipt = self.scope = self.exit_receipt = self._token = None
         self._frame = None
 
-    def __enter__(self):
+    def __enter__(self) -> _EnteredScope:
+        """Record scope entry and return its receipt and capture scope."""
         rec = self.recorder
         if not rec._in_creator_process():
             self.receipt = CaptureResult("rejected", "wrong_process")
             self.scope = rec._foreign_scope()
-            return self
+            return cast(_EnteredScope, self)
         previous = rec.capture_scope()
         if self.kind == "turn":
             self.receipt = rec._enter_turn(**self.arguments)
@@ -110,9 +148,11 @@ class _ScopeContext:
             self.scope = rec._issue_scope(previous.turn_id, dispatch, disabled=previous._disabled)
         self._frame = _AmbientScope(self.scope, rec._current_scope_frame())
         self._token = rec._scope.set(self._frame)
-        return self
+        return cast(_EnteredScope, self)
 
-    def __exit__(self, error_type, error, traceback):
+    def __exit__(self, error_type: type[BaseException] | None, error: BaseException | None,
+                 traceback: TracebackType | None) -> Literal[False]:
+        """Restore the previous scope and let host exceptions propagate."""
         rec = self.recorder
         if not rec._in_creator_process():
             self.exit_receipt = CaptureResult("rejected", "wrong_process")
@@ -139,12 +179,15 @@ class _ScopeContext:
 
 
 class Recorder:
-    """Freeze explicit observations and admit them to one owned SQLite writer.
+    """Write observations to a new local SQLite recording.
 
-    An accepted receipt means FIFO admission, never per-event durability. Use
-    close/finalize results for storage readiness and run health for capture loss.
+    Supply a path, capture mode and a coverage dictionary with a producer or
+    None for each boundary. Call close when recording is finished. Receipts
+    report queue admission, and the close result reports file portability.
     """
-    def __init__(self, path, *, capture, coverage, comparisons=True, environment=None, limits=None):
+    def __init__(self, path: str | os.PathLike[str], *, capture: _CaptureMode,
+                 coverage: _CoverageInput, comparisons: bool = True,
+                 environment: _JSONValue = None, limits: Mapping[str, int] | None = None) -> None:
         self._creator_pid = os.getpid()
         self._coverage, self._environment, self._limits = constructor_config(
             capture, coverage, comparisons, environment, limits)
@@ -247,7 +290,8 @@ class Recorder:
             self._scope.set(frame)
         return frame
 
-    def capture_scope(self):
+    def capture_scope(self) -> CaptureScope:
+        """Return the current attribution to pass to a later capture call."""
         if not self._in_creator_process():
             return self._foreign_scope()
         frame = self._current_scope_frame()
@@ -265,25 +309,77 @@ class Recorder:
         if self._coverage["producers"][boundary] is None:
             raise CaptureRejected("unavailable_boundary")
 
-    def turn(self, prompt, *, conversation_id=None, conditions=None):
-        return _ScopeContext(self, "turn", {"prompt": prompt, "conversation_id": conversation_id, "conditions": conditions})
+    def turn(self, prompt: _JSONValue | _Missing, *, conversation_id: str | None = None,
+             conditions: _JSONValue = None, dataset_item_id: str | None = None,
+             repeat_index: int | None = None) -> _ScopeContext:
+        """Scope a host turn with its prompt, conditions, dataset item and repeat index."""
+        return _ScopeContext(self, "turn", {
+            "prompt": prompt, "conversation_id": conversation_id, "conditions": conditions,
+            "dataset_item_id": dataset_item_id, "repeat_index": repeat_index,
+        })
 
-    def dispatch(self, *, action, name, arguments, decision_event_ids=(), complete=True):
+    def dispatch(self, *, action: Literal["execute", "refuse", "local", "defer"],
+                 name: str | None, arguments: _JSONValue | _Missing,
+                 decision_event_ids: list[str] | tuple[str, ...] = (),
+                 complete: bool = True) -> _ScopeContext:
+        """Scope a host dispatch and link it to the supplied decision event IDs."""
         return _ScopeContext(self, "dispatch", {"action": action, "name": name, "arguments": arguments,
                                                 "decision_event_ids": decision_event_ids, "complete": complete})
 
-    def observe(self, kind, *, scope, payload=MISSING, facts=None):
+    @overload
+    def observe(self, kind: _ObservationKind, *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _JSONObject | None = None) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["model.request", "model.response", "host.tool_result"], *,
+                scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _OptionalObservationFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["model.tool_call"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _ModelToolCallFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["model.response"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _ModelResponseFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["cache.served"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _CacheServedFacts) -> CaptureResult: ...
+
+    def observe(self, kind: _ObservationKind, *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _ObservationFactsInput | None = None) -> CaptureResult:
+        """Admit one observation with its scope, exposed JSON and kind-specific facts."""
         return self._capture(lambda preparation: preparation.observe(kind, scope, payload, facts), scope=scope)
 
-    def start_operation(self, *, scope, client_id, method, arguments, server_key=None,
-                        name=None, decision_id=None, dispatch_event_id=None, link_basis="none", complete=True, retention=None):
+    def start_operation(self, *, scope: CaptureScope, client_id: str, method: str,
+                        arguments: _JSONValue | _Missing, server_key: str | None = None,
+                        name: str | None = None, decision_id: str | None = None,
+                        dispatch_event_id: str | None = None,
+                        link_basis: Literal["none", "host_hook", "propagated"] = "none",
+                        complete: bool = True, retention: _OperationRetentionInput | None = None) -> CaptureResult:
+        """Record an MCP request and return its completion ticket when admitted."""
         return self._capture(lambda preparation: preparation.start(
             scope, client_id=client_id, method=method, arguments=arguments, server_key=server_key,
             name=name, decision_id=decision_id, dispatch_event_id=dispatch_event_id,
             link_basis=link_basis, complete=complete, retention=retention), scope=scope)
 
-    def finish_operation(self, ticket, *, status, result=MISSING, resolution="unknown",
-                         input_rounds=None, error=None, text_paths=None, complete=True, retention=None):
+    def finish_operation(self, ticket: Ticket, *,
+                         status: Literal["ok", "tool_error", "protocol_error", "transport_error",
+                                         "timeout", "cancelled", "local_error"],
+                         result: _JSONValue | _Missing = MISSING,
+                         resolution: Literal["remote", "client_cache", "host_cache", "local",
+                                             "mixed", "unknown"] = "unknown",
+                         input_rounds: int | None = None, error: _TerminalErrorInput | None = None,
+                         text_paths: list[str] | None = None,
+                         complete: bool = True, retention: _OperationRetentionInput | None = None) -> CaptureResult:
+        """Complete a reserved MCP operation with its terminal outcome and result."""
         if not self._in_creator_process():
             return CaptureResult("rejected", "wrong_process")
         def prepare(preparation):
@@ -296,9 +392,12 @@ class Recorder:
             turn_id = json.loads(ticket.encoded)["turn_id"]
         return self._capture(prepare, turn_id=turn_id)
 
-    def _turn_preparation(self, prompt, conversation_id, conditions):
+    def _turn_preparation(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
         self._require_boundary("host")
         validate_control(conversation_id, "conversation_id", nullable=True)
+        validate_control(dataset_item_id, "dataset_item_id", nullable=True)
+        if repeat_index is not None and (type(repeat_index) is not int or not 0 <= repeat_index < 2**63):
+            raise InvalidInput("repeat_index must be a nonnegative SQLite integer")
         prompt, conditions = freeze(prompt), freeze({} if conditions is None else conditions)
         if conditions is MISSING:
             raise InvalidInput("conditions must be declared JSON")
@@ -311,11 +410,16 @@ class Recorder:
                "started_at": self._utc_now(), "prompt_ref": artifact["artifact_id"],
                "conditions_json": json_text(conditions), "condition_key": condition_key,
                "coverage_json": json_text(self._coverage)}
+        if dataset_item_id is not None:
+            row["dataset_item_id"] = dataset_item_id
+        if repeat_index is not None:
+            row["repeat_index"] = repeat_index
         return Prepared(self, "turn.start", {"run_id": self._run_id, "turn": row, "artifacts": [artifact]},
                         CaptureResult("accepted", turn_id=turn_id))
 
-    def _enter_turn(self, prompt, conversation_id, conditions):
-        return self._capture(lambda preparation: self._turn_preparation(prompt, conversation_id, conditions), is_event=False)
+    def _enter_turn(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
+        return self._capture(lambda preparation: self._turn_preparation(
+            prompt, conversation_id, conditions, dataset_item_id, repeat_index), is_event=False)
 
     def _exit_turn(self, scope, outcome):
         def prepare(preparation):
@@ -402,9 +506,10 @@ class Recorder:
             raise InvalidInput("operation metadata cannot fit its terminal reservation")
 
     def _has_capacity(self, bundle):
-        ordinary = self._ordinary_bytes + bundle.ordinary_charge <= self._limits["ordinary_bytes"]
-        if not bundle.terminal:
-            ordinary = ordinary and self._ordinary_slots < self._limits["ordinary_items"]
+        ordinary = _ordinary_capacity_reason(
+            items=0 if bundle.terminal else self._ordinary_slots + 1, item_limit=self._limits["ordinary_items"],
+            used_bytes=self._ordinary_bytes + bundle.ordinary_charge, byte_limit=self._limits["ordinary_bytes"],
+        ) is None
         if bundle.ticket is not None and not bundle.terminal:
             return ordinary and self._completion_slots < self._limits["completion_items"] and (
                 self._completion_bytes + RESERVATION_BYTES <= self._limits["completion_bytes"])
@@ -583,7 +688,8 @@ class Recorder:
                 self._release_ticket(ticket, "discarded")
             self._condition.notify_all()
 
-    def health(self):
+    def health(self) -> Health:
+        """Return a snapshot of losses, pending operations and queue capacity."""
         if not self._in_creator_process():
             return self._health_snapshot("wrong_process")
         with self._condition:
@@ -685,7 +791,8 @@ class Recorder:
             return self._close_result(False, "timeout")
         return self._close_result(True)
 
-    def close(self, timeout=5.0):
+    def close(self, timeout: float = 5.0) -> CloseResult:
+        """Stop capture, wait up to timeout seconds and report file portability."""
         if not self._in_creator_process():
             return CloseResult(False, None, False, "wrong_process")
         timeout = timeout_seconds(timeout)
@@ -693,7 +800,8 @@ class Recorder:
         self._start_shutdown(deadline)
         return self._log_close_result(self._close_wait_result(self._join_writer(deadline)))
 
-    async def aclose(self, timeout=5.0):
+    async def aclose(self, timeout: float = 5.0) -> CloseResult:
+        """Await shutdown and portability without blocking the host event loop."""
         if not self._in_creator_process():
             return CloseResult(False, None, False, "wrong_process")
         timeout = timeout_seconds(timeout)
@@ -707,7 +815,8 @@ class Recorder:
             joined = False
         return self._log_close_result(self._close_wait_result(joined))
 
-    def finalize(self, timeout=5.0):
+    def finalize(self, timeout: float = 5.0) -> CloseResult:
+        """Retry finalizing the recording after the writer has stopped."""
         if not self._in_creator_process():
             return CloseResult(False, None, False, "wrong_process")
         timeout = timeout_seconds(timeout)

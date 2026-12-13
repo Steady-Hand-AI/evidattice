@@ -4,9 +4,12 @@ Only declarative service inputs live in the checkout. Recording databases stay
 in temporary storage; tests that change them must make their own copies.
 """
 import atexit
+from contextlib import closing
 from functools import cache
+from importlib import resources
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -49,3 +52,11 @@ def integration_recording():
         str(ROOT / "tests" / "fixtures" / "integration"),
     )
     return path, summary["symbols"]
+
+
+def behavior_recording(path):
+    """Apply the installed behavior schema to a disposable file."""
+    sql = resources.files("evidattice").joinpath("schema_behavior.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(path)) as connection:
+        connection.executescript(sql)
+    return path

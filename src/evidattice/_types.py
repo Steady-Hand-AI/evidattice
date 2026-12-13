@@ -1,7 +1,106 @@
 """Immutable public receipts and internal ownership records."""
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    from _collections_abc import dict_items
+    from typing import TypedDict
+
+    from typing_extensions import ReadOnly
+
+
+class _JSONObjectView(Protocol):
+    def items(self) -> "dict_items[str, _JSONValue]": ...
+
+
+class _JSONArrayView(Protocol):
+    def copy(self) -> list[Any]: ...
+    def __iter__(self) -> Iterator["_JSONValue"]: ...
+
+
+# Mypy models user-defined TypedDict records with these declaration attributes.
+# Its items view exposes object values, so freeze still validates their contents.
+class _JSONTypedDictView(Protocol):
+    __required_keys__: ClassVar[frozenset[str]]
+    __optional_keys__: ClassVar[frozenset[str]]
+
+    def items(self) -> "dict_items[str, object]": ...
+
+
+# The concrete builtin views allow covariant reads from typed containers such
+# as dict[str, str] and list[str]. The nominal arms give literals a recursive
+# context. The recorder still validates exact builtin types and value bounds.
+_JSONObject: TypeAlias = dict[str, "_JSONValue"] | _JSONObjectView
+_JSONValue: TypeAlias = (
+    _JSONObject | _JSONTypedDictView | list["_JSONValue"] | _JSONArrayView | str | int | float | bool | None
+)
+_CaptureMode: TypeAlias = Literal["content", "metadata"]
+_Retention: TypeAlias = Mapping[str, object]
+_RetentionPolicy: TypeAlias = Callable[[str, Any, dict[str, Any]], _Retention]
+
+
+if TYPE_CHECKING:
+    # Recorder inputs are read before freezing. Read-only keys let a host use
+    # narrower field types without giving the recorder permission to mutate them.
+    # Mypy matches every declared key even if it is optional, so the structural
+    # input shapes declare only keys required by the recorder for that form.
+    class _CoverageProducers(TypedDict):
+        host: ReadOnly[str | None]
+        mcp: ReadOnly[str | None]
+        model: ReadOnly[str | None]
+
+    class _CoverageRecord(TypedDict):
+        producers: ReadOnly[_JSONObject | _CoverageProducers]
+
+    class _TerminalErrorRecord(TypedDict):
+        origin: ReadOnly[str]
+        type: ReadOnly[str]
+        code: ReadOnly[int | None]
+
+    class _OmissionPolicy(TypedDict):
+        policy_id: ReadOnly[str]
+        omitted_reason: ReadOnly[str]
+
+    class _RetainedPolicy(TypedDict):
+        policy_id: ReadOnly[str]
+        retained: ReadOnly[_JSONValue]
+
+    _OperationRetentionRecord: TypeAlias = _OmissionPolicy | _RetainedPolicy
+    _CoverageInput: TypeAlias = _JSONObject | _CoverageRecord
+    _TerminalErrorInput: TypeAlias = _JSONObject | _TerminalErrorRecord
+    _OperationRetentionInput: TypeAlias = _JSONObject | _OperationRetentionRecord
+
+    class _OptionalObservationFacts(TypedDict):
+        """Application records for observation kinds with no required facts."""
+
+    class _ModelToolCallFacts(TypedDict):
+        name: ReadOnly[str | None]
+
+    class _CacheServedFacts(TypedDict):
+        owner: ReadOnly[str]
+
+    # Give dict literals a context for the one fact allowed to contain
+    # arbitrary provider objects. The recorder normalizes it before freezing.
+    class _ModelResponseFacts(TypedDict, total=False):
+        complete: ReadOnly[bool]
+        retention: ReadOnly[_OperationRetentionInput | None]
+        instance_id: ReadOnly[str | None]
+        model_call_id: ReadOnly[str | None]
+        state: ReadOnly[str]
+        usage: ReadOnly[object]
+
+    _ObservationFactsInput: TypeAlias = _JSONObject | _OptionalObservationFacts
+else:
+    _CoverageInput: TypeAlias = _JSONObject
+    _TerminalErrorInput: TypeAlias = _JSONObject
+    _OperationRetentionInput: TypeAlias = _JSONObject
+    _OptionalObservationFacts: TypeAlias = _JSONObject
+    _ModelToolCallFacts: TypeAlias = _JSONObject
+    _ModelResponseFacts: TypeAlias = _JSONObject
+    _CacheServedFacts: TypeAlias = _JSONObject
+    _ObservationFactsInput: TypeAlias = _JSONObject
 
 
 class RecorderError(RuntimeError):
@@ -10,19 +109,23 @@ class RecorderError(RuntimeError):
 
 @dataclass(frozen=True)
 class CaptureResult:
-    status: str
+    """Capture admission status, with IDs, ticket and losses when available."""
+
+    status: Literal["accepted", "rejected", "closed"]
     reason: str | None = None
     event_id: str | None = None
     turn_id: str | None = None
     model_call_id: str | None = None
     decision_id: str | None = None
     operation_id: str | None = None
-    ticket: Any = None
+    ticket: "Ticket | None" = None
     losses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class CaptureScope:
+    """Recorder-issued run, turn and dispatch attribution for later observations."""
+
     run_id: str
     turn_id: str | None
     dispatch_event_id: str | None
@@ -32,6 +135,8 @@ class CaptureScope:
 
 @dataclass(frozen=True)
 class Capacity:
+    """Current and maximum bytes and slots in a recorder admission pool."""
+
     used_bytes: int
     max_bytes: int
     used_slots: int
@@ -40,10 +145,12 @@ class Capacity:
 
 @dataclass(frozen=True)
 class Health:
-    state: str
+    """Recorder state, capture losses, operation count and admission capacity."""
+
+    state: Literal["accepting", "stopped", "failed", "wrong_process"]
     dropped_events: int
     writer_errors: int
-    reason_counts: Any
+    reason_counts: Mapping[str, int]
     open_operations: int
     ordinary: Capacity
     completion: Capacity
@@ -51,8 +158,10 @@ class Health:
 
 @dataclass(frozen=True)
 class CloseResult:
+    """Shutdown progress and whether the recording can be read on its own."""
+
     writer_stopped: bool
-    run_close_state: str | None
+    run_close_state: Literal["open", "clean", "incomplete"] | None
     portable: bool
     reason: str | None
 
@@ -107,7 +216,7 @@ class Bundle:
 
 
 class Ticket:
-    """Only the recorder mutates reservation state, under its admission lock."""
+    """Pass this recorder-issued operation ticket to finish_operation once."""
     __slots__ = ("owner", "operation_id", "encoded", "phase", "reserved")
 
     def __init__(self, owner, operation_id, encoded):

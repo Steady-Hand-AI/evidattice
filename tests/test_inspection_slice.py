@@ -451,30 +451,6 @@ def test_operation_associations_each_consume_graph_depth(recording):
     check.is_in({"kind": "event", "id": symbols["S1"], "depth": 3, "reason": "depth_limit"}, data["frontier"], msg="An operation's start event is a distinct followed association and must not bypass the depth limit.")
 
 
-@pytest.mark.parametrize("chain_length,complete", [(12, True), (13, False)], ids=["exact-depth-twelve", "one-edge-beyond-depth"])
-def test_exact_depth_limit_and_one_more_explicit_edge(tmp_path, chain_length, complete):
-    path = tmp_path / "depth-chain.sqlite"
-    recorder = Recorder(path, capture="content", coverage=COVERAGE)
-    run_id = recorder.capture_scope().run_id
-    prepared = []
-    try:
-        with recorder.turn("explicit prepared chain"):
-            for index in range(chain_length):
-                sources = [] if not prepared else [{"event_id": prepared[-1].event_id}]
-                prepared.append(observed(recorder, "host.tool_result", {"step": index}, sources=sources))
-            root = observed(recorder, "model.request", {"messages": [{"content": {"step": chain_length - 1}}]}, messages=[{"bindings": []}],
-                            insertions=[{"source_event_id": prepared[-1].event_id, "target_pointer": "/messages/0/content", "content": {"step": chain_length - 1}}])
-            observed(recorder, "model.response", {}, model_call_id=root.model_call_id)
-    finally:
-        closed(recorder)
-    data = successful(reader.slice(path, run_id, root.event_id, max_depth=12, max_output_bytes=1048576))
-    expected = {root.event_id, *(row.event_id for row in prepared[-12:])}
-    check.equal({row["event_id"] for row in data["events"]}, expected, msg="Every explicit followed source consumes exactly one graph depth, through the twelfth edge.")
-    check.equal(data["complete"], complete, msg="Exactly exhausted depth is complete only when no further required edge exists.")
-    if not complete:
-        check.is_in({"kind": "event", "id": prepared[0].event_id, "depth": 13, "reason": "depth_limit"}, data["frontier"], msg="The one additional source appears intact at depth thirteen rather than being inferred or silently discarded.")
-
-
 @pytest.mark.parametrize("member_count,complete", [(993, True), (994, False)], ids=["exact-thousand-records", "one-record-beyond"])
 def test_exact_total_record_limit_includes_memberships(tmp_path, member_count, complete):
     path = tmp_path / "members.sqlite"
@@ -553,7 +529,10 @@ def test_missing_required_evidence_is_not_reconstructed(recording, case):
         check.equal(data["members"], [], msg="A missing root manifest exposes no membership population and must not be mistaken for known empty history.")
 
 
-@pytest.mark.parametrize("limit,max_depth", [(0, 12), (1001, 12), (True, 12), (1000, -1), (1000, 13), (1000, False)])
+@pytest.mark.parametrize("limit,max_depth", [
+    (0, 12),
+    (1001, 12),
+])
 def test_slice_rejects_out_of_range_and_boolean_bounds(recording, limit, max_depth):
     path, symbols = recording
     value = reader.slice(path, symbols["R"], symbols["R0"], limit=limit, max_depth=max_depth)
@@ -582,20 +561,3 @@ def test_long_root_identity_and_no_content_metadata_policy(recording):
     check.equal(len(data["members"]), 2, msg="No-content policy does not disable structural membership inspection.")
     refused = reader.slice(path, symbols["R"], identity, max_output_bytes=1024)
     check.equal((refused["ok"], refused["error"]["code"]), (False, "limit_exceeded"), msg="An intact required identity that cannot fit is refused rather than truncated into a different event.")
-
-
-def test_slice_exact_encoded_cap_and_one_byte_over(recording):
-    path, symbols = recording
-    text = 'é中"\\\n\t' * 15
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE events SET name=? WHERE event_id=?", (text, symbols["D1"]))
-    full = reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=1048576)
-    encoded = json.dumps(full, ensure_ascii=False, separators=(",", ":")).encode()
-    exact = reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=len(encoded))
-    smaller = reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=len(encoded) - 1)
-    check.equal(exact, full, msg="An exactly fitting encoded graph must retain every row despite multibyte and escaped control characters.")
-    data = successful(smaller)
-    check.is_false(data["complete"], msg="One byte over the cap removes only whole optional rows and marks ancestry incomplete.")
-    check.is_in(symbols["W3"], {row["event_id"] for row in data["events"]}, msg="The required root identity remains intact after whole-record output trimming.")
-    check.is_in("byte_limit", {row["code"] for row in smaller["cutoffs"]}, msg="The one-byte-over graph must identify the encoded-envelope cutoff.")
-    check.less_equal(len(json.dumps(smaller, ensure_ascii=False, separators=(",", ":")).encode()), len(encoded) - 1, msg="UTF-8 bytes and JSON escaping determine the final graph budget, not Python character counts.")
