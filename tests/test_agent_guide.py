@@ -4,11 +4,13 @@ Documented commands use this interpreter's installed package against the
 first-use recording or the packaged synthetic demo. Guide examples and the
 linked investigation examples state their exit codes as ``# exit N``.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 
@@ -135,23 +137,80 @@ def resolved(arguments, demo):
     return [argument.replace("$DEMO", str(demo)) for argument in arguments]
 
 
-@pytest.fixture(scope="module")
-def first_use(tmp_path_factory):
-    root = tmp_path_factory.mktemp("agent-guide-first-use")
-    blocks = fenced(section(guide_text(), "record-and-inspect-your-code"), "sh")
-    assert blocks, "The guide supplies a runnable first-use shell block."
+def run_guide_block(root, block):
     python_bin = Path(sys.executable).parent
     assert (python_bin / "evidattice").is_file(), "The active environment has an installed CLI."
     env = os.environ.copy()
     for name in ("PYTHONHOME", "PYTHONPATH", "PYTHONOPTIMIZE"):
         env.pop(name, None)
     env.update(PATH=f"{python_bin}{os.pathsep}{env.get('PATH', '')}", TMPDIR=str(root), PYTHONNOUSERSITE="1")
-    result = subprocess.run(["sh", "-e"], cwd=root, env=env, input="\n".join(blocks), capture_output=True,
+    origin = subprocess.check_output(["python", "-IB", "-c", "import evidattice; print(evidattice.__file__)"],
+                                     cwd=root, env=env, text=True)
+    assert origin.strip() == evidattice.__file__
+    result = subprocess.run(["sh", "-e"], cwd=root, env=env, input=block, capture_output=True,
                             text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+@pytest.fixture(scope="module")
+def first_use(tmp_path_factory):
+    root = tmp_path_factory.mktemp("agent-guide-first-use")
+    blocks = fenced(section(guide_text(), "record-and-inspect-your-code"), "sh")
+    assert blocks, "The guide supplies a runnable first-use shell block."
+    output = run_guide_block(root, "\n".join(blocks))
     recordings = recordings_under(root)
     assert len(recordings) == 1, "The first-use block leaves one new recording."
-    return recordings[0], result.stdout
+    return recordings[0], output
+
+
+def test_guide_observes_committed_rows_and_truncation(tmp_path):
+    text = guide_text()
+    walkthrough = section(text, "observe-committed-rows-with-schema-7")
+    assert re.findall(r"^## (.+)$", text, re.M)[:2] == ["Install", "Observe committed rows with schema 7"]
+    block, = fenced(walkthrough, "sh")
+    expected, = fenced(walkthrough, "text")
+    output = run_guide_block(tmp_path, block)
+    assert output == expected
+    root, = tmp_path.glob("widgets-*")
+    lines = output.splitlines()
+
+    def readonly(path):
+        return closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True))
+
+    assert not list(root.glob("*.sqlite-wal")) and not list(root.glob("*.sqlite-shm"))
+    for n in (1, 2):
+        for mode in ("off", "on"):
+            assert f"N={n} {mode} return={n} committed={n}" in lines
+            with readonly(root / f"{mode}-{n}.sqlite") as owner:
+                assert owner.execute("SELECT item FROM ledger").fetchall() == [("widget",)] * n
+
+        original = root / f"recording-{n}.sqlite"
+        copy = root / f"copy-{n}.sqlite"
+        assert not original.samefile(copy) and original.read_bytes() == copy.read_bytes()
+        with readonly(copy) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (7,)
+            assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+            measurement, = db.execute(
+                "SELECT m.run_id, m.execution_id, m.witness_event_id, m.status, m.value_type, m.value_int, m.reason "
+                "FROM measurements m JOIN metric_definitions d USING (definition_id) "
+                "WHERE d.namespace='adapter' AND d.metric_key='state.rows' "
+                "AND m.origin='observed' AND m.source_id='adapter.state'"
+            )
+            coverage, = db.execute(
+                "SELECT status, reason, predicate_json FROM coverage WHERE source_id='adapter.state' "
+                "AND run_id=? AND execution_id=? AND completion_event_id=?", measurement[:3]
+            )
+            assert json.loads(coverage[2])["limit"] == 1
+            if n == 1:
+                assert coverage[:2] == ("complete", None)
+                assert measurement[3:] == ("present", "int", 1, None)
+                assert type(measurement[5]) is int
+                assert "schema 7 adapter.state observed state.rows complete present int 1 NULL" in lines
+            else:
+                assert coverage[:2] == ("partial", "state_read_truncated")
+                assert measurement[3:] == ("missing", "int", None, "state_read_truncated")
+                assert "schema 7 adapter.state observed state.rows partial missing int NULL state_read_truncated" in lines
 
 
 def test_first_use_preserves_the_result_and_reopens_the_new_recording(first_use, tmp_path):
