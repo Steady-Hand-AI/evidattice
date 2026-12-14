@@ -306,6 +306,80 @@ def test_no_arguments_prints_where_to_start(tmp_path):
         assert expected in result.stdout, expected
 
 
+@pytest.mark.parametrize("arguments", [[], ["--help"]])
+def test_schema_7_routes_precede_the_demo(arguments, tmp_path):
+    from .test_agent_guide import guide_text, section
+
+    result = cli(arguments, tmp_path)
+    assert result.returncode == 0 and result.stderr == ""
+    start, demo, _ = result.stdout.partition("evidattice demo")
+    assert demo and "schema 7" in start and "read-only SQLite" in start
+    guide = f"https://github.com/Steady-Hand-AI/evidattice/blob/{evidattice.__version__}/docs/agent-guide.md#"
+    for source, anchor in (("pytest", "record-a-test-with-pytest"),
+                           ("BehaviorRecorder", "record-typed-behavior-facts")):
+        assert source in start and guide + anchor in start.split()
+        assert "mode=ro" in section(guide_text(), anchor)
+    assert "gate DIR" in result.stdout and "schema 6" in result.stdout and "stderr" in result.stdout
+
+
+def test_schema_and_gate_help_explain_discovery_and_policy(tmp_path):
+    schema = command_help("schema", tmp_path)
+    for word in ("diagnose", "find_turns", "last", "--help", "tools/list"):
+        assert word in schema
+    gate = command_help("gate", tmp_path)
+    for word in ("inspect.gate", "expect", "min_activity", "positive", "turns"):
+        assert word in gate
+
+
+@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
+@pytest.mark.parametrize("limit", [-1, 0, 1, 64, 1023, 1048577])
+def test_rejected_byte_limit_cannot_hide_its_own_error(command, limit, demo, tmp_path):
+    args = [command, demo / "faithful.sqlite", "--max-output-bytes", limit]
+    if command == "explain":
+        args.append("--last")
+    if command != "doctor":
+        args.append("--text")
+    result = cli(args, tmp_path)
+    assert result.returncode == 1 and result.stderr == ""
+    assert "--max-output-bytes" in result.stdout and "1024" in result.stdout and "1048576" in result.stdout
+    assert "CUTOFF" not in result.stdout and "VERDICT" not in result.stdout
+
+
+def test_invalid_text_limit_is_readable_even_when_directory_selection_fails(tmp_path):
+    args = ["gate", tmp_path, "--text", "--max-output-bytes"]
+    invalid = cli([*args, 1], tmp_path)
+    assert invalid.returncode == 1 and invalid.stderr == ""
+    assert "--max-output-bytes" in invalid.stdout and "CUTOFF" not in invalid.stdout
+    valid = cli([*args, 1024], tmp_path)
+    assert valid.returncode == 3 and "no_recordings" in valid.stdout
+
+
+@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
+def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
+    args = [command, demo / "faithful.sqlite"]
+    if command == "explain":
+        args.append("--last")
+    text_args = args if command == "doctor" else [*args, "--text"]
+    json_args = [*args, "--json"] if command == "doctor" else args
+    usage_error([*text_args, "--max-output-bytes", VALUE_SENTINEL], tmp_path)
+    invalid = cli([*json_args, "--max-output-bytes", 0], tmp_path)
+    assert invalid.returncode == 1 and invalid.stderr == ""
+    envelope = json.loads(invalid.stdout)
+    assert set(envelope) == ENVELOPE_KEYS and envelope["ok"] is False and envelope["data"] is None
+    assert envelope["format"] == ("mfr.diagnose/1" if command == "doctor" else "mfr.inspect/1")
+    assert envelope["error"]["code"] == "invalid_request"
+    assert envelope["error"]["reason"] == "invalid_max_output_bytes"
+    for limit in (1024, 1048576):
+        output = cli([*text_args, "--max-output-bytes", limit], tmp_path)
+        assert output.stderr == "" and 0 < len(output.stdout.encode()) <= limit
+        if limit == 1024 and command != "gate":
+            # The required intact demo data exceeds this valid budget.
+            assert output.returncode == 1 and "limit_exceeded" in output.stdout
+        else:
+            assert output.returncode == 0
+            assert output.stdout.startswith("VERDICT: PASS" if command == "gate" else "Run ")
+
+
 def test_usage_error_is_json_even_where_the_command_prints_text(demo, tmp_path):
     for arguments in (["doctor", demo / "faithful.sqlite", VALUE_SENTINEL], ["turns", demo / "faithful.sqlite", "--text", VALUE_SENTINEL]):
         result = cli(arguments, tmp_path)

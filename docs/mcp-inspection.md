@@ -10,7 +10,7 @@ In a POSIX shell with GIL-enabled CPython 3.11+, install the `mcp` extra and cre
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install 'evidattice[mcp]==0.5.27'
+python -m pip install 'evidattice[mcp]==0.5.28'
 command -v evidattice
 evidattice demo
 ```
@@ -48,8 +48,8 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 }
 ```
 
-- The proxy destination ends with `/`. The host starts the command again on every launch. A directory gives each launch a fresh file. An explicit file records the first launch only. Later launches keep forwarding and write nothing.
-- `--require-recording` refuses to start the server when recording is unavailable. Leave it out if the tools must work without a recording.
+- Keep the trailing `/` for a fresh recording file on each host launch.
+- Reusing an explicit file with `--require-recording` makes the proxy exit 1 before the child starts. Without that flag the proxy starts the child and forwards traffic without capture. Both modes preserve the existing file.
 - The proxy records MCP metadata by default. Add `--capture content` to retain arguments and results. Run `evidattice check FILE --expect mcp` to check a proxy recording. It lacks the boundaries required for a passing `gate`.
 - The proxy needs POSIX pipes. Its recordings hold operations, displayed by `evidattice turns FILE --text`. See [proxy behavior and troubleshooting](proxy.md) for more.
 
@@ -76,13 +76,13 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 - Every tool also takes `timeout=10.0` (at most 30 s) and `max_output_bytes=65536` (1,024 to 1,048,576).
 - A result is one text block holding the reader's JSON object. There is no structured copy. Check `has_more`, `unknowns` and `cutoffs` before treating a page as complete.
 - All tools are annotated read-only.
-- Resource `mfr://schema/inspection` returns the installed inspection contract.
+- The `mfr://schema/inspection` resource and `evidattice schema` omit `diagnose` (served as `summarize_problems`) and the `last` option of `find_turns`. Use MCP `tools/list` for available tool arguments and `evidattice COMMAND --help` for CLI options.
 
 ## Investigate over MCP
 
 Each argument names the tool that supplies its identifier. Leave out `run_id` when the recording holds one run.
 
-1. `gate` gives the verdict in `data.status`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer. `data.expectations` states the policy applied.
+1. `gate` gives the verdict in `data.status`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer. A custom `expect` must include `model` and `host`. A custom `min_activity` needs a positive minimum for at least one activity besides `turns`. See `data.expectations` for the policy applied.
 2. `find_turns` shows `flags` and `turn.turn_id`. Use `filters` to narrow the list, for example `{"text_mismatch": true}`. `last: true` returns the newest turn.
 3. `explain_turn` takes `turn_id` and returns `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for details.
 4. `trace_back` takes `request_event_id` and returns the events, artifacts and links behind one model request.

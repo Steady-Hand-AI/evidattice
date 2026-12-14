@@ -42,8 +42,8 @@ cp -R "$source_dir" "$work/build-source"
 build_python="$work/build-env/bin/python"
 "$build_python" -I -B -m pip install build 'setuptools>=77.0.3' packaging
 "$build_python" -I -B -m build --no-isolation --wheel --sdist --outdir "$work/dist" "$work/build-source"
-wheel="$work/dist/evidattice-0.5.27-py3-none-any.whl"
-sdist="$work/dist/evidattice-0.5.27.tar.gz"
+wheel="$work/dist/evidattice-0.5.28-py3-none-any.whl"
+sdist="$work/dist/evidattice-0.5.28.tar.gz"
 "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$wheel" --sdist "$sdist" --report "$work/package-report.json"
 EVIDATTICE_GUARD_SOURCE="$source_dir" EVIDATTICE_GUARD_WHEEL="$wheel" EVIDATTICE_GUARD_SDIST="$sdist" \
     "$python" -I -B "$source_dir/tools/test_package_guard.py"
@@ -107,8 +107,8 @@ import tarfile
 with tarfile.open(sys.argv[1]) as archive:
     archive.extractall(sys.argv[2], filter="data")
 PYTHON
-    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.27"
-    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.27-py3-none-any.whl"
+    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.28"
+    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.28-py3-none-any.whl"
     "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$rebuilt_wheel" --sdist "$sdist" --report "$work/rebuilt-report.json"
     "$python" -I -B -m venv "$work/rebuilt-env"
     "$work/rebuilt-env/bin/python" -I -B -m pip install "$rebuilt_wheel"

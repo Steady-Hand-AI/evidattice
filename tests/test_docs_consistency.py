@@ -15,6 +15,7 @@ is also in the element's visible text.
 """
 from html.parser import HTMLParser
 import importlib.util
+from inspect import signature
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +29,7 @@ from evidattice import inspect
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs" / "architecture.html"
 ARCHITECTURE = ROOT / "docs" / "architecture.md"
+INSPECTION = ROOT / "docs" / "inspection.md"
 README = ROOT / "README.md"
 SCHEMA_SQL = ROOT / "sql" / "schema.sql"
 # docs/mcp-inspection.md: six default tools and the opt-in payload tool.
@@ -163,6 +165,36 @@ def test_map_names_are_complete_and_exist_in_the_product():
                 msg="The map states the recording schema version once, equal to the installed contract.")
 
 
+def test_map_explains_doctor_output_modes():
+    visible = " ".join(parse(MAP.read_text(encoding="utf-8")).words)
+    assert re.search(r"\bdoctor FILE\b[^.]*\btext\b", visible)
+    assert "doctor FILE --json" in visible
+    assert "Every reader returns one JSON object" not in visible
+
+
+def test_inspection_signatures_are_qualified_reference_text():
+    document = INSPECTION.read_text(encoding="utf-8")
+    section = document.split("## Python\n", 1)[1].split("\n## ", 1)[0]
+    assert "reference" in section.lower()
+    block, = re.findall(r"^```text\n(.*?)^```$", section, re.M | re.S)
+    shown = set(re.sub(r"\n +", " ", block).splitlines())
+    expected = set()
+    for name in inspect.__all__:
+        sig = signature(getattr(inspect, name))
+        public = [p for p in sig.parameters.values() if not p.name.startswith("_")]
+        expected.add(f"inspect.{name}{sig.replace(parameters=public)}")
+    assert shown == expected
+
+
+def test_inspection_points_to_options_missing_from_schema():
+    document = INSPECTION.read_text(encoding="utf-8")
+    operations = inspect.schema()["data"]["operations"]
+    assert "diagnose" not in operations
+    assert "last" not in operations["find_turns"]["optional_defaults"]
+    terms = ("`schema`", "`diagnose`", "`last`", "`find_turns`", "--help", "tools/list")
+    assert any(all(term in paragraph for term in terms) for paragraph in document.split("\n\n"))
+
+
 def test_map_is_linked_and_described_as_one_page():
     """The entry documents link the page and no longer describe it as a rendering of the full text."""
     readme = README.read_text(encoding="utf-8")
@@ -187,7 +219,7 @@ def test_readme_revision_explains_both_recording_schemas():
 
 
 def test_readme_revision_source_links_target_files_in_this_revision():
-    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.27/"
+    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/"
     text = README.read_text(encoding="utf-8")
     links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", text)
     assert links

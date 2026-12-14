@@ -8,7 +8,7 @@ Use a POSIX shell and GIL-enabled CPython 3.11+ (`python3`). SQLite 3.35+ must s
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install evidattice==0.5.27
+python -m pip install evidattice==0.5.28
 python -IB -c 'import evidattice; print(evidattice.__file__)'
 ```
 
@@ -27,7 +27,7 @@ def test_quantity():
     assert sum([2, 3]) == 5
 ```
 
-Use a fresh recording path for each run.
+On every rerun, replace `run.sqlite` with a fresh filename in both the pytest command and the read-only SQLite query.
 
 ```sh
 python -m pytest -p evidattice.pytest_scope --evidattice-recording=run.sqlite test_stock.py
@@ -181,7 +181,7 @@ Each measurement joins its coverage by execution and terminal event. One match g
 
 ## Record and inspect your code
 
-CLI readers including `gate` require schema 6. They refuse schema 7 with `incompatible_profile` (exit 3). Close the recorder before inspection.
+For automation, pass an explicit closed schema 6 file. `gate DIR` can report PASS for an older host file while skipping a newer failed pytest run. Check the selected path on stderr. CLI readers refuse explicit schema 7 files with `incompatible_profile` (exit 3).
 
 ```sh
 recording_dir=$(mktemp -d "${TMPDIR:-/tmp}/evidattice.XXXXXXXX")
@@ -335,7 +335,7 @@ Optional `subjects` maps request IDs in a designated header to local objects. He
 
 Use a fresh simulated provider per attempt. Return `SinkSnapshot(subject=..., receipts=(request_id, ...), effects=((effect_id, request_id), ...), terminal=...)` from one consistent snapshot of its committed records and terminal marker. Use distinct request IDs. Two receipts can yield one or two simulated effects. HTTP, acknowledgments and simulations cannot establish production outcomes.
 
-Use `capture.queue(queue, exclusive=True)` for a dedicated FIFO Queue. Its `worker(handler)` consumes one item and acknowledges in finally. Require `join()` or successful `drain(timeout=5)`. Overlapping puts or gets of the same object can leave delivery links and counts unknown.
+Wrap a dedicated FIFO Queue with `q = capture.queue(queue, exclusive=True)`. `run_one = q.worker(handler)` returns a callable. Invoke `run_one()` once per queued item before `q.join()` or `q.drain(timeout=5)`. Each call acknowledges in `finally`. Check that drain returns `True`. Without invocation, drain times out (`drain_failed`). Overlapping puts or gets of the same object can leave delivery links and counts unknown.
 
 Bind the actual target with `capture.sqlite(connection, database=absolute_path, exclusive=True)` or `capture.postgresql(connection, database=dbname, exclusive=True)`. Outer transactions have separate objects. Use explicit commits. Scripts and savepoints alone cannot establish state. For workers, bind the queue, drain it and pass `require_worker=True` to `capture.state`.
 

@@ -13,26 +13,26 @@ evidattice explain FILE --last --model-call ID --text # one model call
 
 ## Python
 
-```python
-from evidattice import inspect
+Import the readers with `from evidattice import inspect`. These signatures are for reference only. The [gate example](#gate) shows a complete call.
 
-runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=False, timeout=10.0)
-find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
-           no_content=False, timeout=10.0, last=False)
-explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
-slice(path, run_id, request_event_id, *, limit=1000, max_depth=12, max_output_bytes=65536,
-      no_content=False, timeout=10.0)
-payload(path, run_id, artifact_id, offset=0, max_bytes=4096, *, max_output_bytes=65536,
-        no_content=False, timeout=10.0)
-query(path, sql, params=None, *, limit=200, timeout=10.0, max_output_bytes=65536, no_content=False)
-check(path, run_id, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
-gate(path, run_id=None, *, expect=None, min_activity=None, answers="all", max_output_bytes=65536, timeout=10.0)
-diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=65536, no_content=True, timeout=10.0)
-snapshot(path, output, *, timeout=10.0)
-schema()
+```text
+inspect.runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=False, timeout=10.0)
+inspect.find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
+                   no_content=False, timeout=10.0, last=False)
+inspect.explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
+inspect.slice(path, run_id, request_event_id, *, limit=1000, max_depth=12, max_output_bytes=65536,
+              no_content=False, timeout=10.0)
+inspect.payload(path, run_id, artifact_id, offset=0, max_bytes=4096, *, max_output_bytes=65536,
+                no_content=False, timeout=10.0)
+inspect.query(path, sql, params=None, *, limit=200, timeout=10.0, max_output_bytes=65536, no_content=False)
+inspect.check(path, run_id, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
+inspect.gate(path, run_id=None, *, expect=None, min_activity=None, answers='all', max_output_bytes=65536, timeout=10.0)
+inspect.diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=65536, no_content=True, timeout=10.0)
+inspect.snapshot(path, output, *, timeout=10.0)
+inspect.schema()
 ```
 
-Every function returns a plain dict, including for expected errors. `path` is a local file. Invalid argument values return `invalid_request`.
+Every function returns a plain dict, including for expected errors. `path` is a local file. Invalid argument values return `invalid_request`. For `inspect.gate`, supply both `expect` (including `model` and `host`) and `min_activity` explicitly. Leaving either at `None` is invalid.
 
 ## Limits
 
@@ -152,17 +152,24 @@ Integrity and availability of one run. `data = {run, status, items, stats, requi
 
 ## `gate`
 
-The verdict for one complete run. `data.status` is `pass`, `fail` or `unknown`.
+The verdict for one complete run. `data.status` is `pass`, `fail` or `unknown`. In the [demo directory](#cli), this Python example prints `pass`.
 
 ```python
-inspect.gate("recording.sqlite", run_id=None, expect=["model", "host", "mcp"],
-             min_activity={"turns": 1, "model_requests": 2, "model_responses": 2,
-                           "decisions": 1, "tool_calls": 1, "answer_occurrences": 1},
-             answers="all")
+from evidattice import inspect
+
+result = inspect.gate(
+    "faithful.sqlite",
+    expect=["model", "host", "mcp"],
+    min_activity={"turns": 1, "model_requests": 2, "model_responses": 2,
+                  "decisions": 1, "tool_calls": 1, "answer_occurrences": 1},
+)
+print(result["data"]["status"] if result["ok"] else result["error"])
 ```
 
-- `expect` must contain `model` and `host`; `mcp` is optional. `min_activity` needs at least one positive minimum other than `turns`. In Python both are required. The CLI and the MCP `gate` tool default to `model,host,mcp` and `{"answer_occurrences": 1}`, the policy `assert_evidence` uses; the result states the applied policy in `data.expectations`. CLI: `--expect`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`.
-- Passing requires: the expected coverage, clean capture health, complete turns, and for every submitted answer a valid link to its decision and result, with matching text or a fully validated declared preparation. Every `tools/call` must be attributed to a model decision or a declared host operation.
+- The CLI, MCP `gate` tool and `assert_evidence` default to `model,host,mcp` and `{"answer_occurrences": 1}`. Read the applied policy in `data.expectations`.
+- Custom `expect` must include `model` and `host`. You can omit `mcp`. Custom minima replace the default and must require positive activity beyond `turns`. A turn can be empty, so `--min-turns 1` alone is invalid. Use `--min-turns 1 --min-answer-occurrences 1` to require a turn and a submitted answer.
+- Set the policy with `--expect`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls` and `--min-answer-occurrences`.
+- Passing requires the expected coverage, clean capture health, complete turns, and for every submitted answer a valid link to its decision and result, with matching text or a fully validated declared preparation. Every `tools/call` must be attributed to a model decision or a declared host operation.
 - A tool error that was recorded completely is not a failure.
 - `answers="mcp"` (`--answers mcp`) excludes the text comparison of validated local answers only. It then needs at least one MCP answer, and excluded answers are reported in `excluded_count`; their forwarding is not verified.
 - The whole run is evaluated in one transaction, beyond any page or sample limit. A timeout is an error, never a partial pass.
@@ -199,7 +206,9 @@ Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by
 
 Every `DB` input in the table accepts a schema 6 file or a directory, including the **source** of `snapshot`. The CLI ranks direct regular `.sqlite` files by the newest modification time of the database or its WAL. It skips verified schema 7 recordings. An unreadable selection reports its error. A directory with only schema 7 files is refused.
 
-For example, `evidattice runs "$DEMO"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Pass that file path to the next command instead of the directory, which could select a newer recording. In automation, decode the JSON string after the prefix. The Python readers and `evidattice mcp FILE` require an explicit file.
+For automation, pass an explicit schema 6 file. `gate DIR` can report PASS for an older host recording while skipping a newer failed pytest run. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
+
+With a directory, `evidattice runs "$DEMO"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Decode the JSON string after the prefix and reuse that path for subsequent reads. The Python readers and `evidattice mcp FILE` require an explicit file.
 
 ### Options by command
 
@@ -219,7 +228,8 @@ All `DB` commands take `--timeout` in seconds per read (default 10, greater than
 | `snapshot DB OUT` | JSON | None. `OUT` must be a new file. |
 
 - `turns` takes `true` or `false` for the four issue flags. `--last` selects the latest turn by start time and excludes `--cursor`. On a recording with no turns, `turns --text` lists MCP operations.
-- `schema` prints the installed contract as JSON. `demo` prints text and accepts `--output-dir`. Neither takes a recording.
+- `schema` prints a fixed JSON contract without reading a recording. It omits `diagnose` and the `last` option of `find_turns`. Use `evidattice COMMAND --help` for CLI options (including `doctor` and `turns --last`) and MCP `tools/list` for the available tools and arguments.
+- `demo` creates recordings, prints text and accepts `--output-dir`.
 - [MCP inspection](mcp-inspection.md) accepts `--allow-content`. The [proxy](proxy.md) accepts `--record`, `--require-recording` and `--capture` before `--` and the child command. Both reserve stdout for protocol traffic. Proxy help goes to stderr.
 - Reader usage errors return `invalid_request` / `invalid_cli` on stdout with exit 1. The proxy and demo use exit 2 for usage errors. Run `evidattice COMMAND --help` for examples and exits. `python -m evidattice` invokes the same CLI.
 

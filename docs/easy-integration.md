@@ -19,12 +19,7 @@
 ```python
 from evidattice.easy import AgentRecorder
 
-rec = AgentRecorder(
-    "recordings/",                  # directory: a new file per start; None disables
-    capture="metadata",             # or "content" to retain bodies
-    all_model_calls_recorded=True,  # only if your host really records every model call
-    strict=True,                    # while integrating: wiring mistakes raise
-)
+rec = AgentRecorder("recordings/", strict=True)
 rec.start()                         # in the worker that uses it
 conversation = rec.conversation("chat-123")
 try:
@@ -35,6 +30,8 @@ finally:
 ```
 
 - **Destination.** An existing directory or a path ending in `/` picks a fresh `.sqlite` file at `start()` and exposes it as `rec.path`. An explicit file needs an existing parent and a new name; a collision raises `FileExistsError`.
+- **Capture.** The default `capture="metadata"` omits bodies. Use `capture="content"` to retain them.
+- **Model coverage.** By default the recorder leaves coverage unknown. Set `all_model_calls_recorded=True` only if your host captures every model call, including retries. For an otherwise complete, faithful MCP exchange, the default gate gives UNKNOWN without this declaration and PASS with it. Strict mode checks wiring independently.
 - **Close result.** Check `closed.writer_stopped`, `closed.portable`, `closed.run_close_state` and `closed.reason`. A portable file is not proof of complete capture. Disabled recording returns `None`.
 - **Not portable after close.** Release whatever blocks the file (for example an external reader), then call `rec.finalize(timeout=5.0)`.
 - **Processes.** Do not use a recorder inherited through fork. Start one recorder per worker, each with its own path.
@@ -42,6 +39,8 @@ finally:
 - `with AgentRecorder(...) as rec` starts and closes too. The recorder never closes your native clients.
 
 ## Model calls and MCP tools
+
+Use this fragment inside your async host’s turn loop. Supply the initialized MCP session, message history, tool definitions, model request, parsing and formatting functions. Include the assistant’s tool choice in the format your provider expects.
 
 ```python
 tools = rec.mcp(native_session, name="tools", kind="session")   # kind="client" for the MCP client
@@ -56,8 +55,15 @@ with conversation.turn(user_input):
     choice = call.choice(name, arguments)
     with choice.run() as attempt:
         result = await tools.call_tool(name, arguments)
+    messages.append(make_assistant_message(response))
     messages.append(attempt.answer(make_tool_message(result)))
+
+    with conversation.model_call(payload) as followup:
+        final_response = await request_json(payload)
+        followup.done(final_response)
 ```
+
+`attempt.answer` binds the message to the tool invocation. The second request submits the updated `payload["messages"]`. Stopping after the append can give FAIL because the default gate requires at least one submitted answer.
 
 - The wrapper exposes `list_tools` and `call_tool`. Your host initializes and closes the session.
 - One `choice.run()` wraps exactly one invocation. `choice.answer(message)` is shorthand when there was exactly one.
@@ -109,7 +115,7 @@ with conversation.model_call({"messages": messages}, message_keys=message_keys) 
   messages.append(attempt.answer({"role": "tool", "content": str(result)}))
   ```
 
-  A local result has no MCP response, so its text comparison is unknown and the default gate is UNKNOWN. `gate --answers mcp` excludes validated local answers but then needs at least one MCP answer.
+  Submit the updated history in the next model call as [above](#model-calls-and-mcp-tools). A submitted local answer has no MCP response to compare against, so its text comparison stays unknown. `gate --answers mcp` excludes validated local answers but then needs at least one MCP answer.
 - **Host-initiated work.** `conversation.host_call(name, arguments)` inside a turn, then `run()` as above. It gets no model decision.
 
 ## Limits and diagnostics
@@ -137,13 +143,13 @@ Run in a directory where `run.sqlite` does not yet exist.
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install evidattice==0.5.27
+python -m pip install evidattice==0.5.28
 python - run.sqlite <<'PYTHON'
 import sys
 from evidattice.easy import AgentRecorder
 
 messages = [{"role": "user", "content": "Echo alpha"}]
-rec = AgentRecorder(sys.argv[1], capture="metadata", all_model_calls_recorded=True)
+rec = AgentRecorder(sys.argv[1], strict=True, all_model_calls_recorded=True)
 rec.start()
 conversation = rec.conversation("demo")
 try:
@@ -167,4 +173,4 @@ evidattice doctor run.sqlite
 evidattice explain run.sqlite --last --text
 ```
 
-The tool here is local, so `gate` on this recording is UNKNOWN. `evidattice demo` writes recordings for PASS, FAIL and UNKNOWN; `examples/openai_mcp.py` is the same flow with real SDK clients ([Examples](examples.md)).
+The second turn submits the local answer. Both model calls are recorded, but there is no MCP result to compare with the answer, so the default gate gives UNKNOWN. Omitting the second turn gives FAIL because no answer was submitted. See [Examples](examples.md) for `examples/openai_mcp.py`, which uses real SDK clients with local peers.

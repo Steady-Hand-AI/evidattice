@@ -33,7 +33,7 @@ def main():
     assert any(installed.is_relative_to(Path(p).resolve()) for p in site.getsitepackages())
     assert installed.is_relative_to(Path(sys.prefix).resolve())
     assert not installed.is_relative_to(source)
-    assert evidattice.__version__ == "0.5.27"
+    assert evidattice.__version__ == "0.5.28"
     for name in ("schema.sql", "schema_behavior.sql"):
         assert (installed.parent / name).read_bytes() == (source / "sql" / name).read_bytes()
     sdks = ("openai", "mcp", "mcp-types", "httpx2")
@@ -75,7 +75,7 @@ def main():
         assert result["error"] is None, result
         return result["data"]
 
-    assert run([cli, "--version"], json_output=False) == "evidattice 0.5.27"
+    assert run([cli, "--version"], json_output=False) == "evidattice 0.5.28"
     proxy_help = subprocess.run([cli, "proxy", "--help"], cwd=output,
                                 capture_output=True, timeout=10)
     assert proxy_help.returncode == 0 and proxy_help.stdout == b""
@@ -95,7 +95,7 @@ def main():
     ])
     schema = inspect("schema")
     assert schema["database_schema_version"] == 6
-    assert schema["package_version"] == "0.5.27"
+    assert schema["package_version"] == "0.5.28"
     recording = output / "run.sqlite"
     copy = output / "copy.sqlite"
     created = run([sys.executable, "-I", "-B", str(source / "examples/quickstart.py"), str(recording)], json_output=False)
