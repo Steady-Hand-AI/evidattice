@@ -485,11 +485,19 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(arguments):
-    parser = _Parser(prog="evidattice proxy", description="Forward one POSIX stdio child; optionally record selected MCP evidence.")
+    parser = _Parser(
+        prog="evidattice proxy", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Forward one POSIX stdio child and optionally record MCP evidence.\n"
+                    "Only protocol traffic goes to stdout. Help and diagnostics go to stderr.",
+        epilog="Exit codes: 0 success, 1 required startup or transport failure, 2 usage error, 127 child launch failure.\n"
+               "A nonzero child exit status passes through. Signal exits use 128 + signal number.\n"
+               "Try a child that exits immediately, then replace true with your server command.\n"
+               "Example: evidattice proxy --record recordings/ --require-recording -- true",
+    )
     parser.add_argument("--record", metavar="FILE_OR_DIR", help="Create a fresh file; an existing directory or trailing / chooses a new file. Omit for forwarding only.")
     parser.add_argument("--require-recording", action="store_true", help="Require actual recording initialization before child startup; later capture loss still reports loss. Requires --record.")
     parser.add_argument("--capture", choices=("metadata", "content"), help="Recording retention; default metadata.")
-    parser.add_argument("child", nargs=argparse.REMAINDER, help="-- SERVER_COMMAND ARGUMENT...")
+    parser.add_argument("child", nargs=argparse.REMAINDER, help="Child command and arguments after --.")
     args = parser.parse_args(arguments)
     if len(args.child) < 2 or args.child[0] != "--" or not args.child[1]:
         parser.error("child command required")

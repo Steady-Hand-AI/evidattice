@@ -4,28 +4,45 @@
 
 ## Configure a host
 
-Install the `mcp` extra in a fresh environment.
+In a POSIX shell with GIL-enabled CPython 3.11+, install the `mcp` extra and create the demo recordings.
 
 ```sh
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install 'evidattice[mcp]==0.5.26'
+python -m pip install 'evidattice[mcp]==0.5.27'
+command -v evidattice
+evidattice demo
 ```
 
-Many MCP hosts read a `mcpServers` object. Check your host's documentation for the file and exact keys. Use just the inspection entry to read an existing file, or include the proxy entry to record a server before investigating its recordings.
+For a host that reads `mcpServers`, replace `command` with the absolute path printed by `command -v evidattice`. This works even when the host runs outside the activated shell. Replace the second argument with the absolute path to `faithful.sqlite` in the demo’s printed directory. It is a closed schema 6 file.
+
+```json
+{
+  "mcpServers": {
+    "evidattice-inspection": {
+      "command": "/absolute/path/to/bin/evidattice",
+      "args": ["mcp", "/absolute/path/to/faithful.sqlite"]
+    }
+  }
+}
+```
+
+Start the inspector from your host. Call `gate` with `{}`. Parse the JSON in the returned text block and read `data.status`. Expect `pass` for `faithful.sqlite`.
+
+The inspector refuses directories and schema 7 recordings at startup (exit 3). It serves metadata by default. Append `--allow-content` to `args` only to enable explicit `read_payload` calls.
+
+## Record a server with the proxy
+
+Use this separate entry to capture a server’s MCP traffic. Set `command` to the absolute launcher path above. Choose a recording directory and put the original server command and its arguments after `--`.
 
 ```json
 {
   "mcpServers": {
     "my-server-recorded": {
-      "command": "evidattice",
+      "command": "/absolute/path/to/bin/evidattice",
       "args": ["proxy", "--record", "/absolute/path/recordings/", "--require-recording",
                "--", "ORIGINAL_SERVER_COMMAND", "ORIGINAL_ARGUMENT"]
-    },
-    "evidattice-inspection": {
-      "command": "evidattice",
-      "args": ["mcp", "/absolute/path/recordings/one-recording.sqlite"]
     }
   }
 }

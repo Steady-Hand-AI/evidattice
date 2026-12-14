@@ -3,6 +3,7 @@
 Every command runs in a child of this interpreter against the packaged
 synthetic demo, and only public output is asserted.
 """
+import importlib.util
 import json
 import os
 import re
@@ -19,7 +20,8 @@ import evidattice
 VALUE_SENTINEL = "VALUE_SENTINEL_5e1f"
 TYPO_SENTINEL = "--zz-typo-sentinel-77b3"
 GATE = ["--expect", "model,host,mcp", "--min-answer-occurrences", "1"]
-HELP_COMMANDS = ("runs", "check", "turns", "explain", "doctor", "payload", "slice", "sql", "snapshot", "gate", "mcp")
+HELP_COMMANDS = ("runs", "check", "turns", "explain", "doctor", "payload", "slice", "sql",
+                 "schema", "snapshot", "gate", "mcp", "demo", "proxy")
 ENVELOPE_KEYS = {"format", "operation", "ok", "scope", "data", "unknowns", "cutoffs", "diagnostics_omitted",
                  "error", "untrusted_content"}
 ACTIVITY = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
@@ -114,24 +116,55 @@ def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
                   msg="The gate keeps its own usage message.")
 
 
+def command_help(command, cwd):
+    result = cli([command, "--help"], cwd)
+    assert result.returncode == 0, command
+    text, other = (result.stderr, result.stdout) if command == "proxy" else (result.stdout, result.stderr)
+    assert not other and text.startswith(f"usage: evidattice {command} "), command
+    return text
+
+
 def test_every_option_has_help_and_each_command_states_exit_codes_and_an_example(demo, tmp_path):
     """Help alone is enough to use each command."""
-    for command in HELP_COMMANDS + ("demo",):
-        result = cli([command, "--help"], tmp_path)
-        check.equal(result.returncode, 0, msg=f"{command} --help exits 0.")
-        check.equal(undocumented(result.stdout), [], msg=f"{command}: every argument has help text.")
+    commands = re.search(r"\{([a-z,]+)\}", cli(["--help"], tmp_path).stdout)
+    assert set(commands[1].split(",")) == set(HELP_COMMANDS)
     for command in HELP_COMMANDS:
-        text = cli([command, "--help"], tmp_path).stdout
+        text = command_help(command, tmp_path)
+        assert argument_entries(text), command
+        check.equal(undocumented(text), [], msg=f"{command}: every argument has help text.")
         codes = next((line for line in text.splitlines() if line.strip().startswith("Exit codes:")), "")
-        expected = {"0", "1", "3"} | ({"2", "4"} if command in ("gate", "check") else set())
-        check.is_true(expected <= set(re.findall(r"\b\d+\b", codes)),
+        expected = {"gate": {0, 1, 2, 3, 4}, "check": {0, 1, 2, 3, 4}, "schema": {0, 1},
+                    "demo": {0, 1, 2}, "proxy": {0, 1, 2, 127}}.get(command, {0, 1, 3})
+        check.is_true(expected <= set(map(int, re.findall(r"\b\d+\b", codes))),
                       msg=f"{command}: help has an 'Exit codes:' line listing {sorted(expected)}.")
+        if command == "proxy":
+            check.is_true("child" in text and "signal" in text and "128" in text,
+                          msg="Proxy help explains child exit and signal status.")
         check.is_true(any(line.strip().startswith("Example: evidattice " + command) for line in text.splitlines()),
                       msg=f"{command}: help has an 'Example: evidattice {command} ...' line.")
 
 
+def run_mcp_example(arguments, cwd):
+    if importlib.util.find_spec("mcp") is None:
+        # The core suite runs without optional SDKs.
+        result = cli(arguments, cwd)
+        assert result.returncode == 1 and result.stdout == "" and "evidattice[mcp]" in result.stderr
+        return
+
+    from .test_mcp_agent_metadata import Session, tool_text
+
+    current = Session(arguments, cwd)
+    try:
+        current.initialize()
+        result, verdict = tool_text(current.request("tools/call", {"name": "gate", "arguments": {}}))
+        assert not result.get("isError") and verdict["data"]["status"] == "pass"
+    finally:
+        current.close()
+    assert current.process.returncode == 0
+
+
 def test_every_help_example_runs_as_written(demo, tmp_path):
-    """The example in each command's help succeeds on a real recording."""
+    """Each example works with real inputs, including both stdio commands."""
     recording = demo / "faithful.sqlite"
     overview = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]
     call = overview["calls"][0]
@@ -144,15 +177,44 @@ def test_every_help_example_runs_as_written(demo, tmp_path):
         "ARTIFACT_ID": next(event["payload_ref"] for event in detail["events"] if event.get("payload_ref")),
     }
     for command in HELP_COMMANDS:
-        if command == "mcp":  # a server that waits for a client; its example is checked for presence only
-            continue
-        text = cli([command, "--help"], tmp_path).stdout
+        text = command_help(command, tmp_path)
         examples = [line.strip()[len("Example: "):] for line in text.splitlines()
                     if line.strip().startswith("Example: evidattice " + command)]
         assert examples, f"{command}: no example to run."
         arguments = [placeholders.get(token, token) for token in shlex.split(examples[0])[1:]]
+        assert arguments[0] == command
+        if command == "mcp":
+            run_mcp_example(arguments, tmp_path)
+            continue
         result = cli(arguments, tmp_path)
         check.equal(result.returncode, 0, msg=f"{command}: the help example exits 0: {examples[0]}")
+        if command == "proxy":
+            assert result.stdout == "" and "recording_path:" in result.stderr
+            assert len(list(tmp_path.glob("recordings/*.sqlite"))) == 1
+        else:
+            assert result.stdout and result.stderr == "", command
+            if command == "schema":
+                assert json.loads(result.stdout)["operation"] == "schema"
+            elif command == "demo":
+                assert len(list(tmp_path.glob("evidattice-demo-*/*.sqlite"))) == 4
+
+
+def test_proxy_forwards_stdout_and_child_status(tmp_path):
+    child = [sys.executable, "-I", "-c", "print('{}'); raise SystemExit(7)"]
+    result = cli(["proxy", "--", *child], tmp_path)
+    assert (result.returncode, result.stdout, result.stderr) == (7, "{}\n", "")
+
+
+def test_doctor_reports_directory_selection_separately_and_reuses_the_file(demo, tmp_path):
+    selected = cli(["doctor", demo, "--json"], tmp_path)
+    assert selected.returncode == 0 and selected.stderr.startswith("Selected recording: ")
+    file = json.loads(selected.stderr.removeprefix("Selected recording: "))
+    assert file in {str(path) for path in demo.glob("*.sqlite")}
+    report = json.loads(selected.stdout)
+    assert report["format"] == "mfr.diagnose/1"
+    text = cli(["doctor", file], tmp_path)
+    assert text.returncode == 0 and text.stderr == ""
+    assert text.stdout.startswith("Run ") and report["scope"]["run_id"] in text.stdout
 
 
 def test_demo_help_names_its_own_command(tmp_path):

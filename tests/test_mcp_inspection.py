@@ -90,7 +90,7 @@ def test_installed_stdio_discovery_and_reader_equivalent_navigation(recording, t
         async with client(path, tmp_path) as native:
             assert native.server_info is not None
             assert native.server_info.name == "evidattice-inspection"
-            assert native.server_info.version == "0.5.26"
+            assert native.server_info.version == "0.5.27"
             declarations = await native.list_tools()
             check.equal({tool.name for tool in declarations.tools}, TOOLS,
                         msg="The default server exposes exactly six bounded read-only tools.")

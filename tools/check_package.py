@@ -43,7 +43,7 @@ CONTENT_PATTERNS = {
 URLS = {
     "Repository": "https://github.com/Steady-Hand-AI/evidattice",
     "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
-    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/README.md",
+    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.27/README.md",
 }
 SCHEMA_RESOURCES = ("schema.sql", "schema_behavior.sql")
 
@@ -240,7 +240,7 @@ def inventory(members: dict[str, bytes]) -> list[dict]:
 def check(source: Path, wheel: Path | None = None, sdist: Path | None = None) -> dict:
     members = read_source(source)
     project = tomllib.loads(members["pyproject.toml"].decode())["project"]
-    require(project["name"] == "evidattice" and project["version"] == "0.5.26"
+    require(project["name"] == "evidattice" and project["version"] == "0.5.27"
             and project["requires-python"] == ">=3.11" and project["license"] == "Apache-2.0"
             and project["urls"] == URLS and project["readme"] == "README.md", "incorrect project identity")
     report = {"status": "PASS", "source": inventory(members)}

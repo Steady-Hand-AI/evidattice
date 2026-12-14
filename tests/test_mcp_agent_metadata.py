@@ -39,8 +39,9 @@ VALUE_SENTINEL = "VALUE_SENTINEL_c40d"
 class Session:
     """One stdio server process with sequential JSON-RPC requests."""
 
-    def __init__(self, arguments, cwd):
-        self.process = subprocess.Popen([sys.executable, "-I", "-B", "-m", "evidattice", *arguments], cwd=cwd,
+    def __init__(self, arguments, cwd, *, command=None, env=None):
+        launcher = [command] if command is not None else [sys.executable, "-I", "-B", "-m", "evidattice"]
+        self.process = subprocess.Popen([*launcher, *arguments], cwd=cwd, env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, encoding="utf-8")
         self.watchdog = threading.Timer(30, self.process.kill)
@@ -219,16 +220,28 @@ def test_guide_tool_list_and_inspector_entry_match_the_server(session, recording
 
     config = guide_linked_section("mcp-inspection.md", "configure-a-host")
     block = next(json.loads(body) for body in fenced(config, "json") if "mcpServers" in body)
-    vectors = [[entry["command"], *entry["args"]] for entry in block["mcpServers"].values()]
-    inspector = next(vector for vector in vectors if "mcp" in vector and "proxy" not in vector)
-    arguments = inspector[inspector.index("mcp"):]
-    arguments[1] = str(recording)
-    current = Session(arguments, tmp_path)
+    inspector, = block["mcpServers"].values()
+    command = Path(inspector["command"])
+    action, filename = inspector["args"]
+    assert command.is_absolute() and command.name == "evidattice"
+    assert action == "mcp" and Path(filename).is_absolute() and Path(filename).name == "faithful.sqlite"
+    setup = "\n".join(fenced(config, "sh")).splitlines()
+    assert "command -v evidattice" in setup and "evidattice demo" in setup
+
+    # Resolve the two placeholders as documented, then start the host without the activated PATH.
+    bindir = Path(sys.executable).parent
+    resolved = subprocess.check_output(["/bin/sh", "-c", "command -v evidattice"], cwd=tmp_path,
+                                       env={"PATH": str(bindir)}, text=True).strip()
+    assert Path(resolved) == bindir / command.name
+    faithful = recording.with_name(Path(filename).name)
+    current = Session([action, str(faithful)], tmp_path, command=resolved, env={"PATH": str(tmp_path)})
     try:
         info = current.initialize()["serverInfo"]
+        check.equal(info["name"], "evidattice-inspection", msg="The documented inspector entry completes initialize.")
+        _, verdict = tool_text(current.request("tools/call", {"name": "gate", "arguments": {}}))
+        assert verdict["ok"] is True and verdict["data"]["status"] == "pass"
     finally:
         current.close()
-    check.equal(info["name"], "evidattice-inspection", msg="The documented inspector entry completes initialize.")
 
 
 def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):

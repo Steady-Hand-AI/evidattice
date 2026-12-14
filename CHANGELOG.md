@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.27
+
+- Start from the README with separate examples for pytest, Python, MCP and the CLI. Each works from an installed package without a checkout.
+- Run an ordinary pytest test and read its call outcome from SQLite. The Python example shows a decimal subtotal and a missing measurement.
+- Launch the MCP inspector independently of the proxy and read `gate` from a closed demo recording.
+- Add examples and exit guidance to `schema`, `demo` and `proxy` help. Clarify `doctor --json`, per-read timeouts and directory selection.
+
 ## 0.5.26
 
 - Opt in to `BehaviorRecorder` for schema 7 scenario events, typed measurements, their sources and coverage. The [agent guide](docs/agent-guide.md) reads a detached copy and shows why a truncated count is unknown (`NULL`) even when the application commits both rows.
