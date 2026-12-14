@@ -4,7 +4,8 @@ Read-only readers for legacy recordings with application ID 0 and schema version
 
 ```sh
 evidattice gate FILE --text                           # the verdict
-evidattice doctor FILE                                # recorded gaps
+evidattice doctor FILE                                # recorded gaps as text
+evidattice doctor FILE --json                         # diagnostics for automation
 evidattice turns FILE --last --text                   # turns with their flags
 evidattice explain FILE --last --text                 # one turn
 evidattice explain FILE --last --model-call ID --text # one model call
@@ -51,7 +52,7 @@ Every function returns a plain dict, including for expected errors. `path` is a 
 | Cursor | 8,192 characters |
 | Diagnostics | 20 `unknowns`, 20 `cutoffs`; the rest are counted |
 
-The timeout covers one read. A CLI command that has to infer the run makes two reads, each with the full timeout.
+The timeout applies per read. Directory selection, looking up a run or the last turn, and rendering model call details can each require additional reads. Each has its own deadline.
 
 ## Result envelope
 
@@ -181,33 +182,50 @@ Everything behind one model request. `data = {root_request_event_id, runs, turns
 
 ## CLI
 
-All commands print one JSON object; options follow the subcommand. Common: `--max-output-bytes`, `--no-content`, `--timeout`, and `--run ID` (required when the file holds several runs).
+With the [base install](agent-guide.md#install) active, run this in a POSIX shell. The demo creates four schema 6 recordings in a new directory.
 
-| Command | Arguments |
-|---|---|
-| `runs DB` | `--limit`, `--cursor` |
-| `turns DB` | `--condition-key`, `--host-outcome`, `--capture-state`, `--tool-error`, `--text-mismatch`, `--unattributed-operation`, `--forwarded-change` (`true` or `false`), `--limit`, `--cursor`, `--last`, `--text` |
-| `explain DB` | `--turn ID` or `--last`; `--model-call ID`, `--text` |
-| `doctor DB` | `--turn ID` or `--last`, `--limit`, `--json` (text by default) |
-| `check DB` | `--expect model,host,mcp` |
-| `gate DB` | `--expect`, `--min-*`, `--answers all\|mcp`, `--text` |
-| `slice DB REQUEST_EVENT_ID` | `--limit`, `--max-depth` |
-| `payload DB ARTIFACT_ID` | `--offset`, `--max-bytes` |
-| `sql DB SQL` | `--params JSON`, `--limit` |
-| `snapshot DB OUT` | `--timeout` |
-| `schema` | none; prints the installed contract |
-| `mcp DB` | `--allow-content`; see [MCP inspection](mcp-inspection.md) |
+```sh
+parent=$(mktemp -d)
+evidattice demo --output-dir "$parent"
+DEMO=$(dirname "$parent"/evidattice-demo-*/faithful.sqlite)
+evidattice gate "$DEMO/faithful.sqlite" --text
+evidattice doctor "$DEMO/faithful.sqlite"
+evidattice doctor "$DEMO/faithful.sqlite" --json
+```
 
-- `DB` may be a directory. The CLI considers direct regular `.sqlite` files newest first, using the database and WAL modification times, and skips verified behavior recordings. It names the selected file on stderr. Use that file for follow-up commands. A directory with only behavior recordings is refused. A corrupt or mislabelled file in the selection surfaces its error.
-- `--last` selects the latest turn by `started_at`.
-- A usage error is `invalid_request` / `invalid_cli` with exit 1; the message names the argument to fix and does not echo values. Every subcommand's `--help` lists its arguments, exit codes and one example.
-- On a recording with no turns, `turns --text` lists the MCP operations.
-- `turns`, `explain` and `gate` accept `--text` for a short human view. `doctor` prints text unless given `--json`.
-- `python -m evidattice` is the same CLI. With no arguments it prints where to start.
+Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by default. For automation, `evidattice doctor FILE --json` emits one `mfr.diagnose/1` object. Only `gate`, `turns` and `explain` take `--text`. They default to JSON.
+
+### Files and directories
+
+Every `DB` input in the table accepts a schema 6 file or a directory, including the **source** of `snapshot`. The CLI ranks direct regular `.sqlite` files by the newest modification time of the database or its WAL. It skips verified schema 7 recordings. An unreadable selection reports its error. A directory with only schema 7 files is refused.
+
+For example, `evidattice runs "$DEMO"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Pass that file path to the next command instead of the directory, which could select a newer recording. In automation, decode the JSON string after the prefix. The Python readers and `evidattice mcp FILE` require an explicit file.
+
+### Options by command
+
+All `DB` commands take `--timeout` in seconds per read (default 10, greater than 0 and at most 30). Each extra read has its own deadline. When a command accepts `--run`, give a run ID from `runs` for a multi-run file.
+
+| Command | Output | Options besides `--timeout` |
+|---|---|---|
+| `runs DB` | JSON | `--limit`, `--cursor`, `--max-output-bytes`, `--no-content` |
+| `turns DB` | JSON or `--text` | `--run`, `--limit`, `--cursor`, `--last`, `--condition-key`, `--host-outcome`, `--capture-state`, `--tool-error`, `--text-mismatch`, `--unattributed-operation`, `--forwarded-change`, `--max-output-bytes`, `--no-content` |
+| `explain DB` | JSON or `--text` | `--run`, required `--turn ID` or `--last`, `--model-call ID`, `--max-output-bytes`, `--no-content` |
+| `doctor DB` | Text or `--json` | `--run`, `--turn ID` or `--last`, `--limit`, `--max-output-bytes`, `--no-content` |
+| `check DB` | JSON | `--run`, `--expect`, `--max-output-bytes`, `--no-content` |
+| `gate DB` | JSON or `--text` | `--run`, `--expect`, `--answers`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`, `--max-output-bytes` |
+| `slice DB REQUEST_EVENT_ID` | JSON | `--run`, `--limit`, `--max-depth`, `--max-output-bytes`, `--no-content` |
+| `payload DB ARTIFACT_ID` | JSON | `--run`, `--offset`, `--max-bytes`, `--max-output-bytes`, `--no-content` (refuses the read) |
+| `sql DB SQL` | JSON | `--params JSON`, `--limit`, `--max-output-bytes`, `--no-content` (refuses the read) |
+| `snapshot DB OUT` | JSON | None. `OUT` must be a new file. |
+
+- `turns` takes `true` or `false` for the four issue flags. `--last` selects the latest turn by start time and excludes `--cursor`. On a recording with no turns, `turns --text` lists MCP operations.
+- `schema` prints the installed contract as JSON. `demo` prints text and accepts `--output-dir`. Neither takes a recording.
+- [MCP inspection](mcp-inspection.md) accepts `--allow-content`. The [proxy](proxy.md) accepts `--record`, `--require-recording` and `--capture` before `--` and the child command. Both reserve stdout for protocol traffic. Proxy help goes to stderr.
+- Reader usage errors return `invalid_request` / `invalid_cli` on stdout with exit 1. The proxy and demo use exit 2 for usage errors. Run `evidattice COMMAND --help` for examples and exits. `python -m evidattice` invokes the same CLI.
 
 ## Investigate a demo recording
 
-Use the `DEMO` directory from the [agent guide's failing verdict example](agent-guide.md#read-a-failing-verdict). The default gate requires model, host and MCP evidence and at least one submitted tool answer. FAIL takes precedence over UNKNOWN. Keep the gate flags, capture settings and preparation declarations fixed when investigating an unexpected result.
+Use `DEMO` from the [CLI example](#cli) or the [agent guide's failing verdict example](agent-guide.md#read-a-failing-verdict). The default gate requires model, host and MCP evidence and at least one submitted tool answer. FAIL takes precedence over UNKNOWN. Keep the gate flags, capture settings and preparation declarations fixed when investigating an unexpected result.
 
 ```sh
 evidattice gate "$DEMO/faithful.sqlite" --text   # exit 0

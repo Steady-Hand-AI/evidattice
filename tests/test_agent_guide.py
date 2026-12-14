@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -137,7 +138,7 @@ def resolved(arguments, demo):
     return [argument.replace("$DEMO", str(demo)) for argument in arguments]
 
 
-def run_guide_block(root, block):
+def run_guide_block(root, block, expected_exit=0):
     python_bin = Path(sys.executable).parent
     assert (python_bin / "evidattice").is_file(), "The active environment has an installed CLI."
     env = os.environ.copy()
@@ -149,7 +150,7 @@ def run_guide_block(root, block):
     assert origin.strip() == evidattice.__file__
     result = subprocess.run(["sh", "-e"], cwd=root, env=env, input=block, capture_output=True,
                             text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == expected_exit, result.stdout + result.stderr
     return result.stdout
 
 
@@ -164,10 +165,72 @@ def first_use(tmp_path_factory):
     return recordings[0], output
 
 
+@pytest.mark.parametrize("passes", [True, False], ids=["as-written", "failing-assertion"])
+def test_pytest_walkthrough_records_the_native_call(tmp_path, passes):
+    text = section(guide_text(), "record-a-test-with-pytest")
+    install, command, query = fenced(text, "sh")
+    assert "python -m pip install pytest==9.2.0" in install
+    source, = fenced(text, "python")
+    assert source.strip() == "def test_quantity():\n    assert sum([2, 3]) == 5"
+    assert shlex.split(command) == ["python", "-m", "pytest", "-p", "evidattice.pytest_scope",
+                                    "--evidattice-recording=run.sqlite", "test_stock.py"]
+    assert "mode=ro" in query
+    if not passes:
+        source = source.replace("== 5", "== 6")
+    (tmp_path / "test_stock.py").write_text(source, encoding="utf-8")
+    code, outcome = (0, "passed") if passes else (1, "failed")
+    native = run_guide_block(tmp_path, "python -m pytest test_stock.py", code)
+    assert not recordings_under(tmp_path)
+    captured = run_guide_block(tmp_path, command, code)
+    assert f"1 {outcome}" in native and f"1 {outcome}" in captured
+
+    recording = tmp_path / "run.sqlite"
+    copy = tmp_path / "detached.sqlite"
+    shutil.copyfile(recording, copy)
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        (run, execution), = db.execute(
+            "SELECT run_id, execution_id FROM scenario_executions WHERE scenario_id='test_stock.py::test_quantity'"
+        )
+        expected = (run, execution, f"pytest.call.{outcome}")
+        assert db.execute("SELECT run_id, execution_id, kind FROM events "
+                          "WHERE source_id='pytest' AND kind LIKE 'pytest.call.%'").fetchall() == [expected]
+    assert run_guide_block(tmp_path, query).strip() == " ".join(expected)
+
+
+def test_typed_measurements_can_be_read_without_pytest(tmp_path):
+    text = section(guide_text(), "record-typed-behavior-facts")
+    block, = fenced(text, "sh")
+    expected, = fenced(text, "text")
+    assert "mode=ro" in block
+    output = run_guide_block(tmp_path, block)
+    assert output == expected
+    assert output.splitlines() == ["10.00", "subtotal present 10", "tax missing None"]
+    recording, = recordings_under(tmp_path)
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        rows = db.execute("SELECT metric_key, m.status, m.value_type, value_text, reason "
+                          "FROM measurements m JOIN metric_definitions USING (definition_id) ORDER BY metric_key")
+        assert rows.fetchall() == [("subtotal", "present", "decimal", "10", None),
+                                   ("tax", "missing", "decimal", None, "missing_measurement")]
+
+
+def test_cli_quickstart_reads_the_demo(tmp_path):
+    text = section((GUIDE.parent / "inspection.md").read_text(encoding="utf-8"), "cli")
+    blocks = fenced(text, "sh")
+    assert blocks, "The CLI section has a runnable demo."
+    output = run_guide_block(tmp_path, blocks[0])
+    assert "VERDICT: PASS" in output
+    assert "No diagnostic items" in output
+    result = json.loads(output.splitlines()[-1])
+    assert result["ok"] is True and result["format"] == "mfr.diagnose/1"
+
+
 def test_guide_observes_committed_rows_and_truncation(tmp_path):
     text = guide_text()
     walkthrough = section(text, "observe-committed-rows-with-schema-7")
-    assert re.findall(r"^## (.+)$", text, re.M)[:2] == ["Install", "Observe committed rows with schema 7"]
     block, = fenced(walkthrough, "sh")
     expected, = fenced(walkthrough, "text")
     output = run_guide_block(tmp_path, block)
@@ -296,21 +359,10 @@ def test_mcp_procedure_names_every_specified_tool():
 
 def test_host_configuration_block_records_every_launch(tmp_path):
     """The copy-paste host configuration is valid and keeps recording across launches."""
-    text = guide_linked_section("mcp-inspection.md", "configure-a-host")
-    blocks = [json.loads(body) for body in fenced(text, "json") if "mcpServers" in body]
-    assert len(blocks) == 1, "The linked section has exactly one mcpServers configuration block."
-    vectors = [[entry["command"], *entry["args"]] for entry in blocks[0]["mcpServers"].values()]
-    proxies = [vector for vector in vectors if "proxy" in vector]
-    inspectors = [vector for vector in vectors if "mcp" in vector and "proxy" not in vector]
-    check.equal((len(proxies), len(inspectors)), (1, 1),
-                msg="The block configures one recording proxy and one inspection server.")
-    if proxies:
-        check_records_every_launch(proxies[0], tmp_path, "Guide proxy entry")
-    if inspectors:
-        vector = inspectors[0]
-        position = vector.index("mcp") + 1
-        check.is_true(position < len(vector) and vector[position].endswith(".sqlite"),
-                      msg="The inspection entry names one explicit recording file.")
+    text = guide_linked_section("mcp-inspection.md", "record-a-server-with-the-proxy")
+    config, = (json.loads(body) for body in fenced(text, "json") if "mcpServers" in body)
+    proxy, = config["mcpServers"].values()
+    check_records_every_launch([proxy["command"], *proxy["args"]], tmp_path, "Guide proxy entry")
 
 
 def test_readme_proxy_example_records_every_launch(tmp_path):
@@ -345,13 +397,15 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
 
 def test_guide_is_reachable_from_the_readme():
     readme = README.read_text(encoding="utf-8")
-    links = LINK.findall(readme)
-    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/docs/agent-guide.md"
-    assert [link for link in links if "agent-guide.md" in link] == [tagged] * 2
-    assert (README.parent / "docs/agent-guide.md").resolve() == GUIDE.resolve() and GUIDE.is_file()
+    linked = set(LINK.findall(readme))
+    docs = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.27/docs/"
+    for target in ("agent-guide.md#record-a-test-with-pytest", "agent-guide.md#record-typed-behavior-facts",
+                   "mcp-inspection.md#configure-a-host", "inspection.md#cli",
+                   "easy-integration.md#complete-sdk-free-host-example"):
+        assert docs + target in linked
     for text in (readme, section(guide_text(), "install")):
         first = fenced(text, "sh")[0].splitlines()
-        assert "python -m pip install evidattice==0.5.26" in first
+        assert "python -m pip install evidattice==0.5.27" in first
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):

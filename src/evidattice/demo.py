@@ -67,7 +67,11 @@ def _record(path, case):
 
 
 def main(argv=None, prog=None):
-    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog=prog, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Exit codes: 0 success, 1 recording failure, 2 invalid arguments or output directory.\n"
+               "Example: evidattice demo --output-dir .",
+    )
     parser.add_argument("--output-dir", type=Path, help="Existing parent for a fresh recording directory.")
     args = parser.parse_args(argv)
     try:

@@ -11,7 +11,7 @@ import zipfile
 import check_package
 
 REPOSITORY = "Steady-Hand-AI/evidattice"
-VERSION = TAG = "0.5.26"
+VERSION = TAG = "0.5.27"
 WORKFLOW_PATH = ".github/workflows/publish.yml"
 WHEEL = f"evidattice-{VERSION}-py3-none-any.whl"
 SDIST = f"evidattice-{VERSION}.tar.gz"

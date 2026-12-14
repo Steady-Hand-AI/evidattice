@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evidattice"
-version = "0.5.26"
+version = "0.5.27"
 description = "Local evidence collector for Python scenarios, pytest attempts and MCP hosts in portable SQLite"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,7 +17,7 @@ dependencies = []
 [project.urls]
 Repository = "https://github.com/Steady-Hand-AI/evidattice"
 Issues = "https://github.com/Steady-Hand-AI/evidattice/issues"
-Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.26/README.md"
+Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.27/README.md"
 
 [project.scripts]
 evidattice = "evidattice.cli:main"

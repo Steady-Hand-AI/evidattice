@@ -34,7 +34,10 @@ Record
 Agents
   evidattice mcp FILE                    read-only MCP server (needs evidattice[mcp])
 
-FILE may be a directory. Verified behavior recordings are excluded from newest-file selection.
+runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
+can select a recording from a directory.
+They skip verified schema 7 recordings and print the selected path on stderr.
+The MCP server needs one closed schema 6 file.
 evidattice COMMAND --help shows arguments, exit codes and an example."""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
@@ -107,7 +110,7 @@ def _common(parser):
 
 def _timeout(parser):
     parser.add_argument("--timeout", type=float, default=10.0,
-                        help="Deadline for the read in seconds (default 10; at most 30).")
+                        help="Deadline in seconds for each read (default 10, at most 30).")
 
 
 def _run_options(parser):
@@ -169,7 +172,7 @@ def _parser():
     _run_options(doctor)
     doctor.add_argument("--limit", type=int, default=50,
                         help="Maximum number of events inspected and diagnostics shown (1 to 200; default 50).")
-    doctor.add_argument("--json", action="store_true", help="Emit the separate mfr.diagnose/1 envelope.")
+    doctor.add_argument("--json", action="store_true", help="Emit the mfr.diagnose/1 JSON envelope. The default is text.")
     selection = doctor.add_mutually_exclusive_group()
     selection.add_argument("--turn", help="Limit the report to this turn ID.")
     selection.add_argument("--last", action="store_true", help="Limit the report to the latest recorded turn.")
@@ -195,9 +198,11 @@ def _parser():
     query.add_argument("--limit", type=int, default=200, help="Maximum number of rows (1 to 1000; default 200).")
     _timeout(query)
     _common(query)
-    commands.add_parser("schema", help="Print the installed inspection contract.")
+    commands.add_parser("schema", help="Print the installed inspection contract.", formatter_class=raw,
+                        description="Print the installed inspection contract as JSON. No recording is needed.",
+                        epilog="Exit codes: 0 success, 1 invalid request.\nExample: evidattice schema")
     copy = add("snapshot", "Copy a recording, even an open one, into a new portable file.", _EXITS, "FILE OUTPUT")
-    copy.add_argument("database", help="Source recording file; it may still be open.")
+    copy.add_argument("database", help=_DATABASE + " The source may still be open.")
     copy.add_argument("output", help="New file to create; it must not exist.")
     _timeout(copy)
     gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
