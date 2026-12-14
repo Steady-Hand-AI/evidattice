@@ -19,7 +19,6 @@ import pytest
 from pytest_check import check
 
 import evidattice
-from evidattice.easy import AgentRecorder
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -374,38 +373,44 @@ def test_readme_proxy_example_records_every_launch(tmp_path):
 
 
 def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
-    """The README recorder destination works on a second start; strict mode is shown."""
-    text = README.read_text(encoding="utf-8")
-    match = re.search(r"AgentRecorder\(\s*([\"'])(.+?)\1", text)
-    assert match, "The README shows AgentRecorder with a literal destination."
-    destination = local_destination(match.group(2), tmp_path)
-    outcomes = []
+    """Run the literal setup twice, each time in a new host process."""
+    host = section(README.read_text(encoding="utf-8"), "record-from-your-host")
+    setup, = fenced(host, "python")
+    assert 'AgentRecorder("recordings/", strict=True)' in setup
     for _ in range(2):
-        rec = AgentRecorder(destination)
-        try:
-            rec.start()
-            outcomes.append("started")
-        except FileExistsError:
-            outcomes.append("FileExistsError")
-        finally:
-            rec.close()
-    check.equal(outcomes, ["started", "started"],
-                msg=f"A host process restarts; the README destination ({match.group(2)}) must start a second time.")
-    check.equal(len(recordings_under(tmp_path)), 2, msg="Two starts leave two recordings.")
-    check.is_true("strict=True" in text, msg="The README shows strict=True for catching integration mistakes.")
+        run_guide_block(tmp_path, f"python -IB - <<'PY'\n{setup}\nPY")
+    recordings = recordings_under(tmp_path / "recordings")
+    assert len(recordings) == 2
+    for path in recordings:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (6,)
+            assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+
+
+def test_readme_routes_schema_seven_to_closed_file_queries_before_the_demo():
+    readme = README.read_text(encoding="utf-8")
+    check.less(len(readme.split()), 1296)
+    start, demo = readme.split("## Try the schema 6 demo")
+    assert "evidattice demo" in demo
+    for term in ("pytest", "BehaviorRecorder", "schema 7", "closed", "read-only", "SQLite"):
+        check.is_in(term, start)
+    for anchor in ("record-a-test-with-pytest", "record-typed-behavior-facts"):
+        assert any(link.endswith(f"/docs/agent-guide.md#{anchor}") for link in LINK.findall(start))
+        assert "mode=ro" in section(guide_text(), anchor)
 
 
 def test_guide_is_reachable_from_the_readme():
     readme = README.read_text(encoding="utf-8")
     linked = set(LINK.findall(readme))
-    docs = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.27/docs/"
+    docs = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/"
     for target in ("agent-guide.md#record-a-test-with-pytest", "agent-guide.md#record-typed-behavior-facts",
                    "mcp-inspection.md#configure-a-host", "inspection.md#cli",
+                   "easy-integration.md#model-calls-and-mcp-tools",
                    "easy-integration.md#complete-sdk-free-host-example"):
         assert docs + target in linked
     for text in (readme, section(guide_text(), "install")):
         first = fenced(text, "sh")[0].splitlines()
-        assert "python -m pip install evidattice==0.5.27" in first
+        assert "python -m pip install evidattice==0.5.28" in first
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):

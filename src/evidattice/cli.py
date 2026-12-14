@@ -8,8 +8,8 @@ import sys
 
 from . import __version__
 from . import inspect
-from ._inspect_common import (RECORDING_ERROR_CODES, InspectionError, encode, error_envelope,
-                              recording_profile, run_read,
+from ._inspect_common import (DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, RECORDING_ERROR_CODES,
+                              InspectionError, encode, error_envelope, recording_profile, run_read,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
@@ -18,14 +18,26 @@ from ._inspect_text import render
 _HELP = "See evidattice --help."
 _EXPECT = ("model", "host", "mcp")
 _MIN_ACTIVITY = {"answer_occurrences": 1}
-_START = """Evidattice records what an agent host does and checks the evidence.
+_INTRO = f"""Evidattice records Python tests, application behavior and MCP host activity.
 
-Start here
+Read closed schema 7 files with the guide's read-only SQLite queries.
+  pytest
+    https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-a-test-with-pytest
+  BehaviorRecorder
+    https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-typed-behavior-facts
+
+For automation, pass an explicit schema 6 file to gate. The command
+gate DIR can skip a newer failed pytest run and return PASS for an older host file."""
+_DISCOVERY = """The schema omits diagnose and the last option of find_turns.
+Use evidattice COMMAND --help for arguments, exit codes and an example.
+Use MCP tools/list for tool arguments."""
+_START = f"""Inspect a schema 6 host recording
   evidattice demo                        write four example recordings
   evidattice gate FILE --text            the verdict: PASS, FAIL or UNKNOWN (exit 0, 2, 4)
   evidattice turns FILE --last --text    the last turn and its issue flags
   evidattice explain FILE --last --text  that turn in detail
   evidattice doctor FILE                 capture gaps and how to fix them
+  evidattice doctor FILE --json          diagnostics for automation
 
 Record
   evidattice proxy --record DIR/ -- SERVER_COMMAND ...   one MCP server, no code change
@@ -38,7 +50,7 @@ runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
 can select a recording from a directory.
 They skip verified schema 7 recordings and print the selected path on stderr.
 The MCP server needs one closed schema 6 file.
-evidattice COMMAND --help shows arguments, exit codes and an example."""
+{_DISCOVERY}"""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
@@ -103,8 +115,8 @@ class Parser(argparse.ArgumentParser):
 
 
 def _common(parser):
-    parser.add_argument("--max-output-bytes", type=int, default=65_536,
-                        help="Upper bound on the JSON result in UTF-8 bytes (1024 to 1048576; default 65536).")
+    parser.add_argument("--max-output-bytes", type=int, default=DEFAULT_OUTPUT_BYTES,
+                        help="Maximum output size in UTF-8 bytes (1024 to 1048576; default 65536).")
     parser.add_argument("--no-content", action="store_true", help="Do not return retained payload content.")
 
 
@@ -120,8 +132,8 @@ def _run_options(parser):
 
 
 def _parser():
-    parser = Parser(prog="evidattice", description="Record what an agent host does at the model, host and MCP boundaries, and check the evidence.",
-                    formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_START.split("\n\n", 1)[1])
+    parser = Parser(prog="evidattice", description=_INTRO,
+                    formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_START)
     parser.add_argument("--version", action="version", version="evidattice " + __version__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     raw = argparse.RawDescriptionHelpFormatter
@@ -198,14 +210,17 @@ def _parser():
     query.add_argument("--limit", type=int, default=200, help="Maximum number of rows (1 to 1000; default 200).")
     _timeout(query)
     _common(query)
-    commands.add_parser("schema", help="Print the installed inspection contract.", formatter_class=raw,
-                        description="Print the installed inspection contract as JSON. No recording is needed.",
+    commands.add_parser("schema", help="Print the inspection schema as JSON.", formatter_class=raw,
+                        description="Print the inspection schema as JSON. No recording is needed.\n" + _DISCOVERY,
                         epilog="Exit codes: 0 success, 1 invalid request.\nExample: evidattice schema")
     copy = add("snapshot", "Copy a recording, even an open one, into a new portable file.", _EXITS, "FILE OUTPUT")
     copy.add_argument("database", help=_DATABASE + " The source may still be open.")
     copy.add_argument("output", help="New file to create; it must not exist.")
     _timeout(copy)
     gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
+    gate.description += ("\nCLI and MCP default to model,host,mcp and one answer occurrence.\n"
+                         "Python inspect.gate requires explicit expect (including model and host)\n"
+                         "and min_activity. Custom minima need a positive count beyond turns.")
     gate.add_argument("database", help=_DATABASE)
     gate.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
@@ -216,8 +231,8 @@ def _parser():
                           help="Require at least this many " + name.replace("-", " ") + "."
                           + (" Used with 1 when no minimum is given." if name == "answer-occurrences" else ""))
     _timeout(gate)
-    gate.add_argument("--max-output-bytes", type=int, default=65_536,
-                      help="Upper bound on the JSON result in UTF-8 bytes (1024 to 1048576; default 65536).")
+    gate.add_argument("--max-output-bytes", type=int, default=DEFAULT_OUTPUT_BYTES,
+                      help="Maximum output size in UTF-8 bytes (1024 to 1048576; default 65536).")
     mcp = add("mcp", "Serve one recording to an MCP client, read-only.",
               "Exit codes: 0 after the client disconnects; 1 the MCP extra is not installed; 3 the recording is "
               "missing, not a database or not portable.", "FILE")
@@ -279,7 +294,7 @@ def _filters(args):
 def _validate_scoped(args):
     validate_timeout(args.timeout)
     validate_path(args.database)
-    validate_int(args.max_output_bytes, 1024, 1_048_576, "max_output_bytes")
+    validate_int(args.max_output_bytes, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
     if args.run is not None:
         validate_id(args.run, "run_id")
     if args.command == "turns":
@@ -403,9 +418,9 @@ def _dispatch(args):
         minima = {name: getattr(args, "min_" + name) for name in names if getattr(args, "min_" + name) is not None}
         budget = args.max_output_bytes
         if args.text:
-            validate_int(budget, 1024, 1_048_576, "max_output_bytes")
+            validate_int(budget, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
             # Fit the completed evaluator result separately from the text view.
-            budget = max(budget, 65_536)
+            budget = max(budget, DEFAULT_OUTPUT_BYTES)
         # With no flags the policy is the one assert_evidence uses; the result states it under data.expectations.
         return inspect.gate(args.database, args.run, expect=list(_EXPECT) if args.expect is None else _expect(args.expect),
                             min_activity=minima or dict(_MIN_ACTIVITY),
@@ -465,16 +480,16 @@ def main():
     """Emit one result; expected errors never include arbitrary parser input."""
     arguments = sys.argv[1:]
     if not arguments:
-        sys.stdout.write(_START + "\n")
+        sys.stdout.write(_INTRO + "\n\n" + _START + "\n")
         return 0
-    if arguments and arguments[0] == "proxy":
+    if arguments[0] == "proxy":
         # This transport owns stdout even for configuration failures and help.
         from ._proxy import main as proxy_main
         return proxy_main(arguments[1:])
-    if arguments and arguments[0] == "demo":
+    if arguments[0] == "demo":
         from .demo import main as demo_main
         return demo_main(arguments[1:], prog="evidattice demo")
-    operation = _operation(arguments[0] if arguments else None)
+    operation = _operation(arguments[0])
     args = None
     selected_path = None
     call_numbers = None
@@ -515,7 +530,13 @@ def main():
             result["format"] = DIAGNOSTIC_FORMAT
         as_text = args is not None and (getattr(args, "text", False) or (args.command == "doctor" and not args.json))
         if as_text:
-            sys.stdout.write(render(result, args.max_output_bytes, selected_path=selected_path,
+            budget = args.max_output_bytes
+            if not 1024 <= budget <= MAX_OUTPUT_BYTES:
+                # Selection can fail before validation. Never truncate the limit error with the rejected budget.
+                result = error_envelope(operation, "invalid_request", "invalid_max_output_bytes",
+                                        f"--max-output-bytes must be an integer from 1024 to {MAX_OUTPUT_BYTES}.")
+                budget = DEFAULT_OUTPUT_BYTES
+            sys.stdout.write(render(result, budget, selected_path=selected_path,
                                     call_numbers=call_numbers))
         else:
             serialized = encode(result).decode("utf-8")

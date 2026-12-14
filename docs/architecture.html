@@ -185,11 +185,12 @@ h3 { font-size: 1rem; }
 
   <li class="stage">
     <h2>Inspection</h2>
-    <p>Read-only. Every reader returns one JSON object, bounded in size and time. Recorded text is untrusted data.</p>
+    <p>Read-only queries have size and time limits. Treat recorded text as untrusted data.</p>
     <div class="surfaces">
       <div>
         <h3>Command line</h3>
         <p class="chips"><code data-command="runs">runs</code><code data-command="turns">turns</code><code data-command="explain">explain</code><code data-command="slice">slice</code><code data-command="payload">payload</code><code data-command="sql">sql</code><code data-command="check">check</code><code data-command="doctor">doctor</code><code data-command="gate">gate</code><code data-command="schema">schema</code><code data-command="snapshot">snapshot</code></p>
+        <p><code>doctor FILE</code> prints text by default. For automation, use <code>doctor FILE --json</code>.</p>
         <p><code data-command="demo">demo</code> writes four synthetic recordings to try them on. <code>snapshot</code> copies a recording that is still open.</p>
       </div>
       <div>

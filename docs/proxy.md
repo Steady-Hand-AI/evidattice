@@ -17,13 +17,13 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 | Option | Effect |
 |---|---|
 | `--record DIR/` | An existing directory, or a path ending in `/`, gets a new `.sqlite` file per launch. A missing last directory is created if its parent exists. |
-| `--record FILE` | Must not exist. Only the first launch records; later launches forward and report `recording_unavailable` on stderr. |
+| `--record FILE` | Choose a fresh filename in an existing directory. Reusing a file reports `recording_unavailable` on stderr and preserves the file. |
 | no `--record` | Forward only. |
 | `--capture metadata` | Default. Bodies are omitted. Names and IDs can still be sensitive. |
 | `--capture content` | Retains tool arguments and results. |
-| `--require-recording` | Wait for the recorder to initialize and refuse to start the child if it cannot. Needs `--record`. Later capture loss is still only reported. |
+| `--require-recording` | Requires `--record`. Wait for the recorder to initialize. On failure, including reuse of an explicit file, exit 1 without starting the child. Later capture loss is still only reported. |
 
-The recording path is printed on stderr after the recorder has initialized. Existing files are never overwritten.
+Without `--require-recording`, reusing an explicit file starts the child and forwards traffic without capture. A successful start prints the new recording path on stderr after the recorder initializes.
 
 ## What is recorded
 
@@ -63,13 +63,14 @@ When a loss makes request identity uncertain, correlation stops for the rest of 
 
 ## Shutdown and exit status
 
-After EOF, interruption or child exit, the proxy waits up to 2 s for the child, then terminates it (0.5 s), then kills it (0.5 s). Observer cleanup takes up to 1.5 s. The child's exit status is returned; death by signal maps to `128 + signal`.
+After EOF, interruption or child exit, the proxy waits up to 2 s for the child, then terminates it (0.5 s), then kills it (0.5 s). Observer cleanup takes up to 1.5 s. When the child starts, the proxy returns its exit status. Death by signal maps to `128 + signal`.
 
 ## Troubleshooting
 
 | Symptom | Meaning and action |
 |---|---|
-| `recording_unavailable`, path exists, writer or capacity failure | Forwarding continued without capture. Use a directory destination or a new path; lost observations cannot be recovered. |
+| `recording_unavailable` at startup | Required capture blocks child startup. Optional capture allows forwarding. Use a directory destination or a fresh file. |
+| Writer or capacity failure after startup | Forwarding continues. Lost observations cannot be recovered. |
 | Observer limit or ambiguous correlation on stderr | Evidence is incomplete from that point. Nothing is retried or invented. |
 | Broken pipe or child failure | A transport problem; the proxy does not repair it. Read the child's status and stderr. |
 | Recording not portable | Keep the files; run `evidattice snapshot SOURCE COPY`. |

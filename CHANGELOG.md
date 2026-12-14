@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.28
+
+- Follow the README or CLI help to read closed pytest and `BehaviorRecorder` files with SQLite. Use an explicit schema 6 file for automated inspection.
+- Invoke the callable returned by `worker(handler)` before waiting for queued work. The guide now shows the missing step.
+- Follow the MCP host example through the second model request. The guide explains model coverage and what happens when the proxy reuses a file.
+- See a readable error for invalid `--max-output-bytes` values in text mode, even with a limit of zero. An invalid text limit takes precedence over an empty directory and exits 1. JSON output is unchanged.
+
 ## 0.5.27
 
 - Start from the README with separate examples for pytest, Python, MCP and the CLI. Each works from an installed package without a checkout.

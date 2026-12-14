@@ -2,7 +2,7 @@
 
 The examples are in `examples/` in the source tree and the source distribution, not in the wheel. They use deterministic local peers: no credentials, no network service.
 
-Check out tag `0.5.27` or unpack `evidattice-0.5.27.tar.gz`. Start in the directory containing `pyproject.toml`.
+Check out tag `0.5.28` or unpack `evidattice-0.5.28.tar.gz`. Start in the directory containing `pyproject.toml`.
 
 ```sh
 env_dir=$(mktemp -d)

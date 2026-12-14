@@ -1,8 +1,8 @@
 # Releasing
 
-**Version and tag `0.5.27` · Python 3.11+ · SQLite schemas 6 and 7**
+**Version and tag `0.5.28` · Python 3.11+ · SQLite schemas 6 and 7**
 
-The [README](../README.md) pins the package and documentation links to `0.5.27`. For development, follow the [agent guide](agent-guide.md) at the exact source commit and use its checkout instructions.
+The [README](../README.md) pins the package and documentation links to `0.5.28`. For development, follow the [agent guide](agent-guide.md) at the exact source commit and use its checkout instructions.
 
 The manual [publish workflow](../.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Hosted validation, tagging and publication require separate authorization. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
 
@@ -14,12 +14,12 @@ The manual [publish workflow](../.github/workflows/publish.yml) prepares one whe
 |---|---|
 | `mode` | `validate-only` (default), or explicit `staged-release` |
 | `expected_commit` | The full lowercase 40-character reviewed commit SHA currently on `main` |
-| `release_version` | `0.5.27` |
-| `planned_tag` | `0.5.27`, without a `v` prefix |
+| `release_version` | `0.5.28` |
+| `planned_tag` | `0.5.28`, without a `v` prefix |
 
 Dispatch either mode from `main` after the required exact-commit main-push CI has succeeded. Both modes bind the checkout, exported source and package metadata to the supplied identity. `validate-only` builds, checks and stores the public candidate artifact; it does not upload to a registry, create or move a tag, create a GitHub Release, or change repository settings.
 
-`staged-release` additionally requires an existing annotated `0.5.27` tag that peels to the exact reviewed commit. Create that tag only under the release maintainer's separate authorization. Main, tag, workflow and candidate identity are checked again after approval waits and before consequential stages. If the source identity changes, stop and review the new state.
+`staged-release` additionally requires an existing annotated `0.5.28` tag that peels to the exact reviewed commit. Create that tag only under the release maintainer's separate authorization. Main, tag, workflow and candidate identity are checked again after approval waits and before consequential stages. If the source identity changes, stop and review the new state.
 
 Both `validate-only` and `staged-release` require a completed successful **main push** run of CI workflow ID `403832745` at `.github/workflows/ci.yml`, for the exact commit in `Steady-Hand-AI/evidattice`. Its required jobs are:
 
@@ -37,8 +37,8 @@ The candidate artifact contains exactly these files in one flat directory:
 
 | File | Purpose |
 |---|---|
-| `evidattice-0.5.27-py3-none-any.whl` | Original installable wheel |
-| `evidattice-0.5.27.tar.gz` | Original source distribution |
+| `evidattice-0.5.28-py3-none-any.whl` | Original installable wheel |
+| `evidattice-0.5.28.tar.gz` | Original source distribution |
 | `manifest.json` | Repository, commit/tree, workflow, version/tag, CI run/attempt and package filenames, sizes and SHA256 values |
 | `SHA256SUMS` | Checksums for the two distributions |
 
@@ -76,7 +76,7 @@ Before either dispatch, integrate the approved commit through the normal reposit
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
 gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f mode=validate-only -f expected_commit="$release_commit" \
-    -f release_version=0.5.27 -f planned_tag=0.5.27
+    -f release_version=0.5.28 -f planned_tag=0.5.28
 ```
 
 If validate-only was run, inspect its four-file candidate and results in [Actions](https://github.com/Steady-Hand-AI/evidattice/actions). With the reviewed main identity and required CI still valid, registry/environment setup complete, and the annotated tag correct, an authorized maintainer can request staged publication. This run builds its own candidate for approval:
@@ -85,7 +85,7 @@ If validate-only was run, inspect its four-file candidate and results in [Action
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
 gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f mode=staged-release -f expected_commit="$release_commit" \
-    -f release_version=0.5.27 -f planned_tag=0.5.27
+    -f release_version=0.5.28 -f planned_tag=0.5.28
 ```
 
 Inspect and approve the candidate produced by this staged run at the `testpypi` gate. The ordered stages are:
