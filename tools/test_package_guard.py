@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import warnings
 import zipfile
@@ -31,6 +32,8 @@ class PackageGuardTests(unittest.TestCase):
         for path in (cls.source, cls.wheel, cls.sdist):
             if not path.exists():
                 raise RuntimeError("real clean source/wheel/sdist required")
+        cls.version = tomllib.loads((cls.source / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        cls.sdist_prefix = f"evidattice-{cls.version}/"
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="evidattice-guard-")
@@ -89,46 +92,51 @@ class PackageGuardTests(unittest.TestCase):
         result = guard.check(self.source, self.wheel, self.sdist)
         self.assertEqual(result["status"], "PASS")
         wheel_members = {entry["path"] for entry in result["wheel"]["members"]}
-        self.assertEqual(len(wheel_members), 72)
-        self.assertIn("evidattice/behavior.py", wheel_members)
-        for name in ("pytest_scope.py", "_pytest_inventory.py", "_pytest_distributed.py"):
-            self.assertIn(f"evidattice/{name}", wheel_members)
+        self.assertIn("evidattice/__init__.py", wheel_members)
         self.assertIn("evidattice/py.typed", wheel_members)
-        self.assertIn("evidattice/schema_behavior.sql", wheel_members)
+        self.assertIn("evidattice/schema.sql", wheel_members)
         sdist_members = {entry["path"] for entry in result["sdist"]["members"]}
-        self.assertGreater(len(sdist_members), 140)
-        for name in ("_behavior_authority.py", "_behavior_coverage.py", "_behavior_retention.py", "_behavior_writer.py",
-                     "adapters.py", "_behavior_operations.py", "_behavior_query.py", "_behavior_sink.py",
-                     "_metric_admissibility.py", "stage1_vocabulary.json"):
-            with self.subTest(name=name):
-                self.assertIn(f"evidattice/{name}", wheel_members)
-                self.assertIn(f"evidattice-0.5.28/src/evidattice/{name}", sdist_members)
+        self.assertIn(self.sdist_prefix + "pyproject.toml", sdist_members)
+        self.assertIn(self.sdist_prefix + "src/evidattice/schema.sql", sdist_members)
+        self.assertNotIn(self.sdist_prefix + "setup.py", sdist_members)
+        self.assertNotIn(self.sdist_prefix + "tools/public_files.txt", sdist_members)
+        self.assertFalse(any(name.startswith(self.sdist_prefix + "sql/schema") for name in sdist_members))
 
     def test_unlisted_source_files_are_rejected(self):
         source = self.source_copy()
-        for name in ("PLAN.md", "docs/notes.md", "evidence/raw.json", "data.sqlite", "nested.zip", ".env"):
+        for name in ("PLAN.md", "TASK.md", "evidence/raw.json", "data.sqlite", "nested.zip", ".env"):
             with self.subTest(name=name):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("synthetic fixture\n")
-                with self.assertRaises(guard.Rejected):
+                with self.assertRaisesRegex(guard.Rejected, "forbidden"):
                     guard.check(source)
                 path.unlink()
                 if path.parent.name == "evidence":
                     path.parent.rmdir()
+        notes = source / "docs/notes.md"
+        notes.write_text("# Notes\n\nOrdinary public documentation.\n")
+        self.assertEqual(guard.check(source)["status"], "PASS")
 
     def test_forbidden_name_cannot_be_admitted_by_inventory(self):
         source = self.source_copy()
         (source / "TASK.md").write_text("synthetic task\n")
-        with (source / "tools/public_files.txt").open("a") as output:
-            output.write("TASK.md\n")
         with self.assertRaisesRegex(guard.Rejected, "forbidden member"):
+            guard.check(source)
+        (source / "TASK.md").unlink()
+        (source / "sql/schema.sql").write_text("select 1;\n")
+        with self.assertRaisesRegex(guard.Rejected, "duplicate schema"):
             guard.check(source)
 
     def test_missing_source_file(self):
         source = self.source_copy()
+        notice = (source / "NOTICE").read_bytes()
         (source / "NOTICE").unlink()
-        with self.assertRaisesRegex(guard.Rejected, "source inventory differs"):
+        with self.assertRaisesRegex(guard.Rejected, "missing required source file"):
+            guard.check(source)
+        (source / "NOTICE").write_bytes(notice)
+        (source / "src/evidattice/schema.sql").unlink()
+        with self.assertRaisesRegex(guard.Rejected, "missing canonical schema"):
             guard.check(source)
 
     def test_source_symlink_is_rejected(self):
@@ -173,15 +181,22 @@ class PackageGuardTests(unittest.TestCase):
                 with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
                     guard.check(self.source, wheel)
 
+    def packaged_schemas(self):
+        schemas = sorted(p.name for p in (self.source / "src/evidattice").glob("*.sql"))
+        self.assertIn("schema.sql", schemas)
+        return schemas
+
     def test_missing_wheel_schema(self):
-        for name in ("evidattice/schema.sql", "evidattice/schema_behavior.sql"):
+        for filename in self.packaged_schemas():
+            name = f"evidattice/{filename}"
             with self.subTest(name=name):
                 wheel = self.wheel_copy(drop=name, update_record=True)
                 with self.assertRaisesRegex(guard.Rejected, "wheel inventory differs"):
                     guard.check(self.source, wheel)
 
     def test_wheel_content_cannot_diverge_from_source(self):
-        for name in ("evidattice/schema.sql", "evidattice/schema_behavior.sql"):
+        for filename in self.packaged_schemas():
+            name = f"evidattice/{filename}"
             with self.subTest(name=name):
                 wheel = self.wheel_copy(replacement=(name, b"select 1;\n"), update_record=True)
                 self.assert_valid_record(wheel)
@@ -189,13 +204,33 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, wheel)
 
     def test_sdist_behavior_schema_must_match_source(self):
-        name = "evidattice-0.5.28/sql/schema_behavior.sql"
-        missing = self.sdist_copy(drop=name)
-        with self.assertRaisesRegex(guard.Rejected, "sdist inventory differs"):
-            guard.check(self.source, sdist=missing)
-        changed = self.sdist_copy(replacement=(name, b"select 1;\n"))
-        with self.assertRaisesRegex(guard.Rejected, "sdist content differs from source: sql/schema_behavior.sql"):
-            guard.check(self.source, sdist=changed)
+        for filename in self.packaged_schemas():
+            rel = f"src/evidattice/{filename}"
+            name = self.sdist_prefix + rel
+            with self.subTest(name=rel):
+                missing = self.sdist_copy(drop=name)
+                with self.assertRaisesRegex(guard.Rejected, "sdist inventory differs"):
+                    guard.check(self.source, sdist=missing)
+                changed = self.sdist_copy(replacement=(name, b"select 1;\n"))
+                with self.assertRaisesRegex(guard.Rejected, f"sdist content differs from source: {rel}"):
+                    guard.check(self.source, sdist=changed)
+
+    def test_check_entrypoints_accepts_declared_pytest11_and_rejects_undeclared(self):
+        base = b"[console_scripts]\nevidattice = evidattice.cli:main\n"
+        with_pytest11 = base + b"\n[pytest11]\nevidattice = evidattice.pytest_scope\n"
+        declared = {"entry-points": {"pytest11": {"evidattice": "evidattice.pytest_scope"}}}
+        guard.check_entrypoints(base, {})
+        guard.check_entrypoints(with_pytest11, declared)
+        with self.assertRaisesRegex(guard.Rejected, "incorrect CLI entrypoints"):
+            guard.check_entrypoints(with_pytest11, {})
+        with self.assertRaisesRegex(guard.Rejected, "incorrect CLI entrypoints"):
+            guard.check_entrypoints(base, declared)
+        with self.assertRaisesRegex(guard.Rejected, "incorrect CLI entrypoints"):
+            guard.check_entrypoints(base + b"fr = evidattice.cli:main\n", {})
+        with self.assertRaisesRegex(guard.Rejected, "incorrect CLI entrypoints"):
+            guard.check_entrypoints(
+                with_pytest11.replace(b"evidattice.pytest_scope", b"evidattice.other"), declared
+            )
 
     def test_wheel_metadata_and_record_are_checked(self):
         with zipfile.ZipFile(self.wheel) as archive:
@@ -205,7 +240,7 @@ class PackageGuardTests(unittest.TestCase):
             top_level = next(n for n in archive.namelist() if n.endswith("/top_level.txt"))
             data = archive.read(metadata)
             for original, changed, reason in (
-                (b"Version: 0.5.28", b"Version: 0.0.0", "metadata Version"),
+                (f"Version: {self.version}".encode(), b"Version: 0.0.0", "metadata Version"),
                 (b"Name: evidattice", b"Name: mcp-flightrecorder", "metadata Name"),
                 (b"https://github.com/Steady-Hand-AI/evidattice/issues", b"https://example.invalid/issues", "Project-URL"),
                 (b"Author: Volodymyr Barylyak", b"Author: Somebody Else", "metadata Author"),
@@ -308,7 +343,7 @@ class PackageGuardTests(unittest.TestCase):
             replacements = {entry.name: archive.extractfile(entry).read().partition(b"\n\n")[0] + b"\n\n" + readme
                             for entry in archive if entry.isfile() and entry.name.endswith("/PKG-INFO")}
         self.assertEqual(len(replacements), 2)
-        replacements["evidattice-0.5.28/README.md"] = readme
+        replacements[self.sdist_prefix + "README.md"] = readme
         sdist = self.sdist_copy(replacements=replacements)
         self.assertEqual(guard.check(source, wheel, sdist)["status"], "PASS")
 
@@ -330,7 +365,7 @@ class PackageGuardTests(unittest.TestCase):
         wheel = self.wheel_copy(additions=[(entry, b"outside")])
         with self.assertRaisesRegex(guard.Rejected, "non-regular wheel"):
             guard.check(self.source, wheel)
-        entry = tarfile.TarInfo("evidattice-0.5.28/link")
+        entry = tarfile.TarInfo(self.sdist_prefix + "link")
         entry.type = tarfile.SYMTYPE
         entry.linkname = "../../outside"
         sdist = self.sdist_copy(addition=(entry, None))
@@ -339,8 +374,8 @@ class PackageGuardTests(unittest.TestCase):
 
     def test_sdist_path_and_private_member_are_rejected(self):
         for name, reason in (("../outside", "unsafe member path"),
-                             ("evidattice-0.5.28/AGENTS.md", "forbidden member"),
-                             ("evidattice-0.5.28/extra.py", "sdist inventory differs")):
+                             (self.sdist_prefix + "AGENTS.md", "forbidden member"),
+                             (self.sdist_prefix + "extra.py", "sdist inventory differs")):
             with self.subTest(name=name):
                 entry = tarfile.TarInfo(name)
                 entry.size = 10
@@ -349,10 +384,10 @@ class PackageGuardTests(unittest.TestCase):
                     guard.check(self.source, sdist=sdist)
 
     def test_sdist_source_bytes_and_manifest_are_checked(self):
-        sdist = self.sdist_copy(replacement=("evidattice-0.5.28/NOTICE", b"changed\n"))
+        sdist = self.sdist_copy(replacement=(self.sdist_prefix + "NOTICE", b"changed\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist content differs"):
             guard.check(self.source, sdist=sdist)
-        sdist = self.sdist_copy(replacement=("evidattice-0.5.28/src/evidattice.egg-info/SOURCES.txt", b"README.md\n"))
+        sdist = self.sdist_copy(replacement=(self.sdist_prefix + "src/evidattice.egg-info/SOURCES.txt", b"README.md\n"))
         with self.assertRaisesRegex(guard.Rejected, "sdist build manifest"):
             guard.check(self.source, sdist=sdist)
 

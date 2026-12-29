@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def behavior_database(tmp_path):
     schema = files("evidattice").joinpath("schema_behavior.sql").read_bytes()
-    assert schema == (ROOT / "sql/schema_behavior.sql").read_bytes()
+    assert schema == (ROOT / "src/evidattice/schema_behavior.sql").read_bytes()
     with closing(sqlite3.connect(tmp_path / "behavior.sqlite")) as db:
         assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         db.executescript(schema.decode("utf-8"))
@@ -129,7 +129,7 @@ class TestContract:
     def database(self):
         self.db = sqlite3.connect(':memory:')
         self.db.row_factory = sqlite3.Row
-        self.db.executescript((ROOT / 'sql/schema.sql').read_text())
+        self.db.executescript((ROOT / 'src/evidattice/schema.sql').read_text())
         self.sequence = 0
         self.insert('runs', run_id='r', started_at='2026-10-20T00:00:00Z',
                     environment_json='{}', policy_json='{}',

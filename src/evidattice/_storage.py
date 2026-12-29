@@ -17,15 +17,8 @@ _logger = logging.getLogger(__name__)
 
 
 def read_schema(name):
-    """Load installed SQL or the canonical source in a development checkout."""
-    resource = files("evidattice").joinpath(name)
-    if resource.is_file():
-        return resource.read_text(encoding="utf-8")
-    package = Path(__file__).resolve().parent
-    checkout = package.parent.parent
-    if package.parts[-2:] == ("src", "evidattice") and (checkout / "pyproject.toml").is_file():
-        return (checkout / "sql" / name).read_text(encoding="utf-8")
-    return resource.read_text(encoding="utf-8")
+    """Load packaged SQL schema text from the evidattice package."""
+    return files("evidattice").joinpath(name).read_text(encoding="utf-8")
 
 
 def connect(path, *, readonly=False, timeout, check_same_thread=True):

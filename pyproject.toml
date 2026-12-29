@@ -32,6 +32,9 @@ anyllm-ollama = ["any-llm-sdk[ollama]>=1.29.0", "ollama>=0.6.3"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+evidattice = ["py.typed", "*.sql", "stage1_vocabulary.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

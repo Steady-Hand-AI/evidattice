@@ -185,7 +185,7 @@ Everything behind one model request. `data = {root_request_event_id, runs, turns
 - `payload`: `data = {artifact, offset, returned_bytes, total_bytes, text, next_offset}`. Offsets are bytes of the retained UTF-8 text and must fall on a character boundary. Continue with `next_offset`.
 - `query`: `data = {columns, rows, returned_rows, has_more}`. One `SELECT` or `WITH` statement; no `PRAGMA`, `EXPLAIN`, `VALUES` or writes. `params` is a list or a mapping of scalars. BLOB results are rejected; convert with `hex`.
 - Allowed functions: `abs, avg, count, sum, total, min, max, round, coalesce, ifnull, nullif, length, lower, upper, substr, substring, trim, ltrim, rtrim, replace, instr, printf, format, typeof, hex, quote, unicode, char, like, glob, json, json_valid, json_extract, json_type, json_array_length, json_array, json_object, json_group_array, json_group_object, ->, ->>`.
-- The tables are in `sql/schema.sql`; `observed_events` is the view of authoritative events.
+- The tables are in `src/evidattice/schema.sql`; `observed_events` is the view of authoritative events.
 
 ## CLI
 

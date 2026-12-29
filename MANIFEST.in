@@ -1,6 +1,6 @@
 include README.md CHANGELOG.md
 include src/evidattice/stage1_vocabulary.json
-recursive-include src *.py *.pyi py.typed
+recursive-include src *.py *.pyi py.typed *.sql
 recursive-include sql *.sql
 recursive-include tests *.py *.json
 recursive-include compatibility_tests *.py

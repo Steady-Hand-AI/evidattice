@@ -7,19 +7,20 @@ bash tools/ci.sh core          # SDK-free suite
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-`tools/ci.sh` works on the committed `HEAD`, in a fresh directory outside the checkout:
+`tools/ci.sh` works on the live working tree by default (pass `--committed` or set `EVIDATTICE_CI_COMMITTED=1` for committed `HEAD`), in a fresh temporary directory outside the checkout that is cleaned up automatically on exit:
 
-1. Exports the source and checks it against `tools/public_files.txt` with `tools/check_package.py`.
+1. Exports the source and checks it with `tools/check_package.py`.
 2. Builds the wheel and the sdist, checks both, and runs `tools/test_package_guard.py`.
 3. Installs the wheel into a new environment with `requirements/test.txt` (and `requirements/integration.txt` for `integration`).
-4. Runs `tools/installed_smoke.py`, then `pytest -n 4` on the profile's module list. The lists are in the script.
+4. Runs `tools/installed_smoke.py`, then `pytest -n 4` on the profile's module list. In `core`, it also rebuilds the wheel from the sdist and verifies source parity with `tools/check_package.py`.
 
 | Variable | Effect |
 |---|---|
 | `EVIDATTICE_PYTHON` | Interpreter to use (default `python3`). Must be a final, GIL-enabled CPython 3.11 or newer. |
 | `EVIDATTICE_CI_PARENT` | Parent of the working directory (default `/tmp`). |
+| `EVIDATTICE_CI_COMMITTED` | Set to `1` to export committed `HEAD` instead of the working tree. |
 
-Uncommitted changes are not tested. Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14.
+Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14.
 
 To iterate on one module, install the package and `requirements/test.txt` in a virtual environment and run `python -m pytest tests/test_core.py`.
 
@@ -51,4 +52,4 @@ legacy-env/bin/python -m pytest -n 4 -p no:cacheprovider compatibility_tests/leg
 
 ## Package contents
 
-`tools/public_files.txt` is the exact list of files in the source tree and the sdist. `tools/check_package.py --source DIR --wheel WHEEL --sdist SDIST` fails on any other file, including agent instruction files, plans, recordings and environment directories. Add a new file to the list in the same change.
+`tools/check_package.py --source DIR --wheel WHEEL --sdist SDIST` enforces source and distribution hygiene guards: required root files (`pyproject.toml`, `README.md`, `LICENSE`, `NOTICE`, `MANIFEST.in`), canonical packaged schemas under `src/evidattice/` with no duplicates under `sql/`, UTF-8 text, no symlinks, forbidden names/directories/suffixes (such as agent instructions, plans, recordings, and virtual environments), credential and personal-path patterns, metadata, declared entry points, `SOURCES.txt`, and `RECORD` SHA-256 digests.

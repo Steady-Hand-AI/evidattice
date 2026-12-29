@@ -20,7 +20,7 @@ def test_metadata_recording_keeps_original_comparisons_and_loss_flags():
     submitted_text = {**result_text, "value": "4" * 64}
     with closing(sqlite3.connect(':memory:')) as db:
         db.row_factory = sqlite3.Row
-        db.executescript((BASE / 'sql/schema.sql').read_text())
+        db.executescript((BASE / 'src/evidattice/schema.sql').read_text())
         db.execute('INSERT INTO runs(run_id,started_at,environment_json,policy_json,coverage_json) '
                    'VALUES(?,?,?,?,?)', ('r','now','{}','{"capture":"metadata"}',
                    json.dumps({'producers':{b:b for b in ('model','host','mcp')}})))

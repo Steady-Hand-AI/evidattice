@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import tomllib
 from types import MappingProxyType
 from typing import TypedDict
 
@@ -301,9 +302,10 @@ def test_receipts_and_scopes_are_immutable_and_cross_recorder_scope_rejects(tmp_
 
 def test_schema_resource_matches_canonical_and_runtime_has_no_dependencies():
     installed = resources.files('evidattice').joinpath('schema.sql').read_bytes()
-    check.equal(installed, (ROOT / 'sql/schema.sql').read_bytes(),
+    check.equal(installed, (ROOT / 'src/evidattice/schema.sql').read_bytes(),
                 msg='The wheel resource must be a byte-identical build copy of the single canonical schema')
-    check.equal(metadata.version('evidattice'), '0.5.28', msg='The installed package matches the source release version')
+    expected_version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    check.equal(metadata.version('evidattice'), expected_version, msg='The installed package matches the source release version')
     requirements = [Requirement(value) for value in metadata.requires('evidattice') or []]
     base = [str(value) for value in requirements if value.marker is None or value.marker.evaluate({'extra': ''})]
     check.equal(base, [],

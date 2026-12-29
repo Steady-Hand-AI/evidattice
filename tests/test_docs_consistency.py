@@ -5,7 +5,7 @@ diagram. Convention under test: an element that shows a product name
 carries one of the ``data-`` attributes below, set to that name, and the name
 is also in the element's visible text.
 
-  ``data-table``    table in ``sql/schema.sql``
+  ``data-table``    table in ``src/evidattice/schema.sql``
   ``data-command``  ``evidattice`` subcommand
   ``data-reader``   function in ``evidattice.inspect``
   ``data-tool``     MCP inspection tool
@@ -31,7 +31,7 @@ MAP = ROOT / "docs" / "architecture.html"
 ARCHITECTURE = ROOT / "docs" / "architecture.md"
 INSPECTION = ROOT / "docs" / "inspection.md"
 README = ROOT / "README.md"
-SCHEMA_SQL = ROOT / "sql" / "schema.sql"
+SCHEMA_SQL = ROOT / "src" / "evidattice" / "schema.sql"
 # docs/mcp-inspection.md: six default tools and the opt-in payload tool.
 SPECIFIED_TOOLS = {"gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems", "read_payload"}
 MAX_MAP_BYTES = 40_000
@@ -134,11 +134,13 @@ def test_map_names_are_complete_and_exist_in_the_product():
     page = parse(MAP.read_text(encoding="utf-8"))
     contract = inspect.schema()["data"]
     tables = set(re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", SCHEMA_SQL.read_text(encoding="utf-8")))
-    usage = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice", "--help"],
-                           capture_output=True, text=True, timeout=30).stdout
+    completed = subprocess.run([sys.executable, "-B", "-m", "evidattice", "--help"],
+                               capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+    usage = completed.stdout
     commands = set(re.search(r"\{([a-z,]+)\}", usage).group(1).split(","))
     for kind, expected, source in (
-            ("data-table", tables, "sql/schema.sql"),
+            ("data-table", tables, "src/evidattice/schema.sql"),
             ("data-command", commands, "evidattice --help"),
             ("data-reader", set(inspect.__all__), "evidattice.inspect.__all__"),
             ("data-tool", SPECIFIED_TOOLS, "docs/mcp-inspection.md"),

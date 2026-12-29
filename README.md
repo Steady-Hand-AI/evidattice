@@ -152,11 +152,11 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 Run the CI lanes from the checkout root.
 
 ```sh
-bash tools/ci.sh core          # SDK-free suite, run against a wheel built from the committed source
+bash tools/ci.sh core          # SDK-free suite, run against a wheel built from the working tree
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `sql/schema.sql` and `sql/schema_behavior.sql`. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/testing.md).
+Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `src/evidattice/schema.sql` and `src/evidattice/schema_behavior.sql`. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/testing.md).
 
 ## License
 

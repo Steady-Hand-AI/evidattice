@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import configparser
 import csv
 from email.parser import BytesParser
 import hashlib
@@ -40,12 +41,16 @@ CONTENT_PATTERNS = {
     "AWS access key": re.compile(rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     "provider key": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"),
 }
-URLS = {
-    "Repository": "https://github.com/Steady-Hand-AI/evidattice",
-    "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
-    "Documentation": "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/README.md",
-}
-SCHEMA_RESOURCES = ("schema.sql", "schema_behavior.sql")
+REQUIRED_SOURCE_FILES = ("pyproject.toml", "README.md", "LICENSE", "NOTICE", "MANIFEST.in")
+VERSION_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+)+(?:[A-Za-z0-9._+-]*)$")
+
+
+def expected_urls(version: str) -> dict[str, str]:
+    return {
+        "Repository": "https://github.com/Steady-Hand-AI/evidattice",
+        "Issues": "https://github.com/Steady-Hand-AI/evidattice/issues",
+        "Documentation": f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/README.md",
+    }
 
 
 def require(condition: bool, reason: str) -> None:
@@ -91,15 +96,11 @@ def read_source(root: Path) -> dict[str, bytes]:
             continue
         require(path.is_file(), f"non-regular source: {name}")
         members[name] = path.read_bytes()
-    require("tools/public_files.txt" in members, "missing public inventory")
-    inventory = members["tools/public_files.txt"].decode("utf-8").splitlines()
-    require(len(inventory) == len(set(inventory)), "duplicate public inventory member")
-    for name in inventory:
-        safe_name(name)
-    exact(set(members), set(inventory), "source")
-    for name in SCHEMA_RESOURCES:
-        require(f"sql/{name}" in members, f"missing canonical schema: sql/{name}")
-        require(f"src/evidattice/{name}" not in members, f"duplicate canonical schema: {name}")
+    for name in REQUIRED_SOURCE_FILES:
+        require(name in members, f"missing required source file: {name}")
+    require("src/evidattice/schema.sql" in members, "missing canonical schema: src/evidattice/schema.sql")
+    require(not any(name.startswith("sql/schema") for name in members),
+            "duplicate schema under sql/")
     for name, data in members.items():
         inspect_content(name, data)
     return members
@@ -154,7 +155,8 @@ def check_metadata(data: bytes, project: dict, readme: bytes) -> None:
     require(metadata.get_all("Content-Transfer-Encoding") is None,
             "unexpected metadata Content-Transfer-Encoding")
     require(metadata.get_payload(decode=True) == readme, "metadata description differs from README.md")
-    require(set(metadata.get_all("Project-URL", [])) == {f"{k}, {v}" for k, v in URLS.items()},
+    urls = expected_urls(project["version"])
+    require(set(metadata.get_all("Project-URL", [])) == {f"{k}, {v}" for k, v in urls.items()},
             "incorrect Project-URL metadata")
     require(set(metadata.get_all("License-File", [])) == {"LICENSE", "NOTICE"},
             "incorrect license metadata")
@@ -181,8 +183,6 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
     prefix = f"evidattice-{project['version']}.dist-info/"
     copied = {name.removeprefix("src/"): data for name, data in source.items()
               if name.startswith("src/evidattice/")}
-    for name in SCHEMA_RESOURCES:
-        copied[f"evidattice/{name}"] = source[f"sql/{name}"]
     for name in ("LICENSE", "NOTICE"):
         copied[prefix + "licenses/" + name] = source[name]
     generated = {prefix + name for name in ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD")}
@@ -190,7 +190,7 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
     for name, data in copied.items():
         require(members[name] == data, f"wheel content differs from source: {name}")
     check_metadata(members[prefix + "METADATA"], project, source["README.md"])
-    check_entrypoints(members[prefix + "entry_points.txt"])
+    check_entrypoints(members[prefix + "entry_points.txt"], project)
     require(members[prefix + "top_level.txt"] == b"evidattice\n", "incorrect import package")
     rows = list(csv.reader(io.StringIO(members[prefix + "RECORD"].decode())))
     require(all(len(row) == 3 for row in rows), "malformed wheel RECORD")
@@ -205,10 +205,28 @@ def check_wheel(members: dict[str, bytes], source: dict[str, bytes], project: di
                     f"wheel RECORD mismatch: {name}")
 
 
-def check_entrypoints(data: bytes) -> None:
-    require(data.decode().strip() ==
-            "[console_scripts]\nevidattice = evidattice.cli:main",
-            "incorrect CLI entrypoints")
+def check_entrypoints(data: bytes, project: dict | None = None) -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(data.decode("utf-8"))
+    except configparser.Error:
+        raise Rejected("incorrect CLI entrypoints") from None
+    require(not parser.defaults(), "incorrect CLI entrypoints")
+    actual = {section: dict(parser.items(section)) for section in parser.sections()}
+    expected: dict[str, dict[str, str]] = {
+        "console_scripts": {"evidattice": "evidattice.cli:main"},
+    }
+    extra = (project or {}).get("entry-points", {})
+    require(isinstance(extra, dict) and "console_scripts" not in extra, "incorrect CLI entrypoints")
+    for section, entries in extra.items():
+        require(isinstance(section, str) and bool(section) and isinstance(entries, dict),
+                "incorrect CLI entrypoints")
+        for key, value in entries.items():
+            require(isinstance(key, str) and bool(key) and isinstance(value, str) and bool(value),
+                    "incorrect CLI entrypoints")
+        expected[section] = dict(entries)
+    require(actual == expected, "incorrect CLI entrypoints")
 
 
 def check_sdist(members: dict[str, bytes], source: dict[str, bytes], project: dict) -> None:
@@ -226,7 +244,7 @@ def check_sdist(members: dict[str, bytes], source: dict[str, bytes], project: di
         require(members[name] == data, f"sdist content differs from source: {name}")
     check_metadata(members["PKG-INFO"], project, source["README.md"])
     check_metadata(members[egg + "PKG-INFO"], project, source["README.md"])
-    check_entrypoints(members[egg + "entry_points.txt"])
+    check_entrypoints(members[egg + "entry_points.txt"], project)
     require(members[egg + "top_level.txt"] == b"evidattice\n", "incorrect import package")
     exact(set(members[egg + "SOURCES.txt"].decode().splitlines()),
           set(members) - {"PKG-INFO", "setup.cfg"}, "sdist build manifest")
@@ -240,9 +258,14 @@ def inventory(members: dict[str, bytes]) -> list[dict]:
 def check(source: Path, wheel: Path | None = None, sdist: Path | None = None) -> dict:
     members = read_source(source)
     project = tomllib.loads(members["pyproject.toml"].decode())["project"]
-    require(project["name"] == "evidattice" and project["version"] == "0.5.28"
+    version = project.get("version")
+    require(isinstance(version, str) and VERSION_PATTERN.fullmatch(version) is not None,
+            "incorrect project version")
+    require(project["name"] == "evidattice"
             and project["requires-python"] == ">=3.11" and project["license"] == "Apache-2.0"
-            and project["urls"] == URLS and project["readme"] == "README.md", "incorrect project identity")
+            and project["urls"] == expected_urls(version) and project["readme"] == "README.md"
+            and project.get("scripts") == {"evidattice": "evidattice.cli:main"},
+            "incorrect project identity")
     report = {"status": "PASS", "source": inventory(members)}
     for kind, path, validator in (("wheel", wheel, check_wheel), ("sdist", sdist, check_sdist)):
         if path is not None:

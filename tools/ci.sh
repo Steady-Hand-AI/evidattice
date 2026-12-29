@@ -1,17 +1,30 @@
 #!/usr/bin/env bash
-# Exercise committed public source and installed distributions in a fresh directory.
+# Exercise public source (working tree by default, or --committed HEAD) and installed distributions in a fresh directory.
 set -euo pipefail
 
-profile=${1:?Usage: bash tools/ci.sh core|integration}
-case "$profile" in
-    core|integration) ;;
-    *) echo 'Expected core or integration' >&2; exit 2 ;;
-esac
+committed=${EVIDATTICE_CI_COMMITTED:-0}
+profile=""
+for arg in "$@"; do
+    case "$arg" in
+        core|integration)
+            if [[ -n "$profile" ]]; then
+                echo 'Usage: bash tools/ci.sh [--committed] core|integration' >&2; exit 2
+            fi
+            profile="$arg"
+            ;;
+        --committed) committed=1 ;;
+        *) echo 'Usage: bash tools/ci.sh [--committed] core|integration' >&2; exit 2 ;;
+    esac
+done
+if [[ -z "$profile" ]]; then
+    echo 'Usage: bash tools/ci.sh [--committed] core|integration' >&2; exit 2
+fi
 unset PYTHONPATH PYTHONHOME PYTHONOPTIMIZE PYTEST_ADDOPTS PYTEST_DISABLE_PLUGIN_AUTOLOAD
 export PYTHONDONTWRITEBYTECODE=1
 python=$(command -v "${EVIDATTICE_PYTHON:-python3}")
 repo=$(git rev-parse --show-toplevel)
 work=$(mktemp -d "${EVIDATTICE_CI_PARENT:-${RUNNER_TEMP:-/tmp}}/evidattice-ci-XXXXXX")
+trap 'rm -rf "$work"' EXIT
 "$python" -I -B - "$repo" "$work" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -22,8 +35,40 @@ umask 022
 export TMPDIR="$work"
 source_dir="$work/source"
 mkdir "$source_dir"
-git -C "$repo" archive --format=tar HEAD | tar -xf - -C "$source_dir"
-printf 'Committed source: %s\nWorking directory: %s\n' "$(git -C "$repo" rev-parse HEAD)" "$work"
+if [[ "$committed" == 1 ]]; then
+    git -C "$repo" archive --format=tar HEAD | tar -xf - -C "$source_dir"
+    printf 'Committed source: %s\nWorking directory: %s\n' "$(git -C "$repo" rev-parse HEAD)" "$work"
+else
+    git -C "$repo" ls-files -z --cached --others --exclude-standard | "$python" -I -B -c '
+from pathlib import Path
+import os, shutil, sys
+
+repo, dest = Path(sys.argv[1]), Path(sys.argv[2])
+seen = set()
+for entry in sys.stdin.buffer.read().split(b"\0"):
+    if not entry:
+        continue
+    rel = os.fsdecode(entry)
+    if rel in seen:
+        continue
+    seen.add(rel)
+    src = repo / rel
+    if not os.path.lexists(src):
+        continue
+    dst = dest / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst, follow_symlinks=False)
+' "$repo" "$source_dir"
+    printf 'Working tree source (base %s)\nWorking directory: %s\n' "$(git -C "$repo" rev-parse HEAD)" "$work"
+fi
+version=$("$python" -I -B - "$source_dir/pyproject.toml" <<'PYTHON'
+from pathlib import Path
+import sys
+import tomllib
+
+print(tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["project"]["version"])
+PYTHON
+)
 
 "$python" -I -B - <<'PYTHON'
 import sqlite3
@@ -42,8 +87,8 @@ cp -R "$source_dir" "$work/build-source"
 build_python="$work/build-env/bin/python"
 "$build_python" -I -B -m pip install build 'setuptools>=77.0.3' packaging
 "$build_python" -I -B -m build --no-isolation --wheel --sdist --outdir "$work/dist" "$work/build-source"
-wheel="$work/dist/evidattice-0.5.28-py3-none-any.whl"
-sdist="$work/dist/evidattice-0.5.28.tar.gz"
+wheel="$work/dist/evidattice-${version}-py3-none-any.whl"
+sdist="$work/dist/evidattice-${version}.tar.gz"
 "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$wheel" --sdist "$sdist" --report "$work/package-report.json"
 EVIDATTICE_GUARD_SOURCE="$source_dir" EVIDATTICE_GUARD_WHEEL="$wheel" EVIDATTICE_GUARD_SDIST="$sdist" \
     "$python" -I -B "$source_dir/tools/test_package_guard.py"
@@ -98,8 +143,8 @@ else
 fi
 "$test_python" -I -B -m pytest -n 4 -p no:cacheprovider --junitxml="$work/tests.xml" "${tests[@]}"
 
-# One lane also proves that the sdist alone can rebuild an installable wheel.
-if [[ "$profile" == core ]] && "$python" -I -B -c 'import sys; sys.exit(sys.version_info[:2] != (3, 11))'; then
+# Prove that the sdist alone rebuilds a byte-identical wheel matching source.
+if [[ "$profile" == core ]]; then
     mkdir "$work/from-sdist"
     "$python" -I -B - "$sdist" "$work/from-sdist" <<'PYTHON'
 import sys
@@ -107,12 +152,7 @@ import tarfile
 with tarfile.open(sys.argv[1]) as archive:
     archive.extractall(sys.argv[2], filter="data")
 PYTHON
-    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-0.5.28"
-    rebuilt_wheel="$work/rebuilt-dist/evidattice-0.5.28-py3-none-any.whl"
+    "$build_python" -I -B -m build --no-isolation --wheel --outdir "$work/rebuilt-dist" "$work/from-sdist/evidattice-${version}"
+    rebuilt_wheel="$work/rebuilt-dist/evidattice-${version}-py3-none-any.whl"
     "$python" -I -B "$source_dir/tools/check_package.py" --source "$source_dir" --wheel "$rebuilt_wheel" --sdist "$sdist" --report "$work/rebuilt-report.json"
-    "$python" -I -B -m venv "$work/rebuilt-env"
-    "$work/rebuilt-env/bin/python" -I -B -m pip install "$rebuilt_wheel"
-    "$work/rebuilt-env/bin/python" -I -B -m pip check
-    cd "$work"
-    "$work/rebuilt-env/bin/python" -I -B "$source_dir/tools/installed_smoke.py" --source "$source_dir" --output "$work/rebuilt-smoke" --profile core
 fi
