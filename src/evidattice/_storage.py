@@ -14,6 +14,61 @@ from ._logging import emit
 
 
 _logger = logging.getLogger(__name__)
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_CANONICAL_TABLES = frozenset((
+    "runs", "artifacts", "turns", "events", "findings", "links", "operations",
+))
+_OVERWRITE_DELETE_ORDER = (
+    "links", "operations", "findings", "events", "turns", "artifacts", "runs",
+)
+
+
+def resolve_recording_path(destination):
+    """Resolve an existing directory or trailing-separator leaf to <dir>/evidattice.sqlite.
+
+    Explicit file paths are returned unchanged, preserving caller type and value.
+    """
+    try:
+        raw = os.fspath(destination)
+        path = Path(raw).absolute()
+    except (TypeError, ValueError) as error:
+        raise ValueError("path must name a new local recording") from error
+    separators = (os.sep,) if os.altsep is None else (os.sep, os.altsep)
+    if raw and ((not path.is_symlink() and path.is_dir()) or raw.endswith(separators)):
+        if path.is_symlink():
+            raise FileExistsError("The recording destination cannot be a symbolic link")
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path / "evidattice.sqlite"
+    return destination
+
+
+def _execute_ddl_statements(connection, sql_text):
+    """Execute each complete SQL statement inside the active transaction."""
+    buffer = []
+    for line in sql_text.splitlines(keepends=True):
+        buffer.append(line)
+        statement = "".join(buffer)
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            buffer.clear()
+    remainder = "".join(buffer).strip()
+    if remainder and any(line.strip() and not line.lstrip().startswith("--")
+                         for line in remainder.splitlines()):
+        raise sqlite3.ProgrammingError("Incomplete SQL statement in schema")
+
+
+def _is_canonical_v6(connection):
+    """Return True iff the open connection holds canonical 7-table schema 6."""
+    application_id = connection.execute("PRAGMA application_id").fetchone()[0]
+    user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if (application_id, user_version) != (0, 6):
+        return False
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    return tables == _CANONICAL_TABLES
 
 
 def read_schema(name):
@@ -167,7 +222,7 @@ def verify_portable(path, *, deadline, expected_header=None, expected_run_id=Non
                     return "unexpected_profile"
             if expected_run_id is None:
                 reader.execute("SELECT run_id, close_state FROM runs").fetchall()
-            elif reader.execute("SELECT run_id FROM runs LIMIT 2").fetchall() != [(expected_run_id,)]:
+            elif reader.execute("SELECT 1 FROM runs WHERE run_id = ?", (expected_run_id,)).fetchone() is None:
                 return "unexpected_run"
             reader.execute("SELECT name FROM sqlite_schema").fetchall()
         return "timeout" if verify_identity and time.monotonic() >= deadline else None
@@ -245,15 +300,69 @@ class Writer:
         except (OSError, sqlite3.Error):
             return "retained"
 
+    def _enable_wal(self, busy_timeout_ms):
+        self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        returned = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()[0].lower()
+        if returned != "wal":
+            raise sqlite3.OperationalError(f"Unable to enable WAL journal mode ({returned})")
+        self.connection.execute("PRAGMA synchronous = FULL")
+
     def _initialize(self):
-        self._reserve_path()
         rec = self.recorder
-        if self._owned_file_stat() is None:
-            raise OSError("The newly reserved recording was replaced")
-        self.connection = connect(rec._path, timeout=rec._limits["busy_timeout_ms"] / 1000)
-        self.connection.executescript(read_schema("schema.sql"))
-        self.connection.execute(f"PRAGMA busy_timeout={rec._limits['busy_timeout_ms']}")
+        path = rec._path
+        mode = rec._mode
+        busy_timeout_ms = rec._limits["busy_timeout_ms"]
+        timeout = busy_timeout_ms / 1000
+        create_new = mode == "exclusive" or not os.path.lexists(path)
+        if create_new:
+            try:
+                self._reserve_path()
+            except FileExistsError:
+                if mode == "exclusive" or not os.path.lexists(path):
+                    raise
+                create_new = False
+        if create_new:
+            if self._owned_file_stat() is None:
+                raise OSError("The newly reserved recording was replaced")
+            self.connection = connect(path, timeout=timeout)
+            self._enable_wal(busy_timeout_ms)
+            self.connection.execute("BEGIN IMMEDIATE")
+            _execute_ddl_statements(self.connection, read_schema("schema.sql"))
+            insert_row(self.connection, "runs", rec._initial_run())
+            self.connection.execute("COMMIT")
+            self._initial_run_committed = True
+            return
+
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise FileExistsError("The recording destination must be a regular file")
+        if any(os.path.islink(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise FileExistsError("The recording destination has a symbolic link SQLite sidecar")
+        if st.st_size < 100:
+            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+        with path.open("rb") as handle:
+            if handle.read(16) != _SQLITE_HEADER:
+                raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+        self.connection = connect(path, timeout=timeout)
+        self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        try:
+            canonical = _is_canonical_v6(self.connection)
+        except sqlite3.DatabaseError as error:
+            if _sqlite_reason(error) == "busy":
+                raise
+            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database") from error
+        if not canonical:
+            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+        self._enable_wal(busy_timeout_ms)
         self.connection.execute("BEGIN IMMEDIATE")
+        if not _is_canonical_v6(self.connection):
+            self.connection.execute("ROLLBACK")
+            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+        _execute_ddl_statements(self.connection, read_schema("schema.sql"))
+        if mode == "overwrite":
+            for table in _OVERWRITE_DELETE_ORDER:
+                self.connection.execute(f"DELETE FROM {table}")
         insert_row(self.connection, "runs", rec._initial_run())
         self.connection.execute("COMMIT")
         self._initial_run_committed = True
@@ -441,7 +550,8 @@ class Writer:
                                          busy_timeout_ms=rec._limits["busy_timeout_ms"])
             reason = self._close_connection() or reason
         if reason is None:
-            reason = verify_portable(rec._path, deadline=deadline)
+            reason = verify_portable(rec._path, deadline=deadline,
+                                     expected_header=(0, 6), expected_run_id=rec._run_id)
         rec._finalization_finished(reason)
 
 
@@ -467,5 +577,6 @@ def retry_finalization(recorder, deadline):
             except sqlite3.Error:
                 reason = "storage_error"
     if reason is None:
-        reason = verify_portable(recorder._path, deadline=deadline)
+        reason = verify_portable(recorder._path, deadline=deadline,
+                                 expected_header=(0, 6), expected_run_id=recorder._run_id)
     recorder._finalization_finished(reason)

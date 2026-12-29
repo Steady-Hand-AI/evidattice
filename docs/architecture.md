@@ -19,7 +19,7 @@ Python modules are under `src/evidattice/`.
 | Host facade | `easy.py` | `AgentRecorder`: conversations, attempts, bindings, replay keys. The host executes; the facade records. |
 | Public capture | `__init__.py`, `_recorder.py`, `_types.py`, `_config.py` | `Recorder`, scopes, receipts, admission, health, shutdown |
 | Capture preparation | `_capture.py`, `_artifacts.py`, `_values.py` | Validate and freeze JSON, build envelopes, comparison projections, retention and request manifests |
-| Writer | `_storage.py` | The single write connection, FIFO transactions, identities, finalization |
+| Writer | `_storage.py` | The single write connection, path resolution, FIFO transactions, identities, finalization |
 | Model adapters | `integrations/openai_chat.py`, `anyllm_ollama.py`, `_model_capture.py`, `_model_stream.py` | SDK translation, model call lifecycle, stream accumulation |
 | MCP adapters | `integrations/mcp_client.py`, `mcp_session.py`, `mcp_session_legacy.py`, `_mcp_capture.py`, `_mcp_native.py` | SDK translation, operation lifecycle |
 | Adapter guards | `integrations/_common.py` | Label and policy validation, single-use evidence objects, bounded losses |
@@ -30,7 +30,7 @@ Python modules are under `src/evidattice/`.
 | MCP server | `_mcp_inspect.py` | Read-only inspection tools over stdio |
 | Proxy | `_proxy.py` | Stdio bridge with a separate bounded observer |
 | CLI and snapshot | `cli.py`, `__main__.py`, `_snapshot.py` | Commands, directory selection, portable copy |
-| Helpers | `demo.py`, `_recording_path.py`, `_logging.py` | Synthetic recordings, fresh destination paths, contained logging |
+| Helpers | `demo.py`, `_logging.py` | Synthetic recordings, contained logging |
 | Schema | `src/evidattice/schema.sql` (packaged via `pyproject.toml` package-data) | Schema 6 definition |
 
 ## Storage

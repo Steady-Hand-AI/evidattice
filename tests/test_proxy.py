@@ -270,7 +270,7 @@ def test_existing_destination_is_preserved_while_native_child_runs(tmp_path):
 
 
 @pytest.mark.parametrize('existing', [False, True])
-def test_directory_recordings_are_fresh_and_announced_after_initialization(tmp_path, existing):
+def test_directory_recordings_append_and_announce_after_initialization(tmp_path, existing):
     directory = tmp_path / 'recordings with\ncontrols'
     if existing:
         directory.mkdir(mode=0o750)
@@ -287,11 +287,14 @@ def test_directory_recordings_are_fresh_and_announced_after_initialization(tmp_p
                      if line.startswith('mfr.proxy: recording_path: ')]
         assert len(announced) == 1
         path = Path(json.loads(announced[0]))
-        assert path.is_absolute() and path.parent == directory and path.suffix == '.sqlite'
-        assert len(operations(path)) == 1 and operations(path)[0]['status'] == 'ok'
+        assert path.is_absolute() and path == directory / 'evidattice.sqlite'
+        stored = operations(path)
+        assert len(stored) == index + 1 and all(row['status'] == 'ok' for row in stored)
         assert_portable(path)
         paths.append(path)
-    assert paths[0] != paths[1] and len(list(directory.iterdir())) == 2
+    assert paths[0] == paths[1] == directory / 'evidattice.sqlite'
+    assert list(directory.iterdir()) == [directory / 'evidattice.sqlite']
+    assert len(rows(paths[0], 'SELECT run_id FROM runs')) == 2
     assert directory.stat().st_mode & 0o777 == (0o750 if existing else 0o700)
 
 

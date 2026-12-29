@@ -188,6 +188,9 @@ def test_cleanup_retains_replaced_or_uncertain_files(tmp_path, monkeypatch, repl
         def executescript(self, script):
             raise sqlite3.OperationalError("controlled initialization failure")
 
+        def execute(self, *args):
+            raise sqlite3.OperationalError("controlled initialization failure")
+
         def close(self):
             self.inner.close()
             if replacement == "main":

@@ -45,7 +45,7 @@ Follow the [committed rows walkthrough](https://github.com/Steady-Hand-AI/evidat
 
 ## Record from your host
 
-Start with this setup to check where recordings go. Each start creates a fresh file. The context manager closes it on exit.
+Start with this setup to check where recordings go. Directory paths append runs into `evidattice.sqlite`. The context manager closes it on exit.
 
 ```python
 from evidattice.easy import AgentRecorder
@@ -54,7 +54,7 @@ with AgentRecorder("recordings/", strict=True) as rec:
     print(rec.path)
 ```
 
-Use `strict=True` during integration so wiring mistakes raise. It does not guarantee complete capture. Metadata capture omits bodies by default. An existing file raises `FileExistsError`.
+Use `strict=True` during integration so wiring mistakes raise. It does not guarantee complete capture. Metadata capture omits bodies by default. Verified Evidattice files append by default (`mode="exclusive"` raises `FileExistsError`; non-Evidattice files are refused).
 
 Follow [model calls and MCP tools](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#model-calls-and-mcp-tools) through the second model call. Appending a tool answer only updates local history. Submit that history to the model. Omitting submission can give FAIL.
 
@@ -71,7 +71,7 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 ```
 
 - Records the MCP boundary only (`tools/list`, `tools/call`). Check it with `evidattice check FILE --expect mcp`; it cannot pass `gate`, which needs model and host evidence.
-- The directory gives every launch a fresh file. If you reuse an explicit file, the proxy preserves it. With `--require-recording` it exits 1 before starting the child. Otherwise it forwards traffic without capture.
+- A directory appends launches into `evidattice.sqlite`, and reusing a verified Evidattice file appends to it. Non-Evidattice files are preserved untouched; with `--require-recording` a refused path exits 1 before starting the child, otherwise forwarding continues without capture.
 - `--capture content` retains bodies.
 - Needs POSIX pipes. Diagnostics go to stderr.
 

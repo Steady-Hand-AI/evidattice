@@ -1,5 +1,6 @@
 """Installed foundation checks: construction, turns, immutable receipts and scope."""
 from collections import UserDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import FrozenInstanceError, replace
 from importlib import metadata, resources
@@ -7,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import tomllib
 from types import MappingProxyType
 from typing import TypedDict
@@ -375,3 +377,224 @@ def test_nonstring_enum_inputs_reject_without_running_host_comparisons(tmp_path,
         check.equal(rec.health().writer_errors, 0, msg='Invalid producer metadata is not a storage failure')
     finally:
         rec.close()
+
+
+@pytest.mark.parametrize('bad_mode', [
+    'truncate',
+    '',
+    1,
+    None,
+    True,
+], ids=['unknown-value', 'empty-value', 'int-type', 'none-type', 'bool-type'])
+def test_invalid_mode_fails_before_file_creation(tmp_path, bad_mode):
+    path = tmp_path / 'bad-mode.sqlite'
+    with pytest.raises(ValueError):
+        Recorder(path, capture='content', coverage=COVERAGE, mode=bad_mode)
+    assert not path.exists()
+
+
+def test_multi_run_sequential_and_concurrent_append_and_exclusive(tmp_path):
+    path = tmp_path / 'multi.sqlite'
+    run_ids = []
+    for index in range(3):
+        rec = Recorder(path, capture='content', coverage=COVERAGE)
+        with rec.turn(f'seq-{index}') as turn:
+            assert turn.receipt.status == 'accepted'
+            assert rec.observe('cache.served', scope=turn.scope, facts={'owner': 'host'}).status == 'accepted'
+        closed = rec.close()
+        assert closed.writer_stopped and closed.portable and closed.run_close_state == 'clean'
+        run_ids.append(rec.capture_scope().run_id)
+    assert list(tmp_path.iterdir()) == [path]
+
+    # Two overlapping concurrent writers on the initialized DB.
+    first = Recorder(path, capture='content', coverage=COVERAGE, limits={'busy_timeout_ms': 100})
+    second = Recorder(path, capture='content', coverage=COVERAGE, limits={'busy_timeout_ms': 100})
+    try:
+        with first.turn('concurrent-1') as t1, second.turn('concurrent-2') as t2:
+            assert t1.receipt.status == 'accepted' and t2.receipt.status == 'accepted'
+            assert first.observe('cache.served', scope=t1.scope, facts={'owner': 'host'}).status == 'accepted'
+            assert second.observe('cache.served', scope=t2.scope, facts={'owner': 'host'}).status == 'accepted'
+        run_ids.extend((first.capture_scope().run_id, second.capture_scope().run_id))
+        first_close = first.close(timeout=2)
+        assert first_close.writer_stopped and first_close.run_close_state == 'clean'
+        assert not first_close.portable and first_close.reason == 'busy'
+        assert first.health().writer_errors == 0
+        # Remaining writer continues and transitions WAL -> DELETE on sole close.
+        assert second.observe('cache.served', scope=second.capture_scope(), facts={'owner': 'host'}).status == 'accepted'
+        second_close = second.close(timeout=2)
+        assert second_close.writer_stopped and second_close.portable and second_close.run_close_state == 'clean'
+        assert first.finalize(timeout=2).portable
+    finally:
+        first.close()
+        second.close()
+
+    # Two writers opening simultaneously on the initialized DB.
+    barrier = threading.Barrier(2)
+
+    def concurrent_worker(label):
+        barrier.wait(timeout=5)
+        rec = Recorder(path, capture='content', coverage=COVERAGE)
+        try:
+            with rec.turn(label) as turn:
+                assert turn.receipt.status == 'accepted'
+            rid = rec.capture_scope().run_id
+        finally:
+            closed = rec.close(timeout=5)
+        return rid, closed
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [future.result(timeout=10) for future in (
+            pool.submit(concurrent_worker, 'race-a'),
+            pool.submit(concurrent_worker, 'race-b'),
+        )]
+    run_ids.extend(rid for rid, _ in results)
+    assert all(closed.writer_stopped and closed.run_close_state == 'clean' for _, closed in results)
+    assert any(closed.portable for _, closed in results)
+    assert list(tmp_path.iterdir()) == [path]
+
+    before_exclusive = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(FileExistsError):
+        Recorder(path, capture='content', coverage=COVERAGE, mode='exclusive')
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_exclusive
+    assert list(tmp_path.iterdir()) == [path]
+
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+        assert db.execute('PRAGMA application_id').fetchone() == (0,)
+        assert db.execute('PRAGMA user_version').fetchone() == (6,)
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+        stored_runs = db.execute('SELECT run_id, close_state FROM runs').fetchall()
+        assert {row[0] for row in stored_runs} == set(run_ids)
+        assert len(stored_runs) == 7
+        assert all(row[1] == 'clean' for row in stored_runs)
+
+
+def test_in_place_overwrite_preserves_inode_and_refuses_locked_target(tmp_path):
+    path = tmp_path / 'overwrite.sqlite'
+    first = Recorder(path, capture='content', coverage=COVERAGE)
+    with first.turn('initial') as turn:
+        scope = turn.scope
+        req = first.observe('model.request', scope=scope, payload={'messages': []})
+        dec = first.observe('model.tool_call', scope=scope, payload={'arguments': {'x': 1}},
+                            facts={'name': 'lookup', 'model_call_id': req.model_call_id})
+        with first.dispatch(action='execute', name='lookup', arguments={'x': 1},
+                            decision_event_ids=[dec.event_id]) as disp:
+            started = first.start_operation(scope=disp.scope, client_id='c1', method='tools/call',
+                                            name='lookup', arguments={'x': 1}, link_basis='host_hook')
+            assert first.finish_operation(started.ticket, status='ok', result={'ok': True}).status == 'accepted'
+        assert first.observe('model.response', scope=scope, payload={'content': 'done'},
+                             facts={'model_call_id': req.model_call_id}).status == 'accepted'
+    first_run = first.capture_scope().run_id
+    assert first.close().portable
+    # Seed a finding row so overwrite clears every one of the 7 canonical tables.
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('PRAGMA foreign_keys = ON')
+        db.execute("""INSERT INTO findings
+            (finding_id, run_id, turn_id, analysis_id, checker, checker_version,
+             config_json, config_hash, metric, result, evidence_ids_json, created_at)
+            VALUES ('f1', ?, ?, 'a1', 'chk', '1', '{}', 'h1', 'm1', 'pass', '[]', 'now')""",
+            (first_run, turn.receipt.turn_id))
+        db.commit()
+    original_inode = (path.stat().st_dev, path.stat().st_ino)
+
+    # A locked DB must be refused without losing prior rows.
+    locker = sqlite3.connect(path, isolation_level=None)
+    try:
+        locker.execute('BEGIN EXCLUSIVE')
+        with pytest.raises(RecorderError):
+            Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite',
+                     limits={'busy_timeout_ms': 40})
+    finally:
+        locker.execute('ROLLBACK')
+        locker.close()
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT run_id FROM runs').fetchall() == [(first_run,)]
+
+    second = Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite')
+    with second.turn('replacement') as replacement_turn:
+        assert replacement_turn.receipt.status == 'accepted'
+    second_run = second.capture_scope().run_id
+    closed = second.close()
+    assert closed.writer_stopped and closed.portable and closed.run_close_state == 'clean'
+    assert (path.stat().st_dev, path.stat().st_ino) == original_inode
+    assert list(tmp_path.iterdir()) == [path]
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert db.execute('SELECT run_id FROM runs').fetchall() == [(second_run,)]
+        for table in ('links', 'operations', 'findings', 'events'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone() == (0,)
+        assert db.execute('SELECT count(*) FROM turns').fetchone() == (1,)
+
+
+def test_foreign_targets_refused_byte_identically_in_both_orders(tmp_path):
+    def sha256(target):
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+
+    def sidecars(target):
+        return [s for s in ('-wal', '-shm', '-journal') if Path(str(target) + s).exists()]
+
+    valid_seed = tmp_path / 'seed.sqlite'
+    seed = Recorder(valid_seed, capture='content', coverage=COVERAGE)
+    assert seed.close().portable
+
+    text_file = tmp_path / 'notes.sqlite'
+    text_file.write_bytes(b'ordinary text payload ' * 10)
+    empty_file = tmp_path / 'empty.sqlite'
+    empty_file.write_bytes(b'')
+    corrupt_file = tmp_path / 'corrupt.sqlite'
+    corrupt_file.write_bytes(b'SQLite format 3\x00' + b'\xff' * 120)
+    third_party = tmp_path / 'third_party.sqlite'
+    with closing(sqlite3.connect(third_party)) as db:
+        db.execute('CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)')
+        db.execute("INSERT INTO items VALUES (1, 'keep')")
+        db.commit()
+    schema7 = tmp_path / 'schema7.sqlite'
+    with closing(sqlite3.connect(schema7)) as db:
+        db.execute('PRAGMA application_id = 0x46524248')
+        db.execute('PRAGMA user_version = 7')
+        db.execute('CREATE TABLE runs(run_id TEXT PRIMARY KEY)')
+        db.commit()
+    symlink_to_valid = tmp_path / 'link_valid.sqlite'
+    symlink_to_valid.symlink_to(valid_seed)
+    dangling_symlink = tmp_path / 'link_dangling.sqlite'
+    dangling_symlink.symlink_to(tmp_path / 'nonexistent.sqlite')
+
+    regular_foreign = [text_file, empty_file, corrupt_file, third_party, schema7]
+    digests = {target: sha256(target) for target in [*regular_foreign, valid_seed]}
+
+    def assert_refused():
+        for target in (*regular_foreign, symlink_to_valid, dangling_symlink):
+            for mode in ('append', 'overwrite'):
+                with pytest.raises(FileExistsError):
+                    Recorder(target, capture='content', coverage=COVERAGE, mode=mode)
+                assert sidecars(target) == []
+        for target, expected in digests.items():
+            assert sha256(target) == expected
+            assert sidecars(target) == []
+        assert symlink_to_valid.is_symlink() and dangling_symlink.is_symlink()
+
+    # Order A: valid create -> append -> foreign refusal -> append.
+    db_a = tmp_path / 'order_a.sqlite'
+    for _ in range(2):
+        rec = Recorder(db_a, capture='content', coverage=COVERAGE)
+        assert rec.close().portable
+    assert_refused()
+    rec = Recorder(db_a, capture='content', coverage=COVERAGE)
+    assert rec.close().portable
+    with closing(sqlite3.connect(db_a.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM runs').fetchone() == (3,)
+
+    # Order B: foreign refusal -> valid create -> append -> overwrite -> foreign recheck.
+    assert_refused()
+    db_b = tmp_path / 'order_b.sqlite'
+    for _ in range(2):
+        rec = Recorder(db_b, capture='content', coverage=COVERAGE)
+        assert rec.close().portable
+    inode_b = (db_b.stat().st_dev, db_b.stat().st_ino)
+    rec = Recorder(db_b, capture='content', coverage=COVERAGE, mode='overwrite')
+    assert rec.close().portable
+    assert (db_b.stat().st_dev, db_b.stat().st_ino) == inode_b
+    with closing(sqlite3.connect(db_b.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM runs').fetchone() == (1,)
+    assert_refused()

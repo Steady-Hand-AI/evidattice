@@ -12,7 +12,7 @@ import threading
 import time
 
 from . import MISSING, Recorder
-from ._recording_path import recording_path
+from ._storage import resolve_recording_path
 
 
 CHUNK_BYTES = 16_384
@@ -279,7 +279,7 @@ class _Observer:
             try:
                 if not os.path.isabs(self.path):
                     self.diagnostics.note('relative_recording_path', 'Resolved against the current working directory.')
-                self.path = Path(recording_path(self.path)).absolute()
+                self.path = Path(resolve_recording_path(self.path)).absolute()
                 self.recorder = Recorder(self.path, capture=self.capture, coverage=_COVERAGE)
                 self.scope = self.recorder.capture_scope()
                 self.initialized = True
@@ -494,7 +494,7 @@ def main(arguments):
                "Try a child that exits immediately, then replace true with your server command.\n"
                "Example: evidattice proxy --record recordings/ --require-recording -- true",
     )
-    parser.add_argument("--record", metavar="FILE_OR_DIR", help="Create a fresh file; an existing directory or trailing / chooses a new file. Omit for forwarding only.")
+    parser.add_argument("--record", metavar="FILE_OR_DIR", help="Record to a file (appending to an existing Evidattice database); an existing directory or trailing / uses <dir>/evidattice.sqlite. Omit for forwarding only.")
     parser.add_argument("--require-recording", action="store_true", help="Require actual recording initialization before child startup; later capture loss still reports loss. Requires --record.")
     parser.add_argument("--capture", choices=("metadata", "content"), help="Recording retention; default metadata.")
     parser.add_argument("child", nargs=argparse.REMAINDER, help="Child command and arguments after --.")

@@ -190,7 +190,7 @@ def test_generation_restart_and_new_conversation_never_borrow(tmp_path):
 
 
 @pytest.mark.parametrize('existing', [False, True])
-def test_directory_generations_are_fresh_and_configuration_stays_inert(tmp_path, existing):
+def test_directory_generations_append_into_one_file_and_configuration_stays_inert(tmp_path, existing):
     directory = tmp_path / 'recordings with spaces'
     if existing:
         directory.mkdir(mode=0o750)
@@ -200,11 +200,11 @@ def test_directory_generations_are_fresh_and_configuration_stays_inert(tmp_path,
     if existing:
         assert list(directory.iterdir()) == []
     paths = []
-    for index in range(2):
+    for index in range(3):
         rec.start()
         path = Path(rec.path)
-        assert path.is_absolute() and path.parent == directory
-        assert path.suffix == '.sqlite' and path.is_file()
+        assert path.is_absolute() and path == directory / 'evidattice.sqlite'
+        assert path.is_file()
         conv = rec.conversation('generation')
         with conv.turn(str(index)):
             message, _ = selected(conv)
@@ -212,45 +212,52 @@ def test_directory_generations_are_fresh_and_configuration_stays_inert(tmp_path,
         rec.close()
         assert conv.binding_count == 0
         paths.append(path)
-    assert paths[0] != paths[1]
-    assert len(list(directory.iterdir())) == 2
-    assert rows(paths[0], 'runs')[0]['run_id'] != rows(paths[1], 'runs')[0]['run_id']
+    assert paths == [directory / 'evidattice.sqlite'] * 3
+    assert list(directory.iterdir()) == [directory / 'evidattice.sqlite']
+    recorded_runs = rows(paths[0], 'runs')
+    assert len(recorded_runs) == 3
+    assert len({run['run_id'] for run in recorded_runs}) == 3
+    assert all(run['close_state'] == 'clean' for run in recorded_runs)
     assert directory.stat().st_mode & 0o777 == (0o750 if existing else 0o700)
-    assert all(path.stat().st_mode & 0o777 == 0o600 for path in paths)
+    assert paths[0].stat().st_mode & 0o777 == 0o600
     replacement = tmp_path / 'explicit.sqlite'
     rec.start(replacement).close()
     assert Path(rec.path) == replacement
+    rec.start().close()
+    assert len(rows(replacement, 'runs')) == 2
     with pytest.raises(FileExistsError):
-        rec.start()
+        AgentRecorder(replacement, mode='exclusive').start()
     rec.start(None).close()
-    assert rec.path is None and len(list(directory.iterdir())) == 2
+    assert rec.path is None and list(directory.iterdir()) == [directory / 'evidattice.sqlite']
 
 
 @pytest.mark.parametrize('alternate', [False, True], ids=['native', 'alternate-policy'])
 def test_missing_directory_leaf_recognizes_supported_separators(tmp_path, monkeypatch, alternate):
-    from evidattice import _recording_path as paths
+    from evidattice import _storage
 
     separator = os.sep
-    if alternate:
-        # Isolate suffix policy only; this is not a native Windows filesystem test.
-        monkeypatch.setattr(paths, 'os', SimpleNamespace(
-            sep='\\', altsep='/', fspath=os.fspath, getpid=os.getpid))
-        separator = '/'
     directory = tmp_path / 'missing leaf'
-    requested = str(directory) + separator
-    selected = paths.recording_path(requested)
-    assert isinstance(selected, Path) and selected.is_absolute()
-    assert selected.parent == directory and selected.suffix == '.sqlite'
-    assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
-    assert not selected.exists() and list(directory.iterdir()) == []
-    following = paths.recording_path(requested)
-    assert following != selected and following.parent == directory and not following.exists()
+    with monkeypatch.context() as patch:
+        if alternate:
+            # Isolate suffix policy only; this is not a native Windows filesystem test.
+            patch.setattr(_storage, 'os', SimpleNamespace(
+                sep='\\', altsep='/', fspath=os.fspath, getpid=os.getpid))
+            separator = '/'
+        requested = str(directory) + separator
+        selected_path = _storage.resolve_recording_path(requested)
+        assert isinstance(selected_path, Path) and selected_path.is_absolute()
+        assert selected_path == directory / 'evidattice.sqlite'
+        assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
+        assert not selected_path.exists() and list(directory.iterdir()) == []
+        following = _storage.resolve_recording_path(requested)
+        assert following == selected_path == directory / 'evidattice.sqlite'
+        assert not following.exists()
     # The path helper has reserved nothing; only the actual writer creates the DB.
-    with AgentRecorder(selected) as rec:
-        assert rec.path is selected and selected.is_file()
-    assert selected.stat().st_mode & 0o777 == 0o600
-    assert rows(selected, 'runs')[0]['close_state'] == 'clean'
-    assert list(directory.iterdir()) == [selected]
+    with AgentRecorder(selected_path) as rec:
+        assert rec.path is selected_path and selected_path.is_file()
+    assert selected_path.stat().st_mode & 0o777 == 0o600
+    assert rows(selected_path, 'runs')[0]['close_state'] == 'clean'
+    assert list(directory.iterdir()) == [selected_path]
 
 
 def test_directory_disabled_and_missing_ancestors_do_not_create_paths(tmp_path):
@@ -272,12 +279,30 @@ def test_explicit_relative_destination_preserves_caller_value_and_type(tmp_path,
     rec.start()
     assert rec.path is destination and Path(destination).is_file()
     rec.close()
+    rec.start()
+    assert rec.path is destination and len(rows(Path(destination), 'runs')) == 2
+    rec.close()
     with pytest.raises(FileExistsError):
-        rec.start()
+        AgentRecorder(destination, mode='exclusive').start()
     assert rec.path is destination
     replacement = 'replacement.sqlite'
     rec.start(replacement).close()
     assert rec.path is replacement and Path(replacement).is_file()
+
+
+def test_symlink_directory_and_invalid_mode_are_refused(tmp_path):
+    real_dir = tmp_path / 'real'
+    real_dir.mkdir()
+    link_dir = tmp_path / 'link'
+    link_dir.symlink_to(real_dir)
+    for target in (link_dir, str(link_dir) + '/'):
+        with pytest.raises(FileExistsError):
+            AgentRecorder(target).start()
+    assert list(real_dir.iterdir()) == []
+    for bad_mode in ('invalid', 1, None, True):
+        with pytest.raises(ValueError):
+            AgentRecorder(tmp_path / 'never.sqlite', mode=bad_mode)
+    assert not (tmp_path / 'never.sqlite').exists()
 
 
 @pytest.mark.parametrize('destination', [17, b'bytes.sqlite'])

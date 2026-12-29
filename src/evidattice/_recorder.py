@@ -187,8 +187,12 @@ class Recorder:
     """
     def __init__(self, path: str | os.PathLike[str], *, capture: _CaptureMode,
                  coverage: _CoverageInput, comparisons: bool = True,
-                 environment: _JSONValue = None, limits: Mapping[str, int] | None = None) -> None:
+                 environment: _JSONValue = None, limits: Mapping[str, int] | None = None,
+                 mode: Literal["append", "exclusive", "overwrite"] = "append") -> None:
         self._creator_pid = os.getpid()
+        if type(mode) is not str or mode not in ("append", "exclusive", "overwrite"):
+            raise ValueError("mode must be append, exclusive or overwrite")
+        self._mode = mode
         self._coverage, self._environment, self._limits = constructor_config(
             capture, coverage, comparisons, environment, limits)
         try:

@@ -113,6 +113,7 @@ class AgentRecorder:
         limits: Mapping[str, int] | None = None,
         environment: object = None,
         retention_policy: _RetentionPolicy | None = None,
+        mode: Literal["append", "exclusive", "overwrite"] = "append",
     ) -> None: ...
     @property
     def diagnostics(self) -> tuple[_Diagnostic, ...]: ...

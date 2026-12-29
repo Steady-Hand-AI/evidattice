@@ -5,7 +5,7 @@ The core, SDK-free recording API (schema 6). Most hosts should use [`AgentRecord
 ```text
 from evidattice import Recorder, RecorderError, MISSING
 
-Recorder(path, *, capture, coverage, comparisons=True, environment=None, limits=None)
+Recorder(path, *, capture, coverage, comparisons=True, environment=None, limits=None, mode="append")
 rec.turn(prompt, *, conversation_id=None, conditions=None,
          dataset_item_id=None, repeat_index=None)
 rec.dispatch(*, action, name, arguments, decision_event_ids=(), complete=True)
@@ -33,7 +33,7 @@ rec.finalize(timeout=5.0) -> CloseResult
   ```
 
   All three keys in `producers` are required. `null` declares a boundary unavailable; captures for it are rejected. `model_complete` defaults to `false` and cannot be `true` without a model producer.
-- **`path`.** A new file in an existing directory. An existing file, or a `-wal`, `-shm` or `-journal` sibling, raises `FileExistsError`. Nothing is overwritten, resumed or migrated. Configuration errors raise `ValueError`; storage failure raises `RecorderError`.
+- **`path` and `mode`.** A local `.sqlite` file in an existing directory. `mode="append"` (default) appends to an existing verified Evidattice schema 6 database; `mode="exclusive"` raises `FileExistsError` if the file or a sidecar exists; `mode="overwrite"` resets a verified Evidattice database in place. Non-Evidattice, 0-byte, corrupt, or symlink files are always refused untouched with `FileExistsError`. Configuration errors raise `ValueError`; storage failure raises `RecorderError`.
 - **Processes.** One recorder per process, each with its own path, created inside the worker. A recorder inherited through fork refuses every call with `wrong_process`.
 
 ### Typed metadata

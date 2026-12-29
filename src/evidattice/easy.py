@@ -13,7 +13,7 @@ import weakref
 
 from . import MISSING, Recorder
 from ._logging import emit
-from ._recording_path import recording_path
+from ._storage import resolve_recording_path
 from .integrations._common import (EvidenceBase, copy_json, policy_retention,
                                    validate_label, validate_retention_policy)
 
@@ -63,14 +63,19 @@ def _cleanup(context, variable, token, owner, exc):
 class AgentRecorder:
     """Configure a recording destination and start it in the host worker.
 
-    Use an explicit file or a directory that gets a new file on every start.
-    ``None`` disables recording. Set ``all_model_calls_recorded`` only when the
-    host captures every call. A ``with`` block starts and closes the recorder.
+    Use an explicit file or a directory (resolved to ``<dir>/evidattice.sqlite``).
+    ``None`` disables recording. Existing verified Evidattice databases append by
+    default (``mode="append"``); ``mode="exclusive"`` refuses existing files and
+    ``mode="overwrite"`` resets a verified database in place. Set
+    ``all_model_calls_recorded`` only when the host captures every call. A
+    ``with`` block starts and closes the recorder.
     """
     def __init__(self, path=None, *, capture="metadata", comparisons=True,
                  all_model_calls_recorded=False, strict=False, binding_limit=1024,
                  prepared_byte_limit=1048576, key_byte_limit=256, limits=None,
-                 environment=None, retention_policy=None):
+                 environment=None, retention_policy=None, mode="append"):
+        if type(mode) is not str or mode not in ("append", "exclusive", "overwrite"):
+            raise ValueError("mode must be append, exclusive or overwrite")
         for name, value in (("strict", strict),
                             ("all_model_calls_recorded", all_model_calls_recorded)):
             if type(value) is not bool:
@@ -86,7 +91,7 @@ class AgentRecorder:
         self.binding_limit, self.prepared_byte_limit = binding_limit, prepared_byte_limit
         self.key_byte_limit = key_byte_limit
         self._options = dict(capture=capture, comparisons=comparisons, limits=limits,
-                             environment=environment,
+                             environment=environment, mode=mode,
                              coverage={"producers": {"host": "easy.host", "model": "easy.model",
                                                      "mcp": "easy.mcp"},
                                        "model_complete": all_model_calls_recorded})
@@ -118,12 +123,12 @@ class AgentRecorder:
         return self._started and os.getpid() == self._pid
 
     def start(self, path=MISSING):
-        """Start explicitly; directory destinations get a fresh file each time.
+        """Start explicitly; directory destinations resolve to ``<dir>/evidattice.sqlite``.
 
         ``path`` preserves explicit file values; directory mode exposes the
-        successfully initialized generation's absolute file.
+        resolved absolute ``evidattice.sqlite`` file.
         An explicit replacement destination (including disabled ``None``) is kept
-        for later starts; closing never replaces it with a generated filename.
+        for later starts.
         """
         if self._started:
             self._note("already_started", "Close the recorder before starting another run.", misuse=True)
@@ -132,7 +137,7 @@ class AgentRecorder:
             self._destination = path
         self._pid = os.getpid()
         self._generation += 1
-        destination = None if self._destination is None else recording_path(self._destination)
+        destination = None if self._destination is None else resolve_recording_path(self._destination)
         recorder = None if destination is None else Recorder(destination, **self._options)
         self._recorder, self.path = recorder, destination
         self._started = True

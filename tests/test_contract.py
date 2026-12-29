@@ -129,6 +129,7 @@ class TestContract:
     def database(self):
         self.db = sqlite3.connect(':memory:')
         self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA foreign_keys = ON')
         self.db.executescript((ROOT / 'src/evidattice/schema.sql').read_text())
         self.sequence = 0
         self.insert('runs', run_id='r', started_at='2026-10-20T00:00:00Z',

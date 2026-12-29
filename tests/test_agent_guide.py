@@ -112,9 +112,20 @@ def check_records_every_launch(tokens, root, label):
     vector, documented = proxy_vector(tokens, root)
     runs = launch_twice(vector, root)
     check.equal([run.returncode for run in runs], [0, 0], msg=f"{label}: both launches run the child normally.")
-    check.equal(len(recordings_under(root)), 2,
-                msg=f"{label}: a host runs the same command on every start, so two launches must leave "
-                    f"two recordings (documented destination: {documented}).")
+    recordings = recordings_under(root)
+    check.equal(len(recordings), 1,
+                msg=f"{label}: two directory launches must append into one recording file "
+                    f"(documented destination: {documented}).")
+    if recordings:
+        recording = recordings[0]
+        check.equal(recording.name, "evidattice.sqlite",
+                    msg=f"{label}: directory launches must resolve to evidattice.sqlite.")
+        check.is_false(any(Path(str(recording) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")),
+                       msg=f"{label}: closed multi-run recording must leave no SQLite sidecars.")
+        with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            states = db.execute("SELECT close_state FROM runs").fetchall()
+        check.equal(states, [("clean",), ("clean",)],
+                    msg=f"{label}: two launches must record two clean runs.")
     check.is_false(any("recording_unavailable" in run.stderr for run in runs),
                    msg=f"{label}: no launch may silently lose recording.")
 
@@ -380,11 +391,13 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
     for _ in range(2):
         run_guide_block(tmp_path, f"python -IB - <<'PY'\n{setup}\nPY")
     recordings = recordings_under(tmp_path / "recordings")
-    assert len(recordings) == 2
-    for path in recordings:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (6,)
-            assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+    assert len(recordings) == 1
+    path = recordings[0]
+    assert path.name == "evidattice.sqlite"
+    assert not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]
 
 
 def test_readme_routes_schema_seven_to_closed_file_queries_before_the_demo():

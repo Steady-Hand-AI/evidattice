@@ -1,11 +1,7 @@
 -- Lean reference schema, version 6. Seven tables; no running recorder is included.
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL;
-PRAGMA busy_timeout = 1000;
 
 
-CREATE TABLE runs (
+CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY NOT NULL,
   started_at TEXT NOT NULL,
   ended_at TEXT,
@@ -18,7 +14,7 @@ CREATE TABLE runs (
     CHECK (close_state IN ('open','clean','incomplete'))
 );
 
-CREATE TABLE artifacts (
+CREATE TABLE IF NOT EXISTS artifacts (
   artifact_id TEXT PRIMARY KEY NOT NULL,
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   media_type TEXT NOT NULL,
@@ -38,7 +34,7 @@ CREATE TABLE artifacts (
           AND omitted_reason IS NULL))
 );
 
-CREATE TABLE turns (
+CREATE TABLE IF NOT EXISTS turns (
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   turn_id TEXT NOT NULL,
   conversation_id TEXT,
@@ -57,7 +53,7 @@ CREATE TABLE turns (
   FOREIGN KEY (run_id, prompt_ref) REFERENCES artifacts(run_id, artifact_id)
 );
 
-CREATE TABLE events (
+CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY NOT NULL,
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   turn_id TEXT,
@@ -87,7 +83,7 @@ CREATE TABLE events (
   FOREIGN KEY (run_id, catalog_ref) REFERENCES artifacts(run_id, artifact_id)
 );
 
-CREATE TABLE findings (
+CREATE TABLE IF NOT EXISTS findings (
   finding_id TEXT PRIMARY KEY NOT NULL,
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   turn_id TEXT,
@@ -108,21 +104,21 @@ CREATE TABLE findings (
   FOREIGN KEY (run_id, turn_id) REFERENCES turns(run_id, turn_id)
 );
 
-CREATE INDEX events_turn ON events(run_id, turn_id, sequence);
-CREATE INDEX events_operation ON events(run_id, operation_id, kind);
-CREATE INDEX events_decision ON events(run_id, decision_id, kind);
-CREATE INDEX events_kind ON events(kind, run_id);
-CREATE INDEX turns_condition ON turns(condition_key, dataset_item_id);
-CREATE INDEX findings_analysis ON findings(analysis_id, metric, result);
-CREATE UNIQUE INDEX findings_turn_unique ON findings(
+CREATE INDEX IF NOT EXISTS events_turn ON events(run_id, turn_id, sequence);
+CREATE INDEX IF NOT EXISTS events_operation ON events(run_id, operation_id, kind);
+CREATE INDEX IF NOT EXISTS events_decision ON events(run_id, decision_id, kind);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind, run_id);
+CREATE INDEX IF NOT EXISTS turns_condition ON turns(condition_key, dataset_item_id);
+CREATE INDEX IF NOT EXISTS findings_analysis ON findings(analysis_id, metric, result);
+CREATE UNIQUE INDEX IF NOT EXISTS findings_turn_unique ON findings(
   run_id, turn_id, analysis_id, checker, checker_version, config_hash, metric
 ) WHERE target_event_id IS NULL;
 
 -- Commit links with their witness event. Source/target IDs may be symbolic.
 -- Adapters validate known event shapes once when capturing them.
-CREATE UNIQUE INDEX events_run_event ON events(run_id, event_id);
+CREATE UNIQUE INDEX IF NOT EXISTS events_run_event ON events(run_id, event_id);
 
-CREATE TABLE links (
+CREATE TABLE IF NOT EXISTS links (
     link_id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     witness_event_id TEXT NOT NULL,
@@ -142,12 +138,12 @@ CREATE TABLE links (
     FOREIGN KEY (run_id, witness_event_id) REFERENCES events(run_id, event_id)
 );
 
-CREATE INDEX links_by_source ON links(run_id, source_event_id);
-CREATE INDEX links_by_target ON links(run_id, target_event_id);
-CREATE INDEX links_by_witness ON links(run_id, witness_event_id);
+CREATE INDEX IF NOT EXISTS links_by_source ON links(run_id, source_event_id);
+CREATE INDEX IF NOT EXISTS links_by_target ON links(run_id, target_event_id);
+CREATE INDEX IF NOT EXISTS links_by_witness ON links(run_id, witness_event_id);
 -- Exact message-handle lookup for repeated history; avoid a run-wide link scan
 -- for every member in the request array.
-CREATE INDEX links_by_message ON links(run_id, json_extract(details_json, '$.message_artifact_id'))
+CREATE INDEX IF NOT EXISTS links_by_message ON links(run_id, json_extract(details_json, '$.message_artifact_id'))
 WHERE relation='answers' AND json_extract(details_json, '$.binding_format')='message_binding/2';
 
 
@@ -156,7 +152,7 @@ WHERE relation='answers' AND json_extract(details_json, '$.binding_format')='mes
 -- Start event + running row commit together. Completion event + UPDATE commit together.
 -- The writer uses UPDATE ... WHERE status='running', requires rowcount=1, and
 -- rolls back the whole completion bundle otherwise; readers do not repair lifecycles.
-CREATE TABLE operations (
+CREATE TABLE IF NOT EXISTS operations (
   run_id TEXT NOT NULL REFERENCES runs(run_id),
   operation_id TEXT NOT NULL,
   turn_id TEXT,
@@ -194,19 +190,19 @@ CREATE TABLE operations (
       OR (link_basis='propagated' AND decision_id IS NOT NULL
           AND dispatch_event_id IS NULL))
 );
-CREATE INDEX operations_turn ON operations(run_id, turn_id);
-CREATE INDEX operations_decision ON operations(run_id, decision_id);
-CREATE INDEX operations_dispatch ON operations(run_id, dispatch_event_id);
+CREATE INDEX IF NOT EXISTS operations_turn ON operations(run_id, turn_id);
+CREATE INDEX IF NOT EXISTS operations_decision ON operations(run_id, decision_id);
+CREATE INDEX IF NOT EXISTS operations_dispatch ON operations(run_id, dispatch_event_id);
 
 -- Producer IDs identify the recorder's emitting group, not one client instance.
-CREATE VIEW observed_events AS
+CREATE VIEW IF NOT EXISTS observed_events AS
 SELECT e.* FROM events e JOIN runs r ON r.run_id=e.run_id
 WHERE e.provenance='observed' AND e.event_version=1
   AND e.source_id=json_extract(r.coverage_json, '$.producers.' || e.boundary);
 
 -- Ordered membership belongs to each actual request, even when retained message
 -- bytes and answer bindings are shared. LEFT JOIN keeps missing parts visible.
-CREATE VIEW request_members AS
+CREATE VIEW IF NOT EXISTS request_members AS
 SELECT e.run_id, e.event_id AS request_event_id, e.turn_id, e.model_call_id,
        e.sequence AS request_sequence, e.payload_ref AS manifest_ref,
        CAST(m.key AS INTEGER) AS message_index,
@@ -227,7 +223,7 @@ WHERE e.kind='model.request' AND a.representation='request_refs/2'
 -- Message handles include explicit binding facts and retention identity. This
 -- is reuse of those facts, not provenance inferred from equal message content.
 -- Later bindings cannot retroactively attribute earlier request occurrences.
-CREATE VIEW answer_occurrences AS
+CREATE VIEW IF NOT EXISTS answer_occurrences AS
 SELECT m.run_id, m.request_event_id, m.turn_id, m.model_call_id, m.request_sequence,
        m.message_index, m.message_artifact_id,
        l.link_id,

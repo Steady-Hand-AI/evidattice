@@ -92,8 +92,10 @@ def test_writer_initialization_use_finalization_and_close_stay_on_owner_thread(t
         writers = [record for record in connections if not record["readonly"]]
         assert len(writers) == 1, "One recorder must have exactly one initial write-connection owner."
         check.is_not(writers[0]["owner"], caller, msg="The constructor's caller must not initialize or borrow the writer's connection.")
-        check.is_true(any(name == "executescript" for name, _ in writers[0]["uses"]),
+        check.is_true(any(name == "execute" for name, _ in writers[0]["uses"]),
                       msg="Schema initialization belongs to the same tracked writer connection as persistence.")
+        check.is_false(any(name == "executescript" for name, _ in writers[0]["uses"]),
+                       msg="Schema initialization must execute inside BEGIN IMMEDIATE, never via executescript.")
         check.is_true(all(record["closed"] for record in connections),
                       msg="Portable close requires explicit closure of writer and verification-reader connections.")
         check.is_true(all(owner is record["owner"] for record in connections for _, owner in record["uses"]),

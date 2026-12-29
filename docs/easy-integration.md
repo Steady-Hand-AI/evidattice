@@ -29,7 +29,7 @@ finally:
     closed = rec.close()            # async hosts: await rec.aclose()
 ```
 
-- **Destination.** An existing directory or a path ending in `/` picks a fresh `.sqlite` file at `start()` and exposes it as `rec.path`. An explicit file needs an existing parent and a new name; a collision raises `FileExistsError`.
+- **Destination.** An existing directory or a path ending in `/` resolves to `<dir>/evidattice.sqlite` at `start()` and exposes it as `rec.path`. Existing verified Evidattice recordings append by default (`mode="append"`); use `mode="exclusive"` to raise `FileExistsError` on collision or `mode="overwrite"` to reset a verified recording in place. Non-Evidattice files and symlinks are always refused untouched with `FileExistsError`.
 - **Capture.** The default `capture="metadata"` omits bodies. Use `capture="content"` to retain them.
 - **Model coverage.** By default the recorder leaves coverage unknown. Set `all_model_calls_recorded=True` only if your host captures every model call, including retries. For an otherwise complete, faithful MCP exchange, the default gate gives UNKNOWN without this declaration and PASS with it. Strict mode checks wiring independently.
 - **Close result.** Check `closed.writer_stopped`, `closed.portable`, `closed.run_close_state` and `closed.reason`. A portable file is not proof of complete capture. Disabled recording returns `None`.

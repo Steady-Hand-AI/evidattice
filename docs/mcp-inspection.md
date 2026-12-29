@@ -48,8 +48,8 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 }
 ```
 
-- Keep the trailing `/` for a fresh recording file on each host launch.
-- Reusing an explicit file with `--require-recording` makes the proxy exit 1 before the child starts. Without that flag the proxy starts the child and forwards traffic without capture. Both modes preserve the existing file.
+- Keep the trailing `/` to store launches in `recordings/evidattice.sqlite`, appending a new run on each host start.
+- Reusing a verified Evidattice file appends to it; non-Evidattice files or symlinks are preserved untouched (exiting 1 with `--require-recording`, or forwarding without capture otherwise).
 - The proxy records MCP metadata by default. Add `--capture content` to retain arguments and results. Run `evidattice check FILE --expect mcp` to check a proxy recording. It lacks the boundaries required for a passing `gate`.
 - The proxy needs POSIX pipes. Its recordings hold operations, displayed by `evidattice turns FILE --text`. See [proxy behavior and troubleshooting](proxy.md) for more.
 
