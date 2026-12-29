@@ -220,13 +220,13 @@ Expect `subtotal: 5`, one clean run and one turn with `capture="complete"`.
 
 ## Read a failing verdict
 
-The bundled demo includes a mutated answer that fails the gate.
+The demo includes a failing mutated run in `evidattice-demo.sqlite`.
 
 ```sh
 demo_parent=$(mktemp -d)
 evidattice demo --output-dir "$demo_parent"   # exit 0
-DEMO=$(dirname "$demo_parent"/evidattice-demo-*/mutated.sqlite)
-evidattice gate "$DEMO/mutated.sqlite" --text   # exit 2
+DEMO="$demo_parent/evidattice-demo.sqlite"
+evidattice gate "$DEMO" --run "$MUTATED" --text   # exit 2
 ```
 
 ```text

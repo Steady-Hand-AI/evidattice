@@ -16,14 +16,14 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 
 | Option | Effect |
 |---|---|
-| `--record DIR/` | An existing directory, or a path ending in `/`, gets a new `.sqlite` file per launch. A missing last directory is created if its parent exists. |
-| `--record FILE` | Choose a fresh filename in an existing directory. Reusing a file reports `recording_unavailable` on stderr and preserves the file. |
+| `--record DIR/` | An existing directory, or a path ending in `/`, resolves to `<dir>/evidattice.sqlite` and appends a new run on each launch. A missing last directory is created if its parent exists. |
+| `--record FILE` | Creates a new Evidattice schema 6 recording or appends a new run to an existing verified one. Non-Evidattice files, symlinks, and orphan SQLite sidecars are preserved untouched and report `recording_unavailable` on stderr. |
 | no `--record` | Forward only. |
 | `--capture metadata` | Default. Bodies are omitted. Names and IDs can still be sensitive. |
 | `--capture content` | Retains tool arguments and results. |
-| `--require-recording` | Requires `--record`. Wait for the recorder to initialize. On failure, including reuse of an explicit file, exit 1 without starting the child. Later capture loss is still only reported. |
+| `--require-recording` | Requires `--record`. Wait for the recorder to initialize. On failure (for example, a non-Evidattice file, symlink, or orphan sidecar), exit 1 without starting the child. Later capture loss is still only reported. |
 
-Without `--require-recording`, reusing an explicit file starts the child and forwards traffic without capture. A successful start prints the new recording path on stderr after the recorder initializes.
+Without `--require-recording`, an unavailable or non-Evidattice destination starts the child and forwards traffic without capture. A successful start prints the recording path on stderr after the recorder initializes.
 
 ## What is recorded
 
@@ -69,7 +69,7 @@ After EOF, interruption or child exit, the proxy waits up to 2 s for the child, 
 
 | Symptom | Meaning and action |
 |---|---|
-| `recording_unavailable` at startup | Required capture blocks child startup. Optional capture allows forwarding. Use a directory destination or a fresh file. |
+| `recording_unavailable` at startup | Required capture blocks child startup. Optional capture allows forwarding. Use a directory destination, a fresh file, or an existing verified Evidattice schema 6 file without orphan sidecars. |
 | Writer or capacity failure after startup | Forwarding continues. Lost observations cannot be recovered. |
 | Observer limit or ambiguous correlation on stderr | Evidence is incomplete from that point. Nothing is retried or invented. |
 | Broken pipe or child failure | A transport problem; the proxy does not repair it. Read the child's status and stderr. |

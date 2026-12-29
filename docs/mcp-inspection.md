@@ -4,7 +4,7 @@
 
 ## Configure a host
 
-In a POSIX shell with GIL-enabled CPython 3.11+, install the `mcp` extra and create the demo recordings.
+In a POSIX shell with GIL-enabled CPython 3.11+, install the `mcp` extra and create the demo recording.
 
 ```sh
 env_dir=$(mktemp -d)
@@ -15,20 +15,20 @@ command -v evidattice
 evidattice demo
 ```
 
-For a host that reads `mcpServers`, replace `command` with the absolute path printed by `command -v evidattice`. This works even when the host runs outside the activated shell. Replace the second argument with the absolute path to `faithful.sqlite` in the demo’s printed directory. It is a closed schema 6 file.
+For a host that reads `mcpServers`, replace `command` with the absolute path printed by `command -v evidattice`. This works even when the host runs outside the activated shell. Replace the second argument with the absolute path to `evidattice-demo.sqlite` printed by `evidattice demo`. It is a closed schema 6 file.
 
 ```json
 {
   "mcpServers": {
     "evidattice-inspection": {
       "command": "/absolute/path/to/bin/evidattice",
-      "args": ["mcp", "/absolute/path/to/faithful.sqlite"]
+      "args": ["mcp", "/absolute/path/to/evidattice-demo.sqlite"]
     }
   }
 }
 ```
 
-Start the inspector from your host. Call `gate` with `{}`. Parse the JSON in the returned text block and read `data.status`. Expect `pass` for `faithful.sqlite`.
+Start the inspector from your host. Call `gate` with `{}`. Parse the JSON in the returned text block and read `data.status`. Expect `pass` for the default latest (`faithful`) run in `evidattice-demo.sqlite`.
 
 The inspector refuses directories and schema 7 recordings at startup (exit 3). It serves metadata by default. Append `--allow-content` to `args` only to enable explicit `read_payload` calls.
 

@@ -3,11 +3,14 @@
 Every command runs in a child of this interpreter against the packaged
 synthetic demo, and only public output is asserted.
 """
+from contextlib import closing
 import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 
@@ -41,9 +44,14 @@ def demo(tmp_path_factory):
     assert origin.stdout.strip() == evidattice.__file__, "Child commands must load the same installed package."
     made = cli(["--output-dir", parent], parent, module="evidattice.demo")
     assert made.returncode == 0, made.stderr
-    folders = sorted(parent.glob("evidattice-demo-*"))
-    assert len(folders) == 1
-    return folders[0]
+    recording = parent / "evidattice-demo.sqlite"
+    assert recording.is_file()
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        runs_by_case = dict(db.execute(
+            "SELECT json_extract(environment_json, '$.demo_case'), run_id FROM runs"
+        ).fetchall())
+    assert set(runs_by_case) == {"faithful", "mutated", "incomplete", "mixed"}
+    return recording, runs_by_case
 
 
 def usage_error(arguments, cwd):
@@ -86,7 +94,7 @@ def undocumented(help_text):
 
 def test_usage_errors_name_the_argument_and_do_not_echo_values(demo, tmp_path):
     """A wrong command line says which argument to fix."""
-    recording = demo / "mutated.sqlite"
+    recording, _ = demo
     message = usage_error(["turns"], tmp_path)
     check.is_true("database" in message, msg="A missing recording argument is named.")
 
@@ -165,7 +173,7 @@ def run_mcp_example(arguments, cwd):
 
 def test_every_help_example_runs_as_written(demo, tmp_path):
     """Each example works with real inputs, including both stdio commands."""
-    recording = demo / "faithful.sqlite"
+    recording, _ = demo
     overview = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]
     call = overview["calls"][0]
     detail = json.loads(cli(["explain", recording, "--last", "--model-call", call["model_call_id"]],
@@ -196,7 +204,12 @@ def test_every_help_example_runs_as_written(demo, tmp_path):
             if command == "schema":
                 assert json.loads(result.stdout)["operation"] == "schema"
             elif command == "demo":
-                assert len(list(tmp_path.glob("evidattice-demo-*/*.sqlite"))) == 4
+                demo_file = tmp_path / "evidattice-demo.sqlite"
+                assert demo_file.is_file()
+                assert not any(Path(str(demo_file) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+                assert not list(tmp_path.glob("evidattice-demo-*"))
+                with closing(sqlite3.connect(demo_file.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    assert db.execute("SELECT count(*) FROM runs").fetchone() == (4,)
 
 
 def test_proxy_forwards_stdout_and_child_status(tmp_path):
@@ -206,10 +219,11 @@ def test_proxy_forwards_stdout_and_child_status(tmp_path):
 
 
 def test_doctor_reports_directory_selection_separately_and_reuses_the_file(demo, tmp_path):
-    selected = cli(["doctor", demo, "--json"], tmp_path)
+    recording, _ = demo
+    selected = cli(["doctor", recording.parent, "--json"], tmp_path)
     assert selected.returncode == 0 and selected.stderr.startswith("Selected recording: ")
     file = json.loads(selected.stderr.removeprefix("Selected recording: "))
-    assert file in {str(path) for path in demo.glob("*.sqlite")}
+    assert file == str(recording)
     report = json.loads(selected.stdout)
     assert report["format"] == "mfr.diagnose/1"
     text = cli(["doctor", file], tmp_path)
@@ -224,13 +238,14 @@ def test_demo_help_names_its_own_command(tmp_path):
 
 def test_gate_text_prints_caveats_only_when_they_apply(demo, tmp_path):
     """A clean pass carries no warning text; real caveats stay."""
-    faithful = cli(["gate", demo / "faithful.sqlite", *GATE, "--text"], tmp_path).stdout
+    recording, runs = demo
+    faithful = cli(["gate", recording, "--run", runs["faithful"], *GATE, "--text"], tmp_path).stdout
     check.is_true(faithful.startswith("VERDICT: PASS"), msg="The faithful demo passes.")
     check.is_false("not verified" in faithful, msg="A pass with no excluded local answer has no forwarding caveat.")
     check.is_false("MCP-only proxy evidence" in faithful,
                    msg="A recording with model and host producers has no proxy-only caveat.")
 
-    mixed = cli(["gate", demo / "mixed.sqlite", *GATE, "--answers", "mcp", "--text"], tmp_path).stdout
+    mixed = cli(["gate", recording, "--run", runs["mixed"], *GATE, "--answers", "mcp", "--text"], tmp_path).stdout
     check.is_true(mixed.startswith("VERDICT: PASS"), msg="The mixed demo passes with explicit MCP scope.")
     check.is_true("local forwarding is not verified" in mixed,
                   msg="An excluded local answer keeps the forwarding caveat.")
@@ -249,13 +264,14 @@ def test_gate_text_prints_caveats_only_when_they_apply(demo, tmp_path):
 
 def test_gate_text_prints_each_unknown_once_and_shows_expected_and_actual(demo, tmp_path):
     """No repeated lines; the reader sees what was required and what was found."""
-    for name, extra in (("incomplete.sqlite", []), ("mixed.sqlite", ["--answers", "mcp"])):
-        text = cli(["gate", demo / name, *GATE, *extra, "--text"], tmp_path).stdout
+    recording, runs = demo
+    for case, extra in (("incomplete", []), ("mixed", ["--answers", "mcp"])):
+        text = cli(["gate", recording, "--run", runs[case], *GATE, *extra, "--text"], tmp_path).stdout
         unknown = [line for line in text.splitlines() if line.startswith("UNKNOWN:")]
-        check.is_true(bool(unknown), msg=f"{name}: the unknown evidence is still reported.")
-        check.equal(len(unknown), len(set(unknown)), msg=f"{name}: each UNKNOWN line is printed once.")
+        check.is_true(bool(unknown), msg=f"{case}: the unknown evidence is still reported.")
+        check.equal(len(unknown), len(set(unknown)), msg=f"{case}: each UNKNOWN line is printed once.")
 
-    arguments = ["gate", demo / "faithful.sqlite", *GATE]
+    arguments = ["gate", recording, "--run", runs["faithful"], *GATE]
     envelope = json.loads(cli(arguments, tmp_path).stdout)
     check.equal(set(envelope), ENVELOPE_KEYS, msg="The JSON envelope keys are unchanged.")
     lines = cli([*arguments, "--text"], tmp_path).stdout.splitlines()
@@ -273,12 +289,12 @@ def test_gate_text_prints_each_unknown_once_and_shows_expected_and_actual(demo, 
 
 def test_model_call_detail_keeps_its_label_and_drops_the_stale_hint(demo, tmp_path):
     """The second call is still called 2 in its own detail view."""
-    recording = demo / "mutated.sqlite"
-    calls = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)["data"]["calls"]
+    recording, runs = demo
+    calls = json.loads(cli(["explain", recording, "--run", runs["mutated"], "--last"], tmp_path).stdout)["data"]["calls"]
     second = calls[1]["model_call_id"]
-    overview = cli(["explain", recording, "--last", "--text"], tmp_path).stdout
+    overview = cli(["explain", recording, "--run", runs["mutated"], "--last", "--text"], tmp_path).stdout
     assert f'Model call 2 "{second}"' in overview, "The overview labels the second call as 2."
-    detail = cli(["explain", recording, "--last", "--model-call", second, "--text"], tmp_path).stdout
+    detail = cli(["explain", recording, "--run", runs["mutated"], "--last", "--model-call", second, "--text"], tmp_path).stdout
     check.is_true(f'Model call 2 "{second}"' in detail, msg="The detail view keeps the overview's label for the call.")
     check.is_false("Use --model-call ID for call detail" in detail,
                    msg="The detail view does not tell the reader to request the detail it is showing.")
@@ -286,13 +302,16 @@ def test_model_call_detail_keeps_its_label_and_drops_the_stale_hint(demo, tmp_pa
 
 def test_gate_runs_without_flags_and_states_its_policy(demo, tmp_path):
     """`evidattice gate FILE` is enough; the result says which policy was applied."""
+    recording, runs = demo
+    default_pass = cli(["gate", recording], tmp_path)
+    assert default_pass.returncode == 0
     for name, code in (("faithful", 0), ("mutated", 2), ("incomplete", 4)):
-        result = cli(["gate", demo / (name + ".sqlite")], tmp_path)
+        result = cli(["gate", recording, "--run", runs[name]], tmp_path)
         assert result.returncode == code, name
         expectations = json.loads(result.stdout)["data"]["expectations"]
         assert sorted(expectations["boundaries"]) == ["host", "mcp", "model"]
         assert expectations["min_activity"] == {"answer_occurrences": 1}
-    explicit = cli(["gate", demo / "faithful.sqlite", "--expect", "model,host", "--min-turns", "1", "--min-decisions", "1"], tmp_path)
+    explicit = cli(["gate", recording, "--expect", "model,host", "--min-turns", "1", "--min-decisions", "1"], tmp_path)
     expectations = json.loads(explicit.stdout)["data"]["expectations"]
     assert sorted(expectations["boundaries"]) == ["host", "model"]
     assert expectations["min_activity"] == {"turns": 1, "decisions": 1}
@@ -334,7 +353,8 @@ def test_schema_and_gate_help_explain_discovery_and_policy(tmp_path):
 @pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
 @pytest.mark.parametrize("limit", [-1, 0, 1, 64, 1023, 1048577])
 def test_rejected_byte_limit_cannot_hide_its_own_error(command, limit, demo, tmp_path):
-    args = [command, demo / "faithful.sqlite", "--max-output-bytes", limit]
+    recording, _ = demo
+    args = [command, recording, "--max-output-bytes", limit]
     if command == "explain":
         args.append("--last")
     if command != "doctor":
@@ -356,7 +376,8 @@ def test_invalid_text_limit_is_readable_even_when_directory_selection_fails(tmp_
 
 @pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
 def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
-    args = [command, demo / "faithful.sqlite"]
+    recording, _ = demo
+    args = [command, recording]
     if command == "explain":
         args.append("--last")
     text_args = args if command == "doctor" else [*args, "--text"]
@@ -381,7 +402,8 @@ def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
 
 
 def test_usage_error_is_json_even_where_the_command_prints_text(demo, tmp_path):
-    for arguments in (["doctor", demo / "faithful.sqlite", VALUE_SENTINEL], ["turns", demo / "faithful.sqlite", "--text", VALUE_SENTINEL]):
+    recording, _ = demo
+    for arguments in (["doctor", recording, VALUE_SENTINEL], ["turns", recording, "--text", VALUE_SENTINEL]):
         result = cli(arguments, tmp_path)
         error = json.loads(result.stdout)["error"]
         assert result.returncode == 1 and (error["code"], error["reason"]) == ("invalid_request", "invalid_cli")
@@ -389,11 +411,11 @@ def test_usage_error_is_json_even_where_the_command_prints_text(demo, tmp_path):
 
 
 def test_only_gate_text_collapses_repeated_unknown_lines(demo, tmp_path):
-    recording = demo / "mixed.sqlite"
-    envelope = json.loads(cli(["explain", recording, "--last"], tmp_path).stdout)
-    text = cli(["explain", recording, "--last", "--text"], tmp_path).stdout
+    recording, runs = demo
+    envelope = json.loads(cli(["explain", recording, "--run", runs["mixed"], "--last"], tmp_path).stdout)
+    text = cli(["explain", recording, "--run", runs["mixed"], "--last", "--text"], tmp_path).stdout
     assert len([line for line in text.splitlines() if line.startswith("UNKNOWN:")]) == len(envelope["unknowns"])
-    gate = cli(["gate", recording, "--text"], tmp_path).stdout
+    gate = cli(["gate", recording, "--run", runs["mixed"], "--text"], tmp_path).stdout
     unknown = [line for line in gate.splitlines() if line.startswith("UNKNOWN:")]
     assert len(unknown) == len(set(unknown))
 

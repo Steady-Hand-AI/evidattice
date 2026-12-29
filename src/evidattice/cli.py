@@ -32,7 +32,7 @@ _DISCOVERY = """The schema omits diagnose and the last option of find_turns.
 Use evidattice COMMAND --help for arguments, exit codes and an example.
 Use MCP tools/list for tool arguments."""
 _START = f"""Inspect a schema 6 host recording
-  evidattice demo                        write four example recordings
+  evidattice demo                        write four example runs into one recording
   evidattice gate FILE --text            the verdict: PASS, FAIL or UNKNOWN (exit 0, 2, 4)
   evidattice turns FILE --last --text    the last turn and its issue flags
   evidattice explain FILE --last --text  that turn in detail
@@ -213,9 +213,11 @@ def _parser():
     commands.add_parser("schema", help="Print the inspection schema as JSON.", formatter_class=raw,
                         description="Print the inspection schema as JSON. No recording is needed.\n" + _DISCOVERY,
                         epilog="Exit codes: 0 success, 1 invalid request.\nExample: evidattice schema")
-    copy = add("snapshot", "Copy a recording, even an open one, into a new portable file.", _EXITS, "FILE OUTPUT")
+    copy = add("snapshot", "Copy a recording, even an open one, into a portable file.", _EXITS, "FILE OUTPUT")
     copy.add_argument("database", help=_DATABASE + " The source may still be open.")
-    copy.add_argument("output", help="New file to create; it must not exist.")
+    copy.add_argument("output", help="Destination file path; must not exist unless --overwrite is given.")
+    copy.add_argument("--overwrite", action="store_true",
+                      help="Atomically replace an existing closed Evidattice schema 6 recording.")
     _timeout(copy)
     gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
     gate.description += ("\nCLI and MCP default to model,host,mcp and one answer occurrence.\n"
@@ -239,7 +241,7 @@ def _parser():
     mcp.add_argument("database", help="One schema 6 recording file (closed or live WAL) to serve.")
     mcp.add_argument("--allow-content", action="store_true", help="Enable explicit retained-payload reads; other tools still omit bodies.")
     commands.add_parser("proxy", help="Record one stdio MCP server by wrapping its launch command.")
-    commands.add_parser("demo", help="Write four example recordings and print how to inspect them.")
+    commands.add_parser("demo", help="Write four example runs into one recording and print how to inspect them.")
     parser.command_names = tuple(commands.choices)
     parser.subcommands = commands.choices
     return parser
@@ -403,7 +405,7 @@ def _dispatch(args):
     if args.command == "schema":
         return inspect.schema()
     if args.command == "snapshot":
-        return inspect.snapshot(args.database, args.output, timeout=args.timeout)
+        return inspect.snapshot(args.database, args.output, timeout=args.timeout, overwrite=args.overwrite)
     if args.command == "gate":
         names = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
         minima = {name: getattr(args, "min_" + name) for name in names if getattr(args, "min_" + name) is not None}

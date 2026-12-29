@@ -29,7 +29,7 @@ inspect.query(path, sql, params=None, *, limit=200, timeout=10.0, max_output_byt
 inspect.check(path, run_id=None, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
 inspect.gate(path, run_id=None, *, expect=None, min_activity=None, answers='all', max_output_bytes=65536, timeout=10.0)
 inspect.diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=65536, no_content=True, timeout=10.0)
-inspect.snapshot(path, output, *, timeout=10.0)
+inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)
 inspect.schema()
 ```
 
@@ -159,7 +159,7 @@ The verdict for one complete run. `data.status` is `pass`, `fail` or `unknown`. 
 from evidattice import inspect
 
 result = inspect.gate(
-    "faithful.sqlite",
+    "evidattice-demo.sqlite",
     expect=["model", "host", "mcp"],
     min_activity={"turns": 1, "model_requests": 2, "model_responses": 2,
                   "decisions": 1, "tool_calls": 1, "answer_occurrences": 1},
@@ -190,15 +190,15 @@ Everything behind one model request. `data = {root_request_event_id, runs, turns
 
 ## CLI
 
-With the [base install](agent-guide.md#install) active, run this in a POSIX shell. The demo creates four schema 6 recordings in a new directory.
+With the [base install](agent-guide.md#install) active, run this in a POSIX shell. The demo creates one portable schema 6 recording containing four tagged runs (with `faithful` latest).
 
 ```sh
 parent=$(mktemp -d)
 evidattice demo --output-dir "$parent"
-DEMO=$(dirname "$parent"/evidattice-demo-*/faithful.sqlite)
-evidattice gate "$DEMO/faithful.sqlite" --text
-evidattice doctor "$DEMO/faithful.sqlite"
-evidattice doctor "$DEMO/faithful.sqlite" --json
+DEMO="$parent/evidattice-demo.sqlite"
+evidattice gate "$DEMO" --text
+evidattice doctor "$DEMO"
+evidattice doctor "$DEMO" --json
 ```
 
 Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by default. For automation, `evidattice doctor FILE --json` emits one `mfr.diagnose/1` object. Only `gate`, `turns` and `explain` take `--text`. They default to JSON.
@@ -209,7 +209,7 @@ Every `DB` input in the table accepts a schema 6 file or a directory, including 
 
 For automation, pass an explicit schema 6 file. `gate DIR` can report PASS for an older host recording while skipping a newer failed pytest run. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
 
-With a directory, `evidattice runs "$DEMO"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Decode the JSON string after the prefix and reuse that path for subsequent reads. The Python readers and `evidattice mcp FILE` require an explicit file.
+With a directory, `evidattice runs "$parent"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Decode the JSON string after the prefix and reuse that path for subsequent reads. The Python readers and `evidattice mcp FILE` require an explicit file.
 
 ### Options by command
 
@@ -226,28 +226,28 @@ All `DB` commands take `--timeout` in seconds per read (default 10, greater than
 | `slice DB REQUEST_EVENT_ID` | JSON | `--run`, `--limit`, `--max-depth`, `--max-output-bytes`, `--no-content` |
 | `payload DB ARTIFACT_ID` | JSON | `--run`, `--offset`, `--max-bytes`, `--max-output-bytes`, `--no-content` (refuses the read) |
 | `sql DB SQL` | JSON | `--params JSON`, `--limit`, `--max-output-bytes`, `--no-content` (refuses the read) |
-| `snapshot DB OUT` | JSON | None. `OUT` must be a new file. |
+| `snapshot DB OUT` | JSON | `--overwrite` (atomically replace an existing closed Evidattice schema 6 file) |
 
 - `turns` takes `true` or `false` for the four issue flags. `--last` selects the latest turn by start time and excludes `--cursor`. On a recording with no turns, `turns --text` lists MCP operations.
 - `schema` prints a fixed JSON contract without reading a recording. It omits `diagnose` and the `last` option of `find_turns`. Use `evidattice COMMAND --help` for CLI options (including `doctor` and `turns --last`) and MCP `tools/list` for the available tools and arguments.
-- `demo` creates recordings, prints text and accepts `--output-dir`.
+- `demo` writes four tagged runs into one portable file, prints text and accepts `--output` or `--output-dir`.
 - [MCP inspection](mcp-inspection.md) accepts `--allow-content`. The [proxy](proxy.md) accepts `--record`, `--require-recording` and `--capture` before `--` and the child command. Both reserve stdout for protocol traffic. Proxy help goes to stderr.
 - Reader usage errors return `invalid_request` / `invalid_cli` on stdout with exit 1. The proxy and demo use exit 2 for usage errors. Run `evidattice COMMAND --help` for examples and exits. `python -m evidattice` invokes the same CLI.
 
 ## Investigate a demo recording
 
-Use `DEMO` from the [CLI example](#cli) or the [agent guide's failing verdict example](agent-guide.md#read-a-failing-verdict). The default gate requires model, host and MCP evidence and at least one submitted tool answer. FAIL takes precedence over UNKNOWN. Keep the gate flags, capture settings and preparation declarations fixed when investigating an unexpected result.
+Use `DEMO` and the `--run` IDs printed by `evidattice demo` from the [CLI example](#cli) or the [agent guide's failing verdict example](agent-guide.md#read-a-failing-verdict). The default gate requires model, host and MCP evidence and at least one submitted tool answer. FAIL takes precedence over UNKNOWN. Keep the gate flags, capture settings and preparation declarations fixed when investigating an unexpected result.
 
 ```sh
-evidattice gate "$DEMO/faithful.sqlite" --text   # exit 0
-evidattice gate "$DEMO/incomplete.sqlite" --text   # exit 4
+evidattice gate "$DEMO" --run "$FAITHFUL" --text   # exit 0
+evidattice gate "$DEMO" --run "$INCOMPLETE" --text   # exit 4
 ```
 
-On the same mutated recording whose gate fails, both of these commands succeed.
+On the same mutated run whose gate fails, both of these commands succeed.
 
 ```sh
-evidattice check "$DEMO/mutated.sqlite" --expect model,host,mcp   # exit 0
-evidattice doctor "$DEMO/mutated.sqlite"   # exit 0
+evidattice check "$DEMO" --run "$MUTATED" --expect model,host,mcp   # exit 0
+evidattice doctor "$DEMO" --run "$MUTATED"   # exit 0
 ```
 
 `check` tests recording integrity and counts the mismatch in `data.stats.text_mismatch`. `doctor` lists recorded gaps. Here it prints the following line.
@@ -259,18 +259,18 @@ No diagnostic items in this bounded view; this does not establish complete captu
 A host whose tools are all local cannot reach a pass. With the default scope, a local answer makes the gate unknown. `--answers mcp` excludes validated local answers and requires at least one MCP answer.
 
 ```sh
-evidattice gate "$DEMO/mixed.sqlite"   # exit 4
-evidattice gate "$DEMO/mixed.sqlite" --answers mcp   # exit 0
+evidattice gate "$DEMO" --run "$MIXED"   # exit 4
+evidattice gate "$DEMO" --run "$MIXED" --answers mcp   # exit 0
 ```
 
-Pass an explicit file so subsequent reads inspect the same recording. The Python readers and `evidattice mcp` require a file.
+Pass an explicit file (and `--run` for an earlier run) so subsequent reads inspect the same recording. The Python readers and `evidattice mcp` require a file.
 
 ```sh
-evidattice runs "$DEMO/mutated.sqlite"   # exit 0
-evidattice turns "$DEMO/mutated.sqlite" --last --text   # exit 0
-evidattice explain "$DEMO/mutated.sqlite" --last --text   # exit 0
-evidattice explain "$DEMO/mutated.sqlite"   # exit 1
-evidattice runs "$DEMO/missing.sqlite"   # exit 3
+evidattice runs "$DEMO"   # exit 0
+evidattice turns "$DEMO" --run "$MUTATED" --last --text   # exit 0
+evidattice explain "$DEMO" --run "$MUTATED" --last --text   # exit 0
+evidattice explain "$DEMO"   # exit 1
+evidattice runs "$demo_parent/missing.sqlite"   # exit 3
 ```
 
 1. `runs FILE` lists run IDs in `data.items[].run_id`.
@@ -291,8 +291,9 @@ Report the file, run, gate flags, verdict and exit code, event IDs, and any `unk
 
 ## `snapshot`
 
-`evidattice snapshot DB OUT` and `inspect.snapshot(path, output)` copy a recording, including one that is still being written, into a new portable file. `data = {output_path, journal_mode: "delete", verified: true, source_run_states: [{run_id, close_state}]}`.
+`evidattice snapshot DB OUT` and `inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)` copy a recording, including one that is still being written, into a portable file. `data = {output_path, journal_mode: "delete", verified: true, source_run_states: [{run_id, close_state}]}`.
 
-- `OUT` must not exist. Nothing is overwritten.
+- By default (`overwrite=False`), `OUT` must not exist and nothing is overwritten.
+- With `--overwrite` (`overwrite=True`), an existing closed Evidattice schema 6 file with no SQLite sidecars is replaced atomically after the new copy is verified. Symlinks, non-regular paths, targets with `-wal`, `-shm`, or `-journal` sidecars or WAL headers, and non-Evidattice files are refused untouched.
 - The copy keeps the recorded state: an open or incomplete run stays open or incomplete.
 - The source is opened read-only, but SQLite may create or update its `-shm` file. Never delete WAL or SHM files yourself.

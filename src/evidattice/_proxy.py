@@ -280,7 +280,7 @@ class _Observer:
                 if not os.path.isabs(self.path):
                     self.diagnostics.note('relative_recording_path', 'Resolved against the current working directory.')
                 self.path = Path(resolve_recording_path(self.path)).absolute()
-                self.recorder = Recorder(self.path, capture=self.capture, coverage=_COVERAGE)
+                self.recorder = Recorder(self.path, capture=self.capture, coverage=_COVERAGE, mode="append")
                 self.scope = self.recorder.capture_scope()
                 self.initialized = True
                 self.diagnostics.note('recording_path', json.dumps(str(self.path), ensure_ascii=True))

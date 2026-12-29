@@ -1,9 +1,9 @@
-"""Generate four credential-free recordings from synthetic controlled observations."""
+"""Generate four credential-free demo runs in one portable SQLite recording."""
 
 import argparse
 from pathlib import Path
 import shlex
-import tempfile
+import sys
 
 from . import Recorder, __version__
 
@@ -39,8 +39,20 @@ def _submit(recorder, decision, result_id, text):
     _observe(recorder, "model.response", {}, model_call_id=request.model_call_id)
 
 
-def _record(path, case):
-    recorder = Recorder(path, capture="content", coverage=_COVERAGE, comparisons=case != "incomplete")
+def _has_control(text):
+    return any(ord(char) < 32 or 127 <= ord(char) < 160 for char in text)
+
+
+def _record(path, case, *, mode):
+    recorder = Recorder(
+        path,
+        capture="content",
+        coverage=_COVERAGE,
+        comparisons=case != "incomplete",
+        environment={"demo_case": case},
+        mode=mode,
+    )
+    run_id = recorder.capture_scope().run_id
     try:
         with recorder.turn("Synthetic MCP answer") as turn:
             _accepted(turn.receipt)
@@ -64,41 +76,81 @@ def _record(path, case):
         closed = recorder.close()
     if not closed.writer_stopped or not closed.portable:
         raise RuntimeError(f"Synthetic recording did not close portably: {closed.reason}")
+    return run_id
+
+
+def _resolve_target(parser, args):
+    if args.output is not None:
+        raw = str(args.output)
+        if _has_control(raw):
+            parser.error("Choose an --output file path without control characters.")
+        try:
+            if args.output.exists() and args.output.is_dir():
+                parser.error("--output must name a file path, not a directory.")
+            parent = args.output.parent.resolve(strict=True)
+            if not parent.is_dir() or _has_control(str(parent)) or not args.output.name:
+                parser.error("The parent directory for --output must already exist without control characters.")
+            return parent / args.output.name
+        except (OSError, RuntimeError):
+            parser.error("Choose an --output file in an existing directory without control characters.")
+    if args.output_dir is not None:
+        if _has_control(str(args.output_dir)):
+            parser.error("Choose an existing output directory without control characters in its path.")
+        try:
+            parent = args.output_dir.resolve(strict=True)
+            if not parent.is_dir() or _has_control(str(parent)):
+                parser.error("Choose an existing output directory without control characters in its path.")
+            return parent / "evidattice-demo.sqlite"
+        except (OSError, RuntimeError):
+            parser.error("Choose an existing output directory without control characters in its path.")
+    try:
+        parent = Path.cwd().resolve(strict=True)
+        if not parent.is_dir() or _has_control(str(parent)):
+            parser.error("Current working directory is unavailable or contains control characters.")
+        return parent / "evidattice-demo.sqlite"
+    except (OSError, RuntimeError):
+        parser.error("Current working directory is unavailable.")
 
 
 def main(argv=None, prog=None):
     parser = argparse.ArgumentParser(
         prog=prog, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Exit codes: 0 success, 1 recording failure, 2 invalid arguments or output directory.\n"
+        epilog="Exit codes: 0 success, 1 recording failure, 2 invalid arguments or output destination.\n"
                "Example: evidattice demo --output-dir .",
     )
-    parser.add_argument("--output-dir", type=Path, help="Existing parent for a fresh recording directory.")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--output", type=Path,
+                             help="Path for the single portable demo recording file.")
+    destination.add_argument("--output-dir", type=Path,
+                             help="Existing directory for evidattice-demo.sqlite.")
     args = parser.parse_args(argv)
+    target = _resolve_target(parser, args)
+
+    record_order = ("mutated", "incomplete", "mixed", "faithful")
+    run_ids = {}
     try:
-        parent = args.output_dir.resolve(strict=True) if args.output_dir is not None else Path(tempfile.gettempdir()).resolve()
-        if not parent.is_dir() or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in str(parent)):
-            parser.error("Choose an existing output directory without control characters in its path.")
-        folder = Path(tempfile.mkdtemp(prefix="evidattice-demo-", dir=parent))
-    except (OSError, RuntimeError):
-        parser.error("Could not create a fresh recording directory under the requested parent.")
+        for index, case in enumerate(record_order):
+            run_ids[case] = _record(target, case, mode="overwrite" if index == 0 else "append")
+    except (OSError, FileExistsError, RuntimeError) as error:
+        sys.stderr.write(f"evidattice demo: could not write recording: {error}\n")
+        return 1
+
     cases = (("faithful", "PASS", 0), ("mutated", "FAIL", 2), ("incomplete", "UNKNOWN", 4), ("mixed", "UNKNOWN", 4))
-    for case, _, _ in cases:
-        _record(folder / (case + ".sqlite"), case)
     print("Synthetic controlled observations. No provider or credentials are used.")
-    print("Recordings: " + shlex.quote(str(folder)))
+    print("Recording: " + shlex.quote(str(target)))
     print("The mutated fixture changes submitted text from 42 to 43. The incomplete fixture disables comparisons.")
     print(f"Launched with uvx? Put this before each command: uvx --from evidattice=={__version__}")
     for case, status, exit_code in cases:
-        command = ["evidattice", "gate", str(folder / (case + ".sqlite")), "--text"]
+        command = ["evidattice", "gate", str(target), "--run", run_ids[case], "--text"]
         print(f"\n{case}: expected {status} (exit {exit_code})")
         print(shlex.join(command))
         if case == "mixed":
             print("mixed, comparing MCP answers only: expected PASS (exit 0), one local answer left out")
             print(shlex.join([*command, "--answers", "mcp"]))
-    mutated = str(folder / "mutated.sqlite")
-    print("\nSee why the mutated recording fails:")
-    print(shlex.join(["evidattice", "turns", mutated, "--last", "--text"]))
-    print(shlex.join(["evidattice", "explain", mutated, "--last", "--text"]))
+    mutated_id = run_ids["mutated"]
+    print("\nSee why the mutated run fails:")
+    print(shlex.join(["evidattice", "turns", str(target), "--run", mutated_id, "--last", "--text"]))
+    print(shlex.join(["evidattice", "explain", str(target), "--run", mutated_id, "--last", "--text"]))
     return 0
 
 

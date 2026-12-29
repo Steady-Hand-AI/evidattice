@@ -59,8 +59,11 @@ The result contains the run metadata and a cursor when more can be read.
 
 schema.__doc__ = """Return the installed reader contract, schema version, operations, and limits."""
 
-snapshot.__doc__ = """Copy a recording to a new file without overwriting it.
+snapshot.__doc__ = """Copy a recording to a portable file, refusing existing targets unless overwrite=True.
 
-Supply the source and destination paths. The result reports the destination
-and the recorded run states after reopening and verifying the portable copy.
+Supply the source and destination paths. With overwrite=True, an existing
+closed Evidattice schema 6 file without sidecars is replaced atomically while
+symlinks, active WAL databases and non-Evidattice files are refused untouched.
+The result reports the destination and the recorded run states after reopening
+and verifying the portable copy.
 """

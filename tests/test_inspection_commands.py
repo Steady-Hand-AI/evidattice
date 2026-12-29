@@ -167,7 +167,8 @@ def test_directory_refuses_damaged_behavior_recording(tmp_path, live_wal):
 
         demo = _installed(cwd, "demo", "--output-dir", cwd)
         assert demo.returncode == 0, demo
-        (faithful,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+        faithful = cwd / "evidattice-demo.sqlite"
+        assert faithful.is_file()
         legacy = directory / "older-legacy.sqlite"
         shutil.copyfile(faithful, legacy)
         os.utime(legacy, (200, 200))
@@ -257,7 +258,8 @@ def test_directory_refuses_invalid_typed_behavior(tmp_path, live_wal, mutation, 
 
     demo = _installed(cwd, "demo", "--output-dir", cwd)
     assert demo.returncode == 0, demo
-    (faithful,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    faithful = cwd / "evidattice-demo.sqlite"
+    assert faithful.is_file()
     legacy = directory / "older-legacy.sqlite"
     shutil.copyfile(faithful, legacy)
     os.utime(legacy, (200, 200))
@@ -364,7 +366,8 @@ def test_directory_refuses_invalid_censored_duration(tmp_path, live_wal, mutatio
 
     demo = _installed(cwd, "demo", "--output-dir", cwd)
     assert demo.returncode == 0, demo
-    (passing,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    passing = cwd / "evidattice-demo.sqlite"
+    assert passing.is_file()
     legacy = directory / "older-legacy.sqlite"
     shutil.copyfile(passing, legacy)
     os.utime(legacy, (200, 200))
@@ -435,7 +438,8 @@ def test_directory_refuses_invalid_censored_duration(tmp_path, live_wal, mutatio
 def _legacy_next_to_live_wait(cwd, directory):
     demo = _installed(cwd, "demo", "--output-dir", cwd)
     assert demo.returncode == 0, demo
-    (passing,) = cwd.glob("evidattice-demo-*/faithful.sqlite")
+    passing = cwd / "evidattice-demo.sqlite"
+    assert passing.is_file()
     legacy = directory / "older-legacy.sqlite"
     shutil.copyfile(passing, legacy)
     os.utime(legacy, (200, 200))
@@ -760,15 +764,35 @@ def test_installed_demo_uses_fresh_paths_and_real_gate_exits(tmp_path):
         assert "Synthetic controlled observations" in demo.stdout
         commands = [shlex.split(line) for line in demo.stdout.splitlines() if line.startswith("evidattice gate ")]
         assert len(commands) == 5
-        folder = Path(commands[0][2]).parent
-        assert folder.is_absolute() and folder.parent == parent.resolve()
-        generated.append(folder)
+        target = Path(commands[0][2])
+        assert target.is_absolute() and target == parent.resolve() / "evidattice-demo.sqlite"
+        assert [p.name for p in parent.iterdir()] == ["evidattice-demo.sqlite"]
+        with closing(sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            tagged = dict(db.execute(
+                "SELECT json_extract(environment_json, '$.demo_case'), run_id FROM runs"
+            ).fetchall())
+        assert set(tagged) == {"faithful", "mutated", "incomplete", "mixed"}
+        generated.append(set(tagged.values()))
         for args, expected in zip(commands, [0, 2, 4, 4, 0], strict=True):
             result = _installed(tmp_path, *args[1:], "--max-output-bytes", "1024")
             assert result.returncode == expected, result
             assert "VERDICT: " + {0: "PASS", 2: "FAIL", 4: "UNKNOWN"}[expected] in result.stdout
             assert "Answer comparison scope:" in result.stdout and len(result.stdout.encode()) <= 1024
-    assert generated[0] != generated[1]
+        default_gate = _installed(tmp_path, "gate", target)
+        assert default_gate.returncode == 0 and json.loads(default_gate.stdout)["data"]["status"] == "pass"
+    assert generated[0].isdisjoint(generated[1])
+
+    explicit = tmp_path / "custom-demo.sqlite"
+    explicit_demo = subprocess.run([str(cli), "demo", "--output", str(explicit)], cwd=tmp_path,
+                                   capture_output=True, text=True, timeout=20, check=True)
+    assert explicit.is_file() and f"Recording: {shlex.quote(str(explicit.resolve()))}" in explicit_demo.stdout
+    assert not any(Path(str(explicit) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+
+    foreign = tmp_path / "foreign.sqlite"
+    foreign.write_bytes(b"preserve foreign bytes")
+    refused = subprocess.run([str(cli), "demo", "--output", str(foreign)], cwd=tmp_path,
+                             capture_output=True, text=True, timeout=20)
+    assert refused.returncode == 1 and foreign.read_bytes() == b"preserve foreign bytes"
 
 
 @pytest.fixture

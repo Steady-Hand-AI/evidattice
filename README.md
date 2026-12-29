@@ -30,14 +30,14 @@ The host `Recorder` writes schema 6. `BehaviorRecorder` writes schema 7 for scen
 evidattice demo
 ```
 
-The demo needs no credentials, SDK or network. It writes four synthetic recordings and prints the commands to inspect them.
+The demo needs no credentials, SDK or network. It writes four `demo_case` runs into `evidattice-demo.sqlite` and prints `--run` commands to inspect them.
 
-| Recording | `gate` verdict | Exit |
+| `demo_case` | `gate` verdict | Exit |
 |---|---|---|
-| `faithful.sqlite` | PASS: the evidence is consistent | 0 |
-| `mutated.sqlite` | FAIL: the submitted answer differs from its recorded source | 2 |
-| `incomplete.sqlite` | UNKNOWN: required evidence is missing | 4 |
-| `mixed.sqlite` | UNKNOWN by default; PASS with `--answers mcp`, which excludes the validated local answer | 4 / 0 |
+| `faithful` | PASS: the evidence is consistent | 0 |
+| `mutated` | FAIL: the submitted answer differs from its recorded source | 2 |
+| `incomplete` | UNKNOWN: required evidence is missing | 4 |
+| `mixed` | UNKNOWN by default; PASS with `--answers mcp`, which excludes the validated local answer | 4 / 0 |
 
 Exit 1 means a bad request. Exit 3 means the recording could not be read.
 
@@ -79,7 +79,7 @@ Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5
 
 ## Inspect and gate
 
-Replace `FILE` with a schema 6 file such as `faithful.sqlite` in the demo directory. These readers refuse schema 7 with `incompatible_profile` (exit 3).
+Replace `FILE` with a schema 6 file such as `evidattice-demo.sqlite`. These readers refuse schema 7 with `incompatible_profile` (exit 3).
 
 ```sh
 evidattice gate FILE --text

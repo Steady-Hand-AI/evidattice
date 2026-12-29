@@ -298,6 +298,32 @@ def test_directory_recordings_append_and_announce_after_initialization(tmp_path,
     assert directory.stat().st_mode & 0o777 == (0o750 if existing else 0o700)
 
 
+def test_explicit_file_restarts_append_runs_cleanly(tmp_path):
+    path = tmp_path / "proxy.sqlite"
+    for index, (call_id, tool_name, reply_text) in enumerate((
+        (1, "first", "one"),
+        (2, "second", "two"),
+    )):
+        data, response = wire(request(call_id, tool_name)), wire(answer(call_id, reply_text))
+        child, observed, pid = fixture(tmp_path / f"launch-{index}", response)
+        result = run(proxy(child, path, require_recording=True), data, tmp_path)
+        assert result.returncode == 0 and result.stdout == response
+        assert observed.read_bytes() == data and gone(pid)
+        assert b"recording_unavailable" not in result.stderr
+        assert b"recording_path:" in result.stderr
+        assert_portable(path)
+    recorded_runs = rows(path, "SELECT run_id, close_state FROM runs ORDER BY started_at, run_id")
+    assert len(recorded_runs) == 2
+    assert len({row["run_id"] for row in recorded_runs}) == 2
+    assert all(row["close_state"] == "clean" for row in recorded_runs)
+    stored = operations(path)
+    assert len(stored) == 2
+    assert [row["name"] for row in stored] == ["first", "second"]
+    assert all(row["status"] == "ok" for row in stored)
+    assert len({row["run_id"] for row in stored}) == 2
+    assert_portable(path)
+
+
 @pytest.mark.parametrize('strict', [False, True])
 def test_initialization_failure_is_real_and_strict_mode_launches_no_child(tmp_path, strict):
     child, observed, pid = fixture(tmp_path, wire(answer(1)))

@@ -487,7 +487,7 @@ def test_timeout_discovery_matches_public_operation_defaults():
     assert data["limits"]["query_snapshot_timeout"] == {"default": 10.0, "min_exclusive": 0, "max": 30}
     assert data["limits"]["db_deadline_seconds"] == 10
     assert data["operations"]["query"]["optional_defaults"]["timeout"] == 10.0
-    assert data["operations"]["snapshot"]["optional_defaults"] == {"timeout": 10.0}
+    assert data["operations"]["snapshot"]["optional_defaults"] == {"timeout": 10.0, "overwrite": False}
 
 
 @pytest.mark.parametrize("failure", ["deadline", "storage"])

@@ -91,7 +91,9 @@ def recording(tmp_path_factory):
     made = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice.demo", "--output-dir", str(parent)],
                           cwd=parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     assert made.returncode == 0, made.stderr
-    return next(parent.glob("evidattice-demo-*")) / "mutated.sqlite"
+    recording_path = parent / "evidattice-demo.sqlite"
+    assert recording_path.is_file()
+    return recording_path
 
 
 @pytest.fixture
@@ -224,7 +226,7 @@ def test_guide_tool_list_and_inspector_entry_match_the_server(session, recording
     command = Path(inspector["command"])
     action, filename = inspector["args"]
     assert command.is_absolute() and command.name == "evidattice"
-    assert action == "mcp" and Path(filename).is_absolute() and Path(filename).name == "faithful.sqlite"
+    assert action == "mcp" and Path(filename).is_absolute() and Path(filename).name == "evidattice-demo.sqlite"
     setup = "\n".join(fenced(config, "sh")).splitlines()
     assert "command -v evidattice" in setup and "evidattice demo" in setup
 
@@ -310,10 +312,11 @@ def test_zero_and_multi_run_default_selection(recording, tmp_path, population):
     first_run = None
     with closing(sqlite3.connect(path)) as connection:
         if population == 0:
-            connection.execute("DELETE FROM runs")
+            for table in ("links", "operations", "findings", "events", "turns", "artifacts", "runs"):
+                connection.execute(f"DELETE FROM {table}")
         else:
             connection.row_factory = sqlite3.Row
-            row = dict(connection.execute("SELECT * FROM runs").fetchone())
+            row = dict(connection.execute("SELECT * FROM runs ORDER BY started_at, run_id LIMIT 1").fetchone())
             first_run = row["run_id"]
             row["run_id"] = "second-run"
             row["started_at"] = "9999-01-01T00:00:00Z"

@@ -139,13 +139,31 @@ def demo(tmp_path_factory):
     made = subprocess.run([sys.executable, "-I", "-B", "-m", "evidattice.demo", "--output-dir", str(parent)],
                           cwd=parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     assert made.returncode == 0, made.stderr
-    folders = sorted(parent.glob("evidattice-demo-*"))
-    assert len(folders) == 1
-    return folders[0]
+    recording = parent / "evidattice-demo.sqlite"
+    assert recording.is_file()
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        runs_by_case = dict(db.execute(
+            "SELECT json_extract(environment_json, '$.demo_case'), run_id FROM runs"
+        ).fetchall())
+    assert set(runs_by_case) == {"faithful", "mutated", "incomplete", "mixed"}
+    return recording, runs_by_case
 
 
 def resolved(arguments, demo):
-    return [argument.replace("$DEMO", str(demo)) for argument in arguments]
+    recording, runs_by_case = demo
+    mapping = {
+        "$DEMO": str(recording),
+        "$FAITHFUL": runs_by_case["faithful"],
+        "$MUTATED": runs_by_case["mutated"],
+        "$INCOMPLETE": runs_by_case["incomplete"],
+        "$MIXED": runs_by_case["mixed"],
+    }
+    bound = []
+    for argument in arguments:
+        for key, value in mapping.items():
+            argument = argument.replace(key, value)
+        bound.append(argument)
+    return bound
 
 
 def run_guide_block(root, block, expected_exit=0):
@@ -310,7 +328,11 @@ def test_every_documented_command_returns_its_documented_exit_code(demo, first_u
     recording, _ = first_use
     variables = {"$RECORDING": str(recording), "$demo_parent": str(tmp_path)}
     for line, arguments, expected in annotated:
-        bound = [variables.get(argument, argument) for argument in resolved(arguments, demo)]
+        bound = []
+        for argument in resolved(arguments, demo):
+            for key, value in variables.items():
+                argument = argument.replace(key, value)
+            bound.append(argument)
         result = cli(bound, tmp_path)
         check.equal(result.returncode, expected, msg=f"Documented exit code is wrong for: {line}")
 
@@ -319,15 +341,19 @@ def test_guide_demonstrates_every_verdict_and_the_non_verdict_commands():
     """The guide shows PASS, FAIL and UNKNOWN, and that check/doctor are not verdicts."""
     annotated, _ = documented_commands(guide_text() + "\n" + investigation_examples())
 
-    def recording(arguments):
-        return next((argument for argument in arguments if argument.startswith("$DEMO/")), None)
+    def target(arguments):
+        database = next((argument for argument in arguments if argument == "$DEMO" or argument.startswith("$DEMO/")), None)
+        if database is None:
+            return None
+        run = arguments[arguments.index("--run") + 1] if "--run" in arguments else None
+        return (database, run)
 
-    gates = [(recording(arguments), expected) for _, arguments, expected in annotated if arguments[:1] == ["gate"]]
+    gates = [(target(arguments), expected) for _, arguments, expected in annotated if arguments[:1] == ["gate"]]
     check.is_true({0, 2, 4} <= {expected for _, expected in gates},
                   msg="The guide runs a gate that passes (0), one that fails (2) and one that is unknown (4).")
     failing = {name for name, expected in gates if expected == 2 and name}
     for command in ("doctor", "check"):
-        quiet = {recording(arguments) for _, arguments, expected in annotated
+        quiet = {target(arguments) for _, arguments, expected in annotated
                  if arguments[:1] == [command] and expected == 0}
         check.is_true(bool(failing & quiet),
                       msg=f"The guide runs `{command}` exiting 0 on a recording whose gate fails, "

@@ -1,19 +1,23 @@
-"""Local portable backup; only a newly owned destination is ever finalized."""
+"""Local portable backup; destinations are created exclusively or safely replaced."""
 from contextlib import closing
+import errno
 import logging
 import os
 from pathlib import Path
+import stat
 import tempfile
 import sqlite3
 import time
 
 from ._inspect_common import (RECORDING_ERROR_CODES, Context, InspectionError, error_envelope, finish_envelope,
-                              open_read, storage_error, validate_path, validate_timeout,
+                              open_read, storage_error, validate_bool, validate_path, validate_timeout,
                               verify_schema)
 from ._logging import emit
+from ._storage import _is_canonical_v6
 
 
 _logger = logging.getLogger(__name__)
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 def _destination_paths(path):
@@ -115,12 +119,120 @@ def _publish_staged(staged, destination, paths, late_suffixes, ctx):
         )
 
 
-def snapshot(path, output, *, timeout=10.0):
-    """Make a verified portable copy and publish its main file without overwrite.
+def _sidecar_paths(destination, requested):
+    return _destination_paths(destination)[:-1] + _destination_paths(requested)[:-1]
+
+
+def _validate_overwrite_destination(requested, destination, ctx):
+    """Verify destination is absent or a closed canonical v6 file; return (dev, ino) or None."""
+    ctx.check_deadline()
+    if requested.is_symlink() or destination.is_symlink():
+        raise InspectionError("invalid_request", "unsafe_destination",
+                              "Cannot overwrite a symbolic link destination.")
+    if os.path.lexists(requested) and not stat.S_ISREG(requested.lstat().st_mode):
+        raise InspectionError("invalid_request", "unsafe_destination",
+                              "Cannot overwrite a non-regular destination.")
+    if os.path.lexists(destination) and not stat.S_ISREG(destination.lstat().st_mode):
+        raise InspectionError("invalid_request", "unsafe_destination",
+                              "Cannot overwrite a non-regular destination.")
+    if any(os.path.lexists(item) for item in _sidecar_paths(destination, requested)):
+        raise InspectionError("invalid_request", "destination_open_wal",
+                              "Cannot overwrite a destination that has SQLite sidecar files.")
+    if not os.path.lexists(destination):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(destination, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise InspectionError("invalid_request", "unsafe_destination",
+                                  "Cannot overwrite a symbolic link destination.") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InspectionError("invalid_request", "unsafe_destination",
+                                  "Cannot overwrite a non-regular destination.")
+        if st.st_size < 100:
+            raise InspectionError("invalid_request", "foreign_destination",
+                                  "Cannot overwrite a file that is not a closed Evidattice schema 6 recording.")
+        header = os.read(fd, 100)
+    finally:
+        os.close(fd)
+    if len(header) < 100 or header[:16] != _SQLITE_HEADER or header[18:20] != b"\x01\x01":
+        raise InspectionError("invalid_request", "foreign_destination",
+                              "Cannot overwrite a file that is not a closed Evidattice schema 6 recording.")
+    ctx.check_deadline()
+    remaining = max(0, ctx.deadline - time.monotonic())
+    try:
+        with closing(sqlite3.connect(destination.as_uri() + "?mode=ro&immutable=1", uri=True,
+                                     timeout=min(1.0, remaining))) as existing:
+            existing.set_progress_handler(lambda: int(time.monotonic() >= ctx.deadline), 1000)
+            existing.execute("PRAGMA query_only=ON")
+            canonical = _is_canonical_v6(existing)
+    except sqlite3.DatabaseError:
+        ctx.check_deadline()
+        raise InspectionError("invalid_request", "foreign_destination",
+                              "Cannot overwrite a file that is not a closed Evidattice schema 6 recording.") from None
+    ctx.check_deadline()
+    if not canonical:
+        raise InspectionError("invalid_request", "foreign_destination",
+                              "Cannot overwrite a file that is not a closed Evidattice schema 6 recording.")
+    if any(os.path.lexists(item) for item in _sidecar_paths(destination, requested)):
+        raise InspectionError("invalid_request", "destination_open_wal",
+                              "Cannot overwrite a destination that has SQLite sidecar files.")
+    return (st.st_dev, st.st_ino)
+
+
+def _publish_overwrite(staged, requested, destination, expected_id, ctx):
+    """Atomically publish staged snapshot when overwrite=True after re-verifying destination."""
+    sidecars = _sidecar_paths(destination, requested)
+    ctx.check_deadline()
+    current_id = _validate_overwrite_destination(requested, destination, ctx)
+    ctx.check_deadline()
+    if current_id is None:
+        try:
+            os.link(staged, destination)
+        except FileExistsError:
+            current_id = _validate_overwrite_destination(requested, destination, ctx)
+            if current_id is None:
+                raise InspectionError("invalid_request", "unsafe_destination",
+                                      "The snapshot destination changed during publication.") from None
+            if expected_id is not None and current_id != expected_id:
+                raise InspectionError("invalid_request", "foreign_destination",
+                                      "The snapshot destination changed before publication and was left untouched.") from None
+            try:
+                os.replace(staged, destination)
+            except OSError as error:
+                raise InspectionError("recording_unreadable", "storage_failure",
+                                      "Snapshot publication could not be confirmed; any public file was left untouched.") from error
+        except OSError as error:
+            raise InspectionError("recording_unreadable", "storage_failure",
+                                  "Snapshot publication could not be confirmed; any public file was left untouched.") from error
+    else:
+        if expected_id is not None and current_id != expected_id:
+            raise InspectionError("invalid_request", "foreign_destination",
+                                  "The snapshot destination changed before publication and was left untouched.")
+        try:
+            os.replace(staged, destination)
+        except OSError as error:
+            raise InspectionError("recording_unreadable", "storage_failure",
+                                  "Snapshot publication could not be confirmed; any public file was left untouched.") from error
+
+    if any(os.path.lexists(sidecar) for sidecar in sidecars):
+        raise InspectionError(
+            "recording_unreadable", "destination_finalize",
+            "A destination SQLite sidecar appeared during publication; "
+            "the public main may already exist. Inspect the destination before using it.",
+        )
+
+
+def snapshot(path, output, *, timeout=10.0, overwrite=False):
+    """Make a verified portable copy and publish it exclusively or safely replace it.
 
     All SQLite writing and verification happen under a private 0700 staging
     directory. An error or interruption never removes a public destination:
-    no public name exists until the single exclusive publication operation.
+    no public name is modified until the single atomic publication operation.
     """
     ctx = None
     stage = None
@@ -128,16 +240,24 @@ def snapshot(path, output, *, timeout=10.0):
     result = None
     try:
         timeout = validate_timeout(timeout)
+        validate_bool(overwrite, "overwrite")
         source, destination = validate_path(path), validate_path(output)
-        if source == destination:
+        if source == destination or (
+            os.path.exists(source) and os.path.exists(destination) and os.path.samefile(source, destination)
+        ):
             raise InspectionError("invalid_request", "self_copy", "The snapshot destination must differ from its source.")
         ctx = Context("snapshot", {}, timeout=timeout)
         open_read(ctx, source)
         # Force an actual source read before inspecting prospective output names.
         ctx.connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        requested = Path(os.fspath(output)).absolute()
         paths = _destination_paths(destination)
-        requested_paths = _destination_paths(Path(os.fspath(output)).absolute())
-        _check_destination_available(paths + requested_paths)
+        requested_paths = _destination_paths(requested)
+        expected_id = None
+        if overwrite:
+            expected_id = _validate_overwrite_destination(requested, destination, ctx)
+        else:
+            _check_destination_available(paths + requested_paths)
 
         # SQLite owns all its sidecars under this same-filesystem private stage.
         stage = tempfile.TemporaryDirectory(prefix=".evidattice-snapshot-", dir=destination.parent)
@@ -156,12 +276,15 @@ def snapshot(path, output, *, timeout=10.0):
             return True
 
         # Validation, result preparation, source close and deadline check all
-        # precede the first public pathname creation. Never delete after link.
+        # precede the first public pathname creation or replacement.
         result = finish_envelope(ctx, data, shrink)
         _close_source(ctx)
         ctx.check_deadline()
-        _publish_staged(staged, destination, paths + requested_paths,
-                        paths[:-1] + requested_paths[:-1], ctx)
+        if overwrite:
+            _publish_overwrite(staged, requested, destination, expected_id, ctx)
+        else:
+            _publish_staged(staged, destination, paths + requested_paths,
+                            paths[:-1] + requested_paths[:-1], ctx)
     except InspectionError as error:
         result = error_envelope("snapshot", error.code, error.reason, error.message)
     except sqlite3.Error as error:

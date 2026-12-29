@@ -461,7 +461,7 @@ def schema():
         ("query", "sql", ["path", "sql"], {"params": None, "limit": 200, "timeout": 10.0, **common}, "reader"),
         ("runs", "runs", ["path"], {"limit": 50, "cursor": None, "timeout": 10.0, **common}, "helper"),
         ("schema", "schema", [], {}, "helper"),
-        ("snapshot", "snapshot", ["path", "output"], {"timeout": 10.0}, "local_copy"),
+        ("snapshot", "snapshot", ["path", "output"], {"timeout": 10.0, "overwrite": False}, "local_copy"),
         ("gate", "gate", ["path"], {"run_id": None, "expect": None, "min_activity": None, "answers": "all",
                                      "timeout": 10.0, "max_output_bytes": 65536}, "evidence_gate"),
     ]
