@@ -180,20 +180,26 @@ def test_invalid_requests_are_safe_and_recoverable(recording, tmp_path, run_sdk_
     run_sdk_async(scenario())
 
 
-def test_ambiguous_run_requires_selection(recording, tmp_path, run_sdk_async):
+def test_multi_run_defaults_to_latest_and_allows_explicit_selection(recording, tmp_path, run_sdk_async):
     path, s = recording
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         row = dict(connection.execute("SELECT * FROM runs LIMIT 1").fetchone())
         row["run_id"] = "second-recorded-run"
+        row["started_at"] = "9999-01-01T00:00:00Z"
         connection.execute("INSERT INTO runs (" + ",".join(row) + ") VALUES (" + ",".join("?" for _ in row) + ")", list(row.values()))
         connection.commit()
 
     async def scenario():
         async with client(path, tmp_path) as native:
-            ambiguous = await call(native, "summarize_problems", ok=False)
-            check.equal(ambiguous["error"]["reason"], "ambiguous_run", msg="Multiple recorded runs require an explicit selection.")
-            await call(native, "summarize_problems", {"run_id": s["R"]})
+            latest_diag = await call(native, "summarize_problems")
+            check.equal(latest_diag["scope"]["run_id"], "second-recorded-run",
+                        msg="Omitting run_id defaults to the latest recorded run.")
+            latest_turns = await call(native, "find_turns")
+            check.equal(latest_turns["scope"]["run_id"], "second-recorded-run",
+                        msg="find_turns defaults to the latest recorded run.")
+            historical = await call(native, "summarize_problems", {"run_id": s["R"]})
+            check.equal(historical["scope"]["run_id"], s["R"], msg="Explicit run_id selects an earlier run.")
             page = await call(native, "list_runs", {"limit": 1})
             assert page["data"]["has_more"]
             last = await call(native, "list_runs", {"limit": 1, "cursor": page["data"]["next_cursor"]})
@@ -262,24 +268,100 @@ def test_content_is_explicit_and_utf8_windowed(content_recording, tmp_path, run_
     run_sdk_async(scenario())
 
 
-@pytest.mark.parametrize("state", ["wal", "shm", "header-only", "invalid"])
+@pytest.mark.parametrize("state", ["symlink", "wal-symlink", "unsupported-format", "invalid"])
 def test_startup_refuses_filesets_before_sqlite_can_touch_them(recording, tmp_path, state):
     path, _ = recording
-    if state in {"wal", "shm"}:
-        Path(str(path) + "-" + state).write_bytes(b"test-owned sidecar sentinel")
-    elif state == "header-only":
+    target = path
+    if state == "symlink":
+        target = tmp_path / "PRIVATE-SYMLINK.sqlite"
+        target.symlink_to(path)
+    elif state == "wal-symlink":
+        wal_target = tmp_path / "PRIVATE-WAL-TARGET"
+        wal_target.write_bytes(b"PRIVATE-WAL-SENTINEL")
+        Path(str(path) + "-wal").symlink_to(wal_target)
+    elif state == "unsupported-format":
         body = bytearray(path.read_bytes())
-        body[18:20] = b"\x02\x02"
+        body[18:20] = b"\x03\x03"
         path.write_bytes(body)
     else:
         path.write_bytes(b"PRIVATE-INVALID-DATABASE-BYTES")
     before = inventory(path)
-    child = subprocess.run([CLI, "mcp", str(path)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
-    check.equal(child.returncode, 3, msg="Unsafe/nonportable startup input has the storage-class refusal exit.")
+    child = subprocess.run([CLI, "mcp", str(target)], cwd=tmp_path, input="", capture_output=True, text=True, timeout=10)
+    check.equal(child.returncode, 3, msg="Unsafe or unsupported startup input has the storage-class refusal exit.")
     check.equal(child.stdout, "", msg="Startup refusal never writes prose to MCP stdout.")
     check.is_not_in("Traceback", child.stderr, msg="Startup storage failure is safe and concise.")
-    check.is_not_in("PRIVATE-", child.stderr, msg="Storage refusal never prints input bytes.")
-    check.equal(inventory(path), before, msg="Refusal neither opens SQLite nor creates/changes/recoveries a sidecar.")
+    check.is_not_in("PRIVATE-", child.stderr, msg="Storage refusal never prints input bytes or paths.")
+    check.equal(inventory(path), before, msg="Refusal neither opens SQLite nor alters existing files.")
+
+
+def test_live_wal_and_same_inode_append_succeed_in_active_mcp_session(tmp_path, run_sdk_async):
+    path = tmp_path / "live-append.sqlite"
+
+    def record_turn(recorder, label):
+        with recorder.turn(label) as turn:
+            req = recorder.observe("model.request", scope=recorder.capture_scope(),
+                                   payload={"messages": []}, facts={"messages": []})
+            assert req.status == "accepted"
+            resp = recorder.observe("model.response", scope=recorder.capture_scope(),
+                                    payload={"answer": label}, facts={"model_call_id": req.model_call_id, "state": "complete"})
+            assert resp.status == "accepted"
+        return recorder.capture_scope().run_id, turn.receipt.turn_id
+
+    def wait_committed(recorder):
+        deadline, pause = time.monotonic() + 10, threading.Event()
+        while recorder.health().ordinary.used_slots and time.monotonic() < deadline:
+            pause.wait(.002)
+        assert recorder.health().ordinary.used_slots == 0
+
+    r1 = Recorder(path, capture="content", coverage=COVERAGE)
+    try:
+        run1, turn1 = record_turn(r1, "run-1")
+    finally:
+        assert r1.close().portable
+
+    r2 = Recorder(path, capture="content", coverage=COVERAGE)
+    try:
+        run2, turn2 = record_turn(r2, "run-2")
+        wait_committed(r2)
+        with path.open("rb") as source:
+            assert source.read(20)[18:20] == b"\x02\x02", "Open writer must be in live WAL mode."
+
+        async def scenario():
+            nonlocal r2
+            async with client(path, tmp_path) as native:
+                runs_live = await call(native, "list_runs")
+                check.equal([item["run_id"] for item in runs_live["data"]["items"]], [run1, run2],
+                            msg="Live WAL MCP session lists both closed run 1 and open run 2.")
+                turns_live = await call(native, "find_turns")
+                check.equal(turns_live["scope"]["run_id"], run2, msg="Live WAL MCP defaults to newest run 2.")
+                check.equal(turns_live["data"]["items"][0]["turn"]["turn_id"], turn2)
+                turns_hist = await call(native, "find_turns", {"run_id": run1})
+                check.equal(turns_hist["data"]["items"][0]["turn"]["turn_id"], turn1)
+
+                assert r2.close().portable
+                r2 = None
+                r3 = Recorder(path, capture="content", coverage=COVERAGE)
+                try:
+                    run3, turn3 = record_turn(r3, "run-3")
+                finally:
+                    assert r3.close().portable
+
+                runs_after = await call(native, "list_runs")
+                check.equal([item["run_id"] for item in runs_after["data"]["items"]], [run1, run2, run3],
+                            msg="Same-inode append is immediately visible in the active MCP session.")
+                turns_after = await call(native, "find_turns")
+                check.equal(turns_after["scope"]["run_id"], run3, msg="Active MCP defaults to newly appended run 3.")
+                check.equal(turns_after["data"]["items"][0]["turn"]["turn_id"], turn3)
+                verdict = await call(native, "gate", {"expect": ["model", "host"], "min_activity": {"model_requests": 1}})
+                check.equal((verdict["scope"]["run_id"], verdict["data"]["status"]), (run3, "pass"),
+                            msg="Active MCP gate defaults to newly appended run 3 and evaluates cleanly.")
+                still_run1 = await call(native, "find_turns", {"run_id": run1})
+                check.equal(still_run1["data"]["items"][0]["turn"]["turn_id"], turn1)
+
+        run_sdk_async(scenario())
+    finally:
+        if r2 is not None:
+            assert r2.close().writer_stopped
 
 
 def test_portable_snapshot_with_open_run_is_valid(tmp_path, run_sdk_async):
@@ -307,7 +389,7 @@ def test_portable_snapshot_with_open_run_is_valid(tmp_path, run_sdk_async):
         assert recorder.close().writer_stopped
 
 
-@pytest.mark.parametrize("change", ["shm", "header", "replacement"])
+@pytest.mark.parametrize("change", ["unsupported-format", "wal-symlink", "replacement"])
 def test_reader_owns_connections_and_refuses_changed_file(recording, monkeypatch, change):
     path, _ = recording
     fixed = _Recording(path, False)
@@ -330,20 +412,23 @@ def test_reader_owns_connections_and_refuses_changed_file(recording, monkeypatch
     assert fixed.call("list_runs", {})["ok"]
     check.equal(closed, opened, msg="Each successful or interrupted read closes its own connection before returning.")
     count = len(opened)
-    if change == "shm":
-        Path(str(path) + "-shm").write_bytes(b"late sidecar")
-    elif change == "header":
+    if change == "wal-symlink":
+        Path(str(path) + "-wal").symlink_to(path)
+    elif change == "unsupported-format":
         data = bytearray(path.read_bytes())
-        data[18:20] = b"\x02\x02"
+        data[18:20] = b"\x03\x03"
         path.write_bytes(data)
     else:
         replacement = path.with_suffix(".replacement")
         replacement.write_bytes(path.read_bytes())
         replacement.replace(path)
     refused = fixed.call("list_runs", {})
-    check.equal(refused["error"]["code"], "recording_unreadable" if change == "replacement" else "recording_open_wal",
-                msg="A later changed or unsafe fileset is refused in the same session.")
-    check.equal(len(opened), count, msg="The portable-file check runs before SQLite can touch a new sidecar.")
+    expected_code = "incompatible_schema" if change == "unsupported-format" else "recording_unreadable"
+    check.equal(refused["error"]["code"], expected_code,
+                msg="A replaced inode, symlink sidecar, or unsupported SQLite format is refused in the same session.")
+    if change == "replacement":
+        check.equal(refused["error"]["reason"], "recording_changed")
+    check.equal(len(opened), count, msg="The file identity and header check runs before SQLite can touch the file.")
 
 
 def test_clean_stdio_eof_exits_without_nonprotocol_output(recording, tmp_path):

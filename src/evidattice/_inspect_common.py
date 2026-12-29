@@ -788,6 +788,15 @@ def recording_profile(path, *, timeout=10.0):
             ctx.connection.close()
 
 
+def resolve_latest_run(connection):
+    row = connection.execute(
+        "SELECT run_id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise InspectionError("invalid_request", "no_runs", "The recording contains no recorded runs.")
+    return row["run_id"]
+
+
 def run_read(operation, path, scope, work, *, max_output_bytes,
              no_content, timeout=10.0, validate=None, content=False):
     ctx = None
@@ -797,15 +806,19 @@ def run_read(operation, path, scope, work, *, max_output_bytes,
         timeout = validate_timeout(timeout)
         resolved = validate_path(path)
         for name, value in scope.items():
+            if name == "run_id" and value is None:
+                continue
             validate_id(value, name)
         if validate is not None:
             validate()
         if content and no_content:
             raise InspectionError("content_disabled", "no_content", "Explicit content access is disabled by this output policy.")
-        ctx = Context(operation, scope, max_output_bytes, no_content, timeout)
+        ctx = Context(operation, dict(scope), max_output_bytes, no_content, timeout)
         ctx.path = resolved
         open_read(ctx, resolved)
-        if ctx.run_id is not None and ctx.connection.execute("SELECT 1 FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone() is None:
+        if "run_id" in scope and ctx.run_id is None:
+            ctx.run_id = ctx.scope["run_id"] = resolve_latest_run(ctx.connection)
+        elif ctx.run_id is not None and ctx.connection.execute("SELECT 1 FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone() is None:
             raise InspectionError("unknown_run", "unknown_run", "The selected run is unavailable in this recording.")
         value = work(ctx)
         data, shrink = value if isinstance(value, tuple) else (value, None)

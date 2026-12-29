@@ -256,7 +256,7 @@ def _check(ctx, expect, *, dispatch_comparisons=True, link_validator=relation_st
     return data, shrink
 
 
-def check(path, run_id, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0):
+def check(path, run_id=None, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0):
     def validate():
         if expect is None:
             return

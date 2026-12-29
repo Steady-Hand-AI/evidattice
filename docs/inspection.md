@@ -17,22 +17,23 @@ Import the readers with `from evidattice import inspect`. These signatures are f
 
 ```text
 inspect.runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=False, timeout=10.0)
-inspect.find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
+inspect.find_turns(path, run_id=None, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
                    no_content=False, timeout=10.0, last=False)
-inspect.explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
-inspect.slice(path, run_id, request_event_id, *, limit=1000, max_depth=12, max_output_bytes=65536,
+inspect.explain(path, run_id=None, turn_id=None, model_call_id=None, *, max_output_bytes=65536,
+                no_content=False, timeout=10.0)
+inspect.slice(path, run_id=None, request_event_id=None, *, limit=1000, max_depth=12, max_output_bytes=65536,
               no_content=False, timeout=10.0)
-inspect.payload(path, run_id, artifact_id, offset=0, max_bytes=4096, *, max_output_bytes=65536,
+inspect.payload(path, run_id=None, artifact_id=None, offset=0, max_bytes=4096, *, max_output_bytes=65536,
                 no_content=False, timeout=10.0)
 inspect.query(path, sql, params=None, *, limit=200, timeout=10.0, max_output_bytes=65536, no_content=False)
-inspect.check(path, run_id, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
+inspect.check(path, run_id=None, expect=None, *, max_output_bytes=65536, no_content=False, timeout=10.0)
 inspect.gate(path, run_id=None, *, expect=None, min_activity=None, answers='all', max_output_bytes=65536, timeout=10.0)
 inspect.diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=65536, no_content=True, timeout=10.0)
 inspect.snapshot(path, output, *, timeout=10.0)
 inspect.schema()
 ```
 
-Every function returns a plain dict, including for expected errors. `path` is a local file. Invalid argument values return `invalid_request`. For `inspect.gate`, supply both `expect` (including `model` and `host`) and `min_activity` explicitly. Leaving either at `None` is invalid.
+Every function returns a plain dict, including for expected errors. `path` is a local file. Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` when the recording has no runs). Omitting `turn_id` in `inspect.explain` selects the latest recorded turn in that run. `inspect.payload` and `inspect.slice` still require `artifact_id` and `request_event_id`, returning `invalid_request` when omitted. Invalid argument values return `invalid_request`. For `inspect.gate`, supply both `expect` (including `model` and `host`) and `min_activity` explicitly. Leaving either at `None` is invalid.
 
 ## Limits
 
@@ -70,7 +71,7 @@ The timeout applies per read. Directory selection, looking up a run or the last 
 
 | Error code | Exit | Meaning |
 |---|---:|---|
-| `invalid_request` | 1 | Bad arguments, refused destination, ambiguous run |
+| `invalid_request` | 1 | Bad arguments, refused destination, no recorded runs (`no_runs`) |
 | `unknown_run`, `unknown_turn`, `unknown_event`, `unknown_artifact` | 1 | ID not in the selected scope |
 | `cursor_mismatch` | 1 | Invalid cursor, or its query changed |
 | `payload_omitted` | 1 | The artifact has no retained body |
@@ -212,7 +213,7 @@ With a directory, `evidattice runs "$DEMO"` prints the chosen path on stderr as 
 
 ### Options by command
 
-All `DB` commands take `--timeout` in seconds per read (default 10, greater than 0 and at most 30). Each extra read has its own deadline. When a command accepts `--run`, give a run ID from `runs` for a multi-run file.
+All `DB` commands take `--timeout` in seconds per read (default 10, greater than 0 and at most 30). Each extra read has its own deadline. When a command accepts `--run`, omitting it selects the latest recorded run; pass a run ID from `runs` to inspect an earlier run.
 
 | Command | Output | Options besides `--timeout` |
 |---|---|---|

@@ -293,17 +293,57 @@ def test_installed_text_and_doctor_routes_with_latest_turn(tmp_path):
     assert json.loads(old.stdout) == inspect.find_turns(path, run)
 
 
-def test_last_selection_does_not_guess_across_multiple_runs(tmp_path):
+def test_last_selection_defaults_to_latest_run_and_honors_explicit_run(tmp_path):
     path, run, turn, *_ = recording(tmp_path)
     mutate(path, "INSERT INTO runs(run_id,started_at,environment_json,policy_json,coverage_json) VALUES('other','later','{}','{}','{}')")
     result = inspect.diagnose(path)
-    assert not result["ok"] and result["error"]["reason"] == "ambiguous_run"
+    assert result["ok"] and result["scope"]["run_id"] == "other" and result["data"]["evaluated_events"] == 0
+    turns_latest = cli(tmp_path, "turns", path, "--last")
+    assert turns_latest.returncode == 0
+    parsed_turns = json.loads(turns_latest.stdout)
+    assert parsed_turns["scope"]["run_id"] == "other" and parsed_turns["data"]["items"] == []
+    for command in ("doctor", "explain"):
+        no_turns = cli(tmp_path, command, path, "--last")
+        assert no_turns.returncode == 1 and "no_turns" in no_turns.stdout
     for command in ("doctor", "explain", "turns"):
-        refused = cli(tmp_path, command, path, "--last")
-        assert refused.returncode == 1
-        assert "ambiguous_run" in refused.stdout
         explicit = cli(tmp_path, command, path, "--run", run, "--last")
-        assert explicit.returncode == 0
+        assert explicit.returncode == 0 and run in explicit.stdout
+
+    # Appending a real second run with its own turn defaults all readers to run 2.
+    appended = tmp_path / "appended.sqlite"
+    recorder1 = Recorder(appended, capture="metadata", coverage=COVERAGE)
+    try:
+        with recorder1.turn("run 1") as t1:
+            run1, turn1 = recorder1.capture_scope().run_id, t1.receipt.turn_id
+    finally:
+        assert recorder1.close().portable
+    recorder2 = Recorder(appended, capture="metadata", coverage=COVERAGE)
+    try:
+        with recorder2.turn("run 2") as t2:
+            run2, turn2 = recorder2.capture_scope().run_id, t2.receipt.turn_id
+    finally:
+        assert recorder2.close().portable
+    for command in ("turns", "explain"):
+        latest = json.loads(cli(tmp_path, command, appended, "--last").stdout)
+        assert latest["ok"] and latest["scope"]["run_id"] == run2
+        historical = json.loads(cli(tmp_path, command, appended, "--run", run1, "--last").stdout)
+        assert historical["ok"] and historical["scope"]["run_id"] == run1
+    doc_latest = json.loads(cli(tmp_path, "doctor", appended, "--last", "--json").stdout)
+    assert doc_latest["ok"] and doc_latest["scope"] == {"run_id": run2, "turn_id": turn2}
+    doc_hist = json.loads(cli(tmp_path, "doctor", appended, "--run", run1, "--last", "--json").stdout)
+    assert doc_hist["ok"] and doc_hist["scope"] == {"run_id": run1, "turn_id": turn1}
+
+    # Zero-run database fails cleanly with no_runs.
+    mutate(appended, "DELETE FROM events")
+    mutate(appended, "DELETE FROM turns")
+    mutate(appended, "DELETE FROM artifacts")
+    mutate(appended, "DELETE FROM runs")
+    empty_diag = inspect.diagnose(appended)
+    assert not empty_diag["ok"] and empty_diag["format"] == "mfr.diagnose/1"
+    assert empty_diag["error"]["reason"] == "no_runs"
+    for command in ("doctor", "explain", "turns"):
+        empty_cli = cli(tmp_path, command, appended, "--last")
+        assert empty_cli.returncode == 1 and "no_runs" in empty_cli.stdout
 
 
 def test_latest_matching_turn_is_explicit_and_old_order_is_preserved(tmp_path):

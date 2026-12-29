@@ -251,14 +251,13 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
     directory.mkdir()
     not_sqlite = tmp_path / f"{PATH_SENTINEL}-text.sqlite"
     not_sqlite.write_text("this is not a database\n" * 20, encoding="utf-8")
-    open_wal = tmp_path / f"{PATH_SENTINEL}-open.sqlite"
-    open_wal.write_bytes(recording.read_bytes())
-    Path(str(open_wal) + "-wal").write_bytes(b"")
+    symlink = tmp_path / f"{PATH_SENTINEL}-symlink.sqlite"
+    symlink.symlink_to(recording)
     behavior = behavior_recording(tmp_path / f"{PATH_SENTINEL}-behavior.sqlite")
 
     outcomes = {name: startup(path, tmp_path) for name, path in (
         ("missing", missing), ("directory", directory), ("not_sqlite", not_sqlite),
-        ("open_wal", open_wal), ("behavior", behavior),
+        ("symlink", symlink), ("behavior", behavior),
     )}
     for name, outcome in outcomes.items():
         check.equal(outcome.returncode, 3, msg=f"{name}: the refusal keeps exit code 3.")
@@ -271,8 +270,8 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
     check.is_true("directory" in messages["directory"], msg="A directory is reported as a directory.")
     check.is_true("sqlite" in messages["not_sqlite"] and "not a" in messages["not_sqlite"],
                   msg="A non-database file is reported as not a SQLite recording.")
-    check.is_true("evidattice snapshot" in messages["open_wal"],
-                  msg="An open recording names the snapshot command as the remedy.")
+    check.is_true("symbolic link" in messages["symlink"],
+                  msg="A symbolic link is refused with a distinct message.")
     check.is_true("behavior" in messages["behavior"] and "legacy" in messages["behavior"],
                   msg="A behavior recording is identified and the message asks for a legacy input.")
 
@@ -305,26 +304,43 @@ def test_gate_tool_gives_the_verdict_and_run_id_is_optional(session):
 
 
 @pytest.mark.parametrize("population", [0, 2], ids=["zero-runs", "two-runs"])
-def test_run_is_never_guessed_unless_the_recording_holds_exactly_one(recording, tmp_path, population):
+def test_zero_and_multi_run_default_selection(recording, tmp_path, population):
     path = tmp_path / "runs.sqlite"
     shutil.copyfile(recording, path)
+    first_run = None
     with closing(sqlite3.connect(path)) as connection:
         if population == 0:
             connection.execute("DELETE FROM runs")
         else:
             connection.row_factory = sqlite3.Row
             row = dict(connection.execute("SELECT * FROM runs").fetchone())
+            first_run = row["run_id"]
             row["run_id"] = "second-run"
+            row["started_at"] = "9999-01-01T00:00:00Z"
             connection.execute("INSERT INTO runs (" + ",".join(row) + ") VALUES (" + ",".join("?" * len(row)) + ")", list(row.values()))
         connection.commit()
     before = path.read_bytes()
     current = Session(["mcp", str(path), "--allow-content"], tmp_path)
     try:
         current.initialize()
-        for name, arguments in (("gate", {}), ("find_turns", {}), ("explain_turn", {"turn_id": "t_any"}),
-                                ("trace_back", {"request_event_id": "e_any"}), ("read_payload", {"artifact_id": "a_any"})):
-            _, envelope = tool_text(current.request("tools/call", {"name": name, "arguments": arguments}))
-            check.equal((envelope["ok"], envelope.get("error", {}).get("reason")), (False, "ambiguous_run"), msg=name)
+        if population == 0:
+            for name, arguments in (("gate", {}), ("find_turns", {}), ("explain_turn", {"turn_id": "t_any"}),
+                                    ("trace_back", {"request_event_id": "e_any"}), ("read_payload", {"artifact_id": "a_any"})):
+                _, envelope = tool_text(current.request("tools/call", {"name": name, "arguments": arguments}))
+                check.equal((envelope["ok"], envelope.get("error", {}).get("reason")), (False, "no_runs"), msg=name)
+        else:
+            for name in ("gate", "find_turns"):
+                _, envelope = tool_text(current.request("tools/call", {"name": name, "arguments": {}}))
+                check.equal((envelope["ok"], envelope["scope"].get("run_id")), (True, "second-run"), msg=name)
+            for name, arguments, expected_reason in (
+                ("explain_turn", {"turn_id": "t_any"}, "unknown_turn"),
+                ("trace_back", {"request_event_id": "e_any"}, "unknown_event"),
+                ("read_payload", {"artifact_id": "a_any"}, "unknown_artifact"),
+            ):
+                _, envelope = tool_text(current.request("tools/call", {"name": name, "arguments": arguments}))
+                check.equal((envelope["ok"], envelope.get("error", {}).get("reason")), (False, expected_reason), msg=name)
+            _, historical = tool_text(current.request("tools/call", {"name": "find_turns", "arguments": {"run_id": first_run}}))
+            check.equal((historical["ok"], historical["scope"].get("run_id")), (True, first_run), msg="explicit run_id")
     finally:
         current.close()
     assert path.read_bytes() == before

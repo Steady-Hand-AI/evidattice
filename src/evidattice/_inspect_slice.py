@@ -292,7 +292,7 @@ def _slice(ctx, request_event_id, limit, max_depth):
     return data, shrink
 
 
-def slice(path, run_id, request_event_id, *, limit=1000, max_depth=12, max_output_bytes=65536, no_content=False, timeout=10.0):
+def slice(path, run_id=None, request_event_id=None, *, limit=1000, max_depth=12, max_output_bytes=65536, no_content=False, timeout=10.0):
     def validate():
         validate_int(limit, 1, 1000, "limit")
         validate_int(max_depth, 0, 12, "max_depth")

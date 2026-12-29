@@ -259,20 +259,20 @@ def runs(
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Page[_Run]]: ...
 def find_turns(
-    path: _Path, run_id: str, *, filters: _TurnFilters | None = None, limit: int = 50,
+    path: _Path, run_id: str | None = None, *, filters: _TurnFilters | None = None, limit: int = 50,
     cursor: str | None = None, max_output_bytes: int = 65536, no_content: bool = False,
     timeout: float = 10.0, last: bool = False,
 ) -> _Result[_Page[_TurnItem]]: ...
 def explain(
-    path: _Path, run_id: str, turn_id: str, model_call_id: str | None = None, *,
+    path: _Path, run_id: str | None = None, turn_id: str | None = None, model_call_id: str | None = None, *,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Explain]: ...
 def payload(
-    path: _Path, run_id: str, artifact_id: str, offset: int = 0, max_bytes: int = 4096, *,
+    path: _Path, run_id: str | None = None, artifact_id: str | None = None, offset: int = 0, max_bytes: int = 4096, *,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Payload]: ...
 def slice(
-    path: _Path, run_id: str, request_event_id: str, *, limit: int = 1000, max_depth: int = 12,
+    path: _Path, run_id: str | None = None, request_event_id: str | None = None, *, limit: int = 1000, max_depth: int = 12,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Slice]: ...
 @overload
@@ -287,7 +287,7 @@ def query(
     *, limit: int = 200, timeout: float = 10.0, max_output_bytes: int = 65536, no_content: bool = False,
 ) -> _Result[_Query]: ...
 def check(
-    path: _Path, run_id: str, expect: _Expected | None = None, *,
+    path: _Path, run_id: str | None = None, expect: _Expected | None = None, *,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_CheckData[_Verdict]]: ...
 def gate(

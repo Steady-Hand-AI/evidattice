@@ -1,6 +1,6 @@
 # MCP inspection server
 
-`evidattice mcp FILE` serves one closed recording to an MCP client over stdio, read-only, with the same bounded readers as the CLI. Server name: `evidattice-inspection`.
+`evidattice mcp FILE` serves one schema 6 recording (closed or live WAL) to an MCP client over stdio, read-only, with the same bounded readers as the CLI. Server name: `evidattice-inspection`.
 
 ## Configure a host
 
@@ -57,9 +57,10 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 
 - Launch it from the client; stdout is protocol only, startup errors go to stderr.
 - The operator chooses the file at startup. No tool can select another file, run SQL, write, snapshot or record.
-- The file must be portable: a recording with WAL or SHM files is refused. For a recording that is still open, run `evidattice snapshot SOURCE COPY` (or `inspect.snapshot(source, new_output, timeout=10.0)`) and serve the copy. Never delete WAL or SHM files by hand.
-- Each call rechecks the file and fails if its inode, size or modification time changed.
-- A portable copy of an unfinished run is served as is; its `close_state` still says the run was open.
+- Both closed rollback-journal and live WAL schema 6 recordings are accepted read-only. If the recording receives new appended runs on the same file, subsequent calls see them immediately. Symlinks, directories, non-SQLite files, unsupported SQLite formats and schema 7 recordings are refused.
+- Each call checks that the file still has the same filesystem identity (device and inode) and fails with `recording_changed` if the file was replaced.
+- Use `evidattice snapshot SOURCE COPY` (or `inspect.snapshot(source, new_output, timeout=10.0)`) when you want a standalone frozen copy; never delete WAL or SHM files by hand.
+- An unfinished run is served as is; its `close_state` still says the run was open.
 
 ## Tools
 
@@ -80,14 +81,14 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 
 ## Investigate over MCP
 
-Each argument names the tool that supplies its identifier. Leave out `run_id` when the recording holds one run.
+Each argument names the tool that supplies its identifier. Leave out `run_id` to inspect the latest recorded run; pass a `run_id` from `list_runs` to inspect an earlier run.
 
 1. `gate` gives the verdict in `data.status`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer. A custom `expect` must include `model` and `host`. A custom `min_activity` needs a positive minimum for at least one activity besides `turns`. See `data.expectations` for the policy applied.
 2. `find_turns` shows `flags` and `turn.turn_id`. Use `filters` to narrow the list, for example `{"text_mismatch": true}`. `last: true` returns the newest turn.
 3. `explain_turn` takes `turn_id` and returns `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for details.
 4. `trace_back` takes `request_event_id` and returns the events, artifacts and links behind one model request.
 5. `summarize_problems` lists capture gaps, the same view as `doctor`. An empty result establishes only that this view has no items.
-6. `list_runs` supplies `data.items[].run_id` when the recording holds several runs. Pass the selected ID to the other tools.
+6. `list_runs` supplies `data.items[].run_id` when you want to inspect an earlier run in a multi-run recording. Pass the selected ID to the other tools.
 7. `read_payload` takes `artifact_id` and returns retained text. Start the server with `--allow-content` to enable it.
 
 ## Content
@@ -96,8 +97,8 @@ Without `--allow-content` there is no `read_payload` and other tools return no b
 
 ## Errors
 
-- Tool errors (bad arguments, unknown ID, ambiguous run, expired cursor, content not enabled) are ordinary MCP tool errors; fix the call and continue the session. An argument error names the missing argument or lists the accepted ones, without echoing caller input.
-- Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a file that is not SQLite, a nonportable recording, or an incompatible recording profile. For a behavior recording, choose a closed legacy schema-6 file instead.
+- Tool errors (bad arguments, unknown ID, no recorded runs, expired cursor, content not enabled) are ordinary MCP tool errors; fix the call and continue the session. An argument error names the missing argument or lists the accepted ones, without echoing caller input.
+- Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a symbolic link, a file that is not SQLite, an unsupported SQLite format, or an incompatible recording profile. For a behavior recording, choose a legacy schema-6 file instead.
 - Without the MCP SDK the command exits 1 and names the extra to install.
 
 The [example client](examples.md) `examples/inspect_recording.py` launches the server and expects the two model calls and raw text mismatch from `tool_roundtrip.py`. It does not call `gate`.

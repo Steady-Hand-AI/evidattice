@@ -1,5 +1,5 @@
 """One conservative host-evidence policy over a complete owned read snapshot."""
-from ._inspect_common import InspectionError, invalid, json_object, run_read, validate_int
+from ._inspect_common import invalid, json_object, run_read, validate_int
 from ._inspect_checks import _check, _count, _item, _status
 from ._inspect_diagnostics import _preparation
 from ._inspect_records import event_complete
@@ -111,11 +111,6 @@ def _gate_relation(ctx, run_id, link):
 
 
 def _gate(ctx, expect, minimum, answers):
-    if ctx.run_id is None:
-        rows = ctx.connection.execute("SELECT run_id FROM runs LIMIT 2").fetchall()
-        if len(rows) != 1:
-            raise InspectionError("invalid_request", "ambiguous_run", "Select an explicit run when the recording does not contain exactly one run.")
-        ctx.scope["run_id"] = ctx.run_id = rows[0]["run_id"]
     data, shrink = _check(ctx, expect, dispatch_comparisons=False, link_validator=_gate_relation)
     items, stats = data["items"], data["stats"]
     extra = {name: _item(name, unit) for name, unit in (
@@ -254,6 +249,6 @@ def gate(path, run_id=None, *, expect=None, min_activity=None, answers="all", ma
         if not any(value > 0 for name, value in min_activity.items() if name != "turns"):
             invalid("invalid_activity", "At least one non-turn activity minimum must be positive; for example --min-answer-occurrences 1.")
 
-    return run_read("gate", path, {} if run_id is None else {"run_id": run_id},
+    return run_read("gate", path, {"run_id": run_id},
                     lambda ctx: _gate(ctx, expect, min_activity, answers), max_output_bytes=max_output_bytes,
                     no_content=True, timeout=timeout, validate=validate)

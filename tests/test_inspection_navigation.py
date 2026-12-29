@@ -117,8 +117,13 @@ def test_schema_exact_discovery_contract():
         check.equal(item["cli"], cli, msg=f"{name} advertises its assigned CLI spelling")
         check.equal(item["python"], name, msg=f"{name} advertises its public Python entry")
         check.is_true(callable(getattr(inspect, name)), msg=f"The advertised public {name} function is installed")
-    check.equal(data["operations"]["payload"]["optional_defaults"], {"offset": 0, "max_bytes": 4096, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Payload defaults are explicit and match the public signature")
-    check.equal(data["operations"]["find_turns"]["optional_defaults"], {"filters": None, "limit": 50, "cursor": None, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Turn pagination defaults agree with the public API")
+    check.equal(data["operations"]["check"]["required"], ["path"], msg="Check requires only the recording path when run_id defaults to latest")
+    check.equal(data["operations"]["find_turns"]["required"], ["path"], msg="Turn discovery requires only the recording path when run_id defaults to latest")
+    check.equal(data["operations"]["explain"]["required"], ["path"], msg="Explain requires only the recording path when run_id and turn_id default to latest")
+    check.equal(data["operations"]["payload"]["required"], ["path", "artifact_id"], msg="Payload still requires an explicit artifact ID")
+    check.equal(data["operations"]["slice"]["required"], ["path", "request_event_id"], msg="Slice still requires an explicit request event ID")
+    check.equal(data["operations"]["payload"]["optional_defaults"], {"run_id": None, "offset": 0, "max_bytes": 4096, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Payload defaults are explicit and match the public signature")
+    check.equal(data["operations"]["find_turns"]["optional_defaults"], {"run_id": None, "filters": None, "limit": 50, "cursor": None, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Turn pagination defaults agree with the public API")
     check.equal(data["limits"]["max_output_bytes"], {"default": 65536, "min": 1024, "max": 1048576}, msg="Encoded output limits include exact minimum/default/maximum")
     check.equal(data["limits"]["payload_bytes"], {"default": 4096, "min": 4, "max": 65536}, msg="Content budgets are separate from display-string limits")
     check.equal(data["limits"]["display_string_bytes"], 512, msg="Metadata strings expose the pinned UTF-8 display cap")
@@ -570,3 +575,86 @@ def test_read_only_special_path_and_accepted_file_identity(tmp_path):
     refused(inspect.runs(path.as_uri() + "?mode=rw"), "invalid_request")
     check.equal(hashlib.sha256(path.read_bytes()).hexdigest(), before, msg="Escaped read-only access leaves the complete recording byte-identical")
     check.equal(hashlib.sha256(INTEGRATION.read_bytes()).hexdigest(), accepted_before, msg="Accepted original fixtures are never rewritten by reader controls")
+
+
+def test_multi_run_latest_default_and_explicit_selection(tmp_path):
+    path = tmp_path / "multi-run.sqlite"
+    recorded = []
+    for label in ("first-run-turn", "second-run-turn"):
+        recorder = Recorder(path, capture="content", coverage=COVERAGE)
+        try:
+            with recorder.turn(label) as turn:
+                accepted(turn.receipt)
+                request, _, _ = model_pair(recorder)
+            recorded.append((recorder.capture_scope().run_id, turn.receipt.turn_id, request.event_id))
+        finally:
+            assert recorder.close().portable
+    (run1, turn1, req1), (run2, turn2, req2) = recorded
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        art1 = connection.execute("SELECT prompt_ref FROM turns WHERE run_id=? AND turn_id=?", (run1, turn1)).fetchone()[0]
+        art2 = connection.execute("SELECT prompt_ref FROM turns WHERE run_id=? AND turn_id=?", (run2, turn2)).fetchone()[0]
+
+    for call, op in (
+        (lambda: inspect.check(path), "check"),
+        (lambda: inspect.find_turns(path), "find_turns"),
+        (lambda: inspect.explain(path), "explain"),
+        (lambda: inspect.explain(path, turn_id=turn2), "explain"),
+        (lambda: inspect.payload(path, artifact_id=art2), "payload"),
+        (lambda: inspect.slice(path, request_event_id=req2), "slice"),
+        (lambda: inspect.gate(path, expect=["model", "host"], min_activity={"model_requests": 1}), "gate"),
+    ):
+        result = call()
+        success(result, op)
+        check.equal(result["scope"]["run_id"], run2, msg=f"{op} defaults to the latest recorded run")
+    explained = inspect.explain(path)
+    check.equal(explained["scope"], {"run_id": run2, "turn_id": turn2}, msg="explain(path) selects latest run and latest turn atomically")
+    diagnosed = inspect.diagnose(path)
+    check.is_true(diagnosed["ok"] and diagnosed["scope"]["run_id"] == run2, msg="diagnose defaults to the latest recorded run")
+
+    # Existing 3-positional-arg calls and explicit historical run selection stay backward-compatible.
+    check.equal(success(inspect.check(path, run1), "check")["run"]["run_id"], run1)
+    check.equal(success(inspect.find_turns(path, run1), "find_turns")["items"][0]["turn"]["turn_id"], turn1)
+    check.equal(success(inspect.explain(path, run1, turn1), "explain")["turn"]["turn_id"], turn1)
+    check.equal(success(inspect.payload(path, run1, art1), "payload")["artifact"]["run_id"], run1)
+    check.equal(success(inspect.slice(path, run1, req1), "slice")["root_request_event_id"], req1)
+    check.equal(inspect.diagnose(path, run1)["scope"]["run_id"], run1)
+
+    # Tied started_at breaks by rowid DESC so the most recently inserted run wins.
+    mutate(path, "UPDATE runs SET started_at='2026-01-01T00:00:00Z'")
+    check.equal(inspect.check(path)["scope"]["run_id"], run2, msg="Tied started_at selects the highest rowid")
+
+    # A run with zero turns returns unknown_turn / no_turns when turn_id is omitted.
+    empty_turn_run = Recorder(path, capture="content", coverage=COVERAGE)
+    run3 = empty_turn_run.capture_scope().run_id
+    assert empty_turn_run.close().portable
+    refused(inspect.explain(path), "unknown_turn", "no_turns")
+    refused(inspect.explain(path, run3), "unknown_turn", "no_turns")
+
+
+def test_zero_run_db_returns_no_runs_and_missing_target_ids_fail_before_open(tmp_path):
+    absent = tmp_path / "absent.sqlite"
+    refused(inspect.payload(absent), "invalid_request", "invalid_artifact_id")
+    refused(inspect.payload(absent, "r_any"), "invalid_request", "invalid_artifact_id")
+    refused(inspect.slice(absent), "invalid_request", "invalid_request_event_id")
+    refused(inspect.slice(absent, "r_any"), "invalid_request", "invalid_request_event_id")
+    check.is_false(absent.exists(), msg="Missing target ID validation precedes file open")
+
+    path = copied(tmp_path, "zero-runs.sqlite")
+    with closing(sqlite3.connect(path)) as connection:
+        for table in ("links", "operations", "findings", "events", "turns", "artifacts", "runs"):
+            connection.execute("DELETE FROM " + table)
+        connection.commit()
+    check.equal(success(inspect.runs(path), "runs")["items"], [], msg="runs() succeeds on a 0-run recording")
+    check.equal(success(inspect.query(path, "SELECT count(*) FROM runs"), "query")["rows"], [[0]], msg="query() succeeds on a 0-run recording")
+    for result in (
+        inspect.check(path),
+        inspect.find_turns(path),
+        inspect.explain(path),
+        inspect.payload(path, artifact_id="a_any"),
+        inspect.slice(path, request_event_id="e_any"),
+        inspect.gate(path, expect=["model", "host"], min_activity={"model_requests": 1}),
+    ):
+        refused(result, "invalid_request", "no_runs")
+    diagnosed = inspect.diagnose(path)
+    check.equal((diagnosed["ok"], diagnosed["format"], diagnosed["error"]["code"], diagnosed["error"]["reason"]),
+                (False, "mfr.diagnose/1", "invalid_request", "no_runs"))

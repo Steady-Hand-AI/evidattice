@@ -163,7 +163,7 @@ def _turn_facts(ctx, run_id, turn_id):
             "counts": counts, "flags": flags}
 
 
-def find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
+def find_turns(path, run_id=None, *, filters=None, limit=50, cursor=None, max_output_bytes=65536,
                no_content=False, timeout=10.0, last=False, _text=False):
     normalized = {}
     def validate():
@@ -175,7 +175,7 @@ def find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_
     def work(ctx):
         binding = _cursor_scope(ctx, normalized, ["started_at", "turn_id"])
         previous = _read_cursor(cursor, binding)
-        statement, params = "SELECT * FROM turns WHERE run_id=?", [run_id]
+        statement, params = "SELECT * FROM turns WHERE run_id=?", [ctx.run_id]
         if previous is not None:
             statement += " AND (started_at,turn_id)>(?,?)"
             params.extend(previous)
@@ -188,7 +188,7 @@ def find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_
         try:
             for row in raw:
                 ctx.check_deadline()
-                facts = _turn_facts(ctx, run_id, row["turn_id"])
+                facts = _turn_facts(ctx, ctx.run_id, row["turn_id"])
                 if any(facts["flags"][name] != normalized[name] for name in FLAG_NAMES if name in normalized):
                     continue
                 selected.append((row, facts))
@@ -204,11 +204,11 @@ def find_turns(path, run_id, *, filters=None, limit=50, cursor=None, max_output_
             ordering.append((row["started_at"], row["turn_id"]))
         data, shrink = _page(ctx, items, ordering, len(selected) > limit, binding)
         if _text and not items:
-            run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
             if is_proxy_coverage(json_object(run["coverage_json"])):
                 data["proxy_scope"] = True
                 if not last and cursor is None and not normalized:
-                    return _proxy_operations(ctx, run_id, limit, data)
+                    return _proxy_operations(ctx, ctx.run_id, limit, data)
         return data, shrink
     return run_read("find_turns", path, {"run_id": run_id}, work, max_output_bytes=max_output_bytes,
                     no_content=no_content, timeout=timeout, validate=validate)
@@ -332,16 +332,34 @@ def _call_detail(ctx, run_id, call_id, facts):
     return arrays
 
 
-def explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0):
-    scope = {"run_id": run_id, "turn_id": turn_id}
+def explain(path, run_id=None, turn_id=None, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0):
+    scope = {"run_id": run_id}
+    if turn_id is not None:
+        scope["turn_id"] = turn_id
     if model_call_id is not None:
         scope["model_call_id"] = model_call_id
 
     def work(ctx):
-        turn = ctx.connection.execute("SELECT * FROM turns WHERE run_id=? AND turn_id=?", (run_id, turn_id)).fetchone()
-        if turn is None:
-            raise InspectionError("unknown_turn", "unknown_turn", "The selected turn is unavailable in this run.")
-        facts = _turn_facts(ctx, run_id, turn_id)
+        if turn_id is None:
+            turn = ctx.connection.execute(
+                "SELECT * FROM turns WHERE run_id=? ORDER BY started_at DESC,turn_id DESC LIMIT 1",
+                (ctx.run_id,),
+            ).fetchone()
+            if turn is None:
+                raise InspectionError("unknown_turn", "no_turns", "The selected run has no recorded turns.")
+            selected_turn_id = turn["turn_id"]
+        else:
+            selected_turn_id = turn_id
+            turn = ctx.connection.execute(
+                "SELECT * FROM turns WHERE run_id=? AND turn_id=?",
+                (ctx.run_id, selected_turn_id),
+            ).fetchone()
+            if turn is None:
+                raise InspectionError("unknown_turn", "unknown_turn", "The selected turn is unavailable in this run.")
+        ctx.scope = {"run_id": ctx.run_id, "turn_id": selected_turn_id}
+        if model_call_id is not None:
+            ctx.scope["model_call_id"] = model_call_id
+        facts = _turn_facts(ctx, ctx.run_id, selected_turn_id)
         summaries = [item[1] for item in sorted(_call_summary(ctx, identifier, facts) for identifier in facts["calls"])]
         if model_call_id is not None and model_call_id not in facts["calls"]:
             raise InspectionError("unknown_event", "unknown_model_call", "The selected model call is unavailable in this turn.")
@@ -354,7 +372,7 @@ def explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536
         selected = [row for row in summaries if row["model_call_id"] == model_call_id] if model_call_id is not None else summaries[:50]
         data = {"turn": turn_record(ctx, turn, "/turn"), "counts": facts["counts"], "flags": facts["flags"],
                 "calls": selected, "unassigned_operations": unassigned[:200],
-                "detail": _call_detail(ctx, run_id, model_call_id, facts) if model_call_id is not None else None}
+                "detail": _call_detail(ctx, ctx.run_id, model_call_id, facts) if model_call_id is not None else None}
 
         def shrink():
             if data["detail"] is not None:
@@ -373,13 +391,13 @@ def explain(path, run_id, turn_id, model_call_id=None, *, max_output_bytes=65536
     return run_read("explain", path, scope, work, max_output_bytes=max_output_bytes, no_content=no_content, timeout=timeout)
 
 
-def payload(path, run_id, artifact_id, offset=0, max_bytes=4096, *, max_output_bytes=65536, no_content=False, timeout=10.0):
+def payload(path, run_id=None, artifact_id=None, offset=0, max_bytes=4096, *, max_output_bytes=65536, no_content=False, timeout=10.0):
     def validate():
         validate_int(offset, 0, 2 ** 63 - 1, "offset")
         validate_int(max_bytes, 4, 65536, "max_bytes")
 
     def work(ctx):
-        row = ctx.connection.execute("SELECT * FROM artifacts WHERE run_id=? AND artifact_id=?", (run_id, artifact_id)).fetchone()
+        row = ctx.connection.execute("SELECT * FROM artifacts WHERE run_id=? AND artifact_id=?", (ctx.run_id, artifact_id)).fetchone()
         if row is None:
             raise InspectionError("unknown_artifact", "unknown_artifact", "The selected artifact is unavailable in this run.")
         if row["body_text"] is None:
@@ -435,11 +453,11 @@ def payload(path, run_id, artifact_id, offset=0, max_bytes=4096, *, max_output_b
 def schema():
     common = {"max_output_bytes": 65536, "no_content": False}
     specifications = [
-        ("check", "check", ["path", "run_id"], {"expect": None, "timeout": 10.0, **common}, "reader"),
-        ("find_turns", "turns", ["path", "run_id"], {"filters": None, "limit": 50, "cursor": None, "timeout": 10.0, **common}, "reader"),
-        ("explain", "explain", ["path", "run_id", "turn_id"], {"model_call_id": None, "timeout": 10.0, **common}, "reader"),
-        ("payload", "payload", ["path", "run_id", "artifact_id"], {"offset": 0, "max_bytes": 4096, "timeout": 10.0, **common}, "reader"),
-        ("slice", "slice", ["path", "run_id", "request_event_id"], {"limit": 1000, "max_depth": 12, "timeout": 10.0, **common}, "reader"),
+        ("check", "check", ["path"], {"run_id": None, "expect": None, "timeout": 10.0, **common}, "reader"),
+        ("find_turns", "turns", ["path"], {"run_id": None, "filters": None, "limit": 50, "cursor": None, "timeout": 10.0, **common}, "reader"),
+        ("explain", "explain", ["path"], {"run_id": None, "turn_id": None, "model_call_id": None, "timeout": 10.0, **common}, "reader"),
+        ("payload", "payload", ["path", "artifact_id"], {"run_id": None, "offset": 0, "max_bytes": 4096, "timeout": 10.0, **common}, "reader"),
+        ("slice", "slice", ["path", "request_event_id"], {"run_id": None, "limit": 1000, "max_depth": 12, "timeout": 10.0, **common}, "reader"),
         ("query", "sql", ["path", "sql"], {"params": None, "limit": 200, "timeout": 10.0, **common}, "reader"),
         ("runs", "runs", ["path"], {"limit": 50, "cursor": None, "timeout": 10.0, **common}, "helper"),
         ("schema", "schema", [], {}, "helper"),

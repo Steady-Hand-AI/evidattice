@@ -952,20 +952,23 @@ def test_cli_run_inference_uses_exact_database_cardinality(command_recording, en
                                ("other-run", "later", "{}", "{}", "{}"))
         connection.commit()
     process, listed = _command(entry, ["runs", path, "--limit", "1"], cwd)
-    assert listed["ok"], "Discovery must work before selected-run inference is assessed."
-    check.equal(process.returncode, 0, msg="Even empty or ambiguous run populations remain discoverable.")
+    assert listed["ok"], "Discovery must work before selected-run resolution is assessed."
+    check.equal(process.returncode, 0, msg="Even empty or multi-run populations remain discoverable.")
     process, selected = _command(entry, ["turns", path, "--limit", "1"], cwd)
-    if population == 1:
+    if population == 0:
+        _refusal(process, selected, "find_turns", reason="no_runs")
+    elif population == 1:
         assert selected["ok"], "Exactly one stored run permits omitted --run selection."
         check.equal(selected["scope"]["run_id"], symbols["R"], msg="Automatic selection uses the actual sole stored identity.")
         check.equal(process.returncode, 0, msg="A single-run inferred navigation command succeeds.")
     else:
-        _refusal(process, selected, "find_turns", reason="ambiguous_run")
-        check.is_in("evidattice runs", selected["error"]["message"], msg="Ambiguous or empty inference gives the required discovery guidance.")
-        if population == 2:
-            process, explicit = _command(entry, ["turns", path, "--run", symbols["R"], "--limit", "1"], cwd)
-            assert explicit["ok"], "An explicit valid run must remain usable in a multi-run recording."
-            check.equal(process.returncode, 0, msg="Limited discovery pages cannot prevent explicit run selection.")
+        assert selected["ok"], "Omitting --run on a multi-run recording selects the latest run."
+        check.equal(selected["scope"]["run_id"], "other-run", msg="Latest-run selection uses started_at DESC, rowid DESC.")
+        check.equal(process.returncode, 0, msg="A multi-run navigation command succeeds with default latest run.")
+        process, explicit = _command(entry, ["turns", path, "--run", symbols["R"], "--limit", "1"], cwd)
+        assert explicit["ok"], "An explicit valid run must remain usable in a multi-run recording."
+        check.equal(explicit["scope"]["run_id"], symbols["R"], msg="Explicit --run selects an earlier run.")
+        check.equal(process.returncode, 0, msg="Limited discovery pages cannot prevent explicit run selection.")
 
 
 @pytest.mark.parametrize("case,operation,code,reason", [

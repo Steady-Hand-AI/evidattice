@@ -9,7 +9,7 @@ import sys
 from . import __version__
 from . import inspect
 from ._inspect_common import (DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, RECORDING_ERROR_CODES,
-                              InspectionError, encode, error_envelope, recording_profile, run_read,
+                              InspectionError, encode, error_envelope, recording_profile,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
@@ -49,7 +49,7 @@ Agents
 runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
 can select a recording from a directory.
 They skip verified schema 7 recordings and print the selected path on stderr.
-The MCP server needs one closed schema 6 file.
+The MCP server needs one schema 6 file (closed or live WAL).
 {_DISCOVERY}"""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
@@ -127,7 +127,7 @@ def _timeout(parser):
 
 def _run_options(parser):
     _common(parser)
-    parser.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
+    parser.add_argument("--run", help="Run ID from evidattice runs; defaults to the latest recorded run.")
     _timeout(parser)
 
 
@@ -222,7 +222,7 @@ def _parser():
                          "Python inspect.gate requires explicit expect (including model and host)\n"
                          "and min_activity. Custom minima need a positive count beyond turns.")
     gate.add_argument("database", help=_DATABASE)
-    gate.add_argument("--run", help="Run ID from evidattice runs; needed when the recording holds several runs.")
+    gate.add_argument("--run", help="Run ID from evidattice runs; defaults to the latest recorded run.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
     gate.add_argument("--text", action="store_true", help="Render the completed verdict, scope and bounded evidence witnesses.")
     gate.add_argument("--expect", help="Comma-separated boundaries that must be covered, including model and host (default model,host,mcp).")
@@ -235,8 +235,8 @@ def _parser():
                       help="Maximum output size in UTF-8 bytes (1024 to 1048576; default 65536).")
     mcp = add("mcp", "Serve one recording to an MCP client, read-only.",
               "Exit codes: 0 after the client disconnects; 1 the MCP extra is not installed; 3 the recording is "
-              "missing, not a database or not portable.", "FILE")
-    mcp.add_argument("database", help="One closed, portable recording file to serve.")
+              "missing, unreadable, or incompatible.", "FILE")
+    mcp.add_argument("database", help="One schema 6 recording file (closed or live WAL) to serve.")
     mcp.add_argument("--allow-content", action="store_true", help="Enable explicit retained-payload reads; other tools still omit bodies.")
     commands.add_parser("proxy", help="Record one stdio MCP server by wrapping its launch command.")
     commands.add_parser("demo", help="Write four example recordings and print how to inspect them.")
@@ -323,17 +323,6 @@ def _validate_scoped(args):
         validate_int(args.max_depth, 0, 12, "max_depth")
 
 
-def _infer_run(args):
-    def select(ctx):
-        rows = ctx.connection.execute("SELECT run_id FROM runs LIMIT 2").fetchall()
-        if len(rows) != 1:
-            raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use evidattice runs and select --run explicitly.")
-        return {"run_id": rows[0]["run_id"]}
-
-    return run_read(_operation(args.command), args.database, {}, select,
-                    max_output_bytes=args.max_output_bytes, no_content=args.no_content, timeout=args.timeout)
-
-
 def _scoped(args, run_id):
     common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content, "timeout": args.timeout}
     if args.command == "check":
@@ -341,18 +330,20 @@ def _scoped(args, run_id):
     if args.command == "turns":
         return inspect.find_turns(args.database, run_id, filters=_filters(args),
                                   limit=args.limit, cursor=args.cursor, last=args.last, _text=args.text, **common)
-    if args.command in {"explain", "doctor"} and args.last:
-        selected = inspect.find_turns(args.database, run_id, last=True, **common)
-        if not selected["ok"]:
-            selected["operation"] = _operation(args.command)
-            return selected
-        if not selected["data"]["items"]:
-            return error_envelope(_operation(args.command), "unknown_turn", "no_turns", "The selected run has no recorded turns.")
-        args.turn = selected["data"]["items"][0]["turn"]["turn_id"]
     if args.command == "explain":
         return inspect.explain(args.database, run_id, args.turn, args.model_call, **common)
     if args.command == "doctor":
-        return inspect.diagnose(args.database, run_id, turn_id=args.turn, limit=args.limit, **common)
+        turn_id = args.turn
+        if args.last:
+            selected = inspect.find_turns(args.database, run_id, last=True, **common)
+            if not selected["ok"]:
+                selected["operation"] = "diagnose"
+                return selected
+            if not selected["data"]["items"]:
+                return error_envelope("diagnose", "unknown_turn", "no_turns", "The selected run has no recorded turns.")
+            run_id = selected["scope"]["run_id"]
+            turn_id = selected["data"]["items"][0]["turn"]["turn_id"]
+        return inspect.diagnose(args.database, run_id, turn_id=turn_id, limit=args.limit, **common)
     if args.command == "payload":
         return inspect.payload(args.database, run_id, args.artifact_id, args.offset, args.max_bytes, **common)
     return inspect.slice(args.database, run_id, args.request_event_id, limit=args.limit,
@@ -434,13 +425,7 @@ def _dispatch(args):
     _validate_scoped(args)
     if args.command == "payload" and args.no_content:
         return error_envelope("payload", "content_disabled", "no_content", "Explicit content access is disabled by this output policy.")
-    run_id = args.run
-    if run_id is None:
-        selected = _infer_run(args)
-        if not selected["ok"]:
-            return selected
-        run_id = selected["data"]["run_id"]
-    return _scoped(args, run_id)
+    return _scoped(args, args.run)
 
 
 def exit_status(result):

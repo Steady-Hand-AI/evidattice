@@ -138,22 +138,14 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
     ``limit`` (1..200) bounds inspected events, displayed diagnostics and
     preparations separately. Source validation for a selected preparation is
     complete or times out; a source sample never earns a positive explanation.
-    Omitting ``run_id`` requires exactly one recorded run.
+    Omitting ``run_id`` selects the latest recorded run.
     """
-    scope = {}
-    if run_id is not None:
-        scope["run_id"] = run_id
+    scope = {"run_id": run_id}
     if turn_id is not None:
         scope["turn_id"] = turn_id
 
     def work(ctx):
-        selected_run = run_id
-        if selected_run is None:
-            rows = ctx.connection.execute("SELECT run_id FROM runs LIMIT 2").fetchall()
-            if len(rows) != 1:
-                raise InspectionError("invalid_request", "ambiguous_run", "The recording does not contain exactly one run; use evidattice runs and select --run explicitly.")
-            selected_run = rows[0]["run_id"]
-            ctx.scope["run_id"] = ctx.run_id = selected_run
+        selected_run = ctx.run_id
         run = ctx.connection.execute("SELECT * FROM runs WHERE run_id=?", (selected_run,)).fetchone()
         if turn_id is not None and ctx.connection.execute("SELECT 1 FROM turns WHERE run_id=? AND turn_id=?", (selected_run, turn_id)).fetchone() is None:
             raise InspectionError("unknown_turn", "unknown_turn", "The selected turn is unavailable in this run.")
