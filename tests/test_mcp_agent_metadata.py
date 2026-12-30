@@ -19,7 +19,6 @@ from pytest_check import check
 
 import evidattice
 
-from .recordings import behavior_recording
 from .test_agent_guide import fenced, guide_linked_section
 
 DEFAULT_TOOLS = {"gate", "summarize_problems", "list_runs", "find_turns", "explain_turn", "trace_back"}
@@ -255,11 +254,14 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
     not_sqlite.write_text("this is not a database\n" * 20, encoding="utf-8")
     symlink = tmp_path / f"{PATH_SENTINEL}-symlink.sqlite"
     symlink.symlink_to(recording)
-    behavior = behavior_recording(tmp_path / f"{PATH_SENTINEL}-behavior.sqlite")
+    wrong_version = tmp_path / f"{PATH_SENTINEL}-wrong-version.sqlite"
+    wrong_version.write_bytes(recording.read_bytes())
+    with closing(sqlite3.connect(wrong_version)) as connection:
+        connection.execute("PRAGMA user_version = 7")
 
     outcomes = {name: startup(path, tmp_path) for name, path in (
         ("missing", missing), ("directory", directory), ("not_sqlite", not_sqlite),
-        ("symlink", symlink), ("behavior", behavior),
+        ("symlink", symlink), ("wrong_version", wrong_version),
     )}
     for name, outcome in outcomes.items():
         check.equal(outcome.returncode, 3, msg=f"{name}: the refusal keeps exit code 3.")
@@ -274,15 +276,18 @@ def test_startup_refusals_are_distinct_and_actionable(recording, tmp_path):
                   msg="A non-database file is reported as not a SQLite recording.")
     check.is_true("symbolic link" in messages["symlink"],
                   msg="A symbolic link is refused with a distinct message.")
-    check.is_true("behavior" in messages["behavior"] and "legacy" in messages["behavior"],
-                  msg="A behavior recording is identified and the message asks for a legacy input.")
+    check.is_true("schema version 6" in messages["wrong_version"],
+                  msg="A wrong schema version reports that database schema version 6 is required.")
 
 
-def test_startup_refuses_foreign_application_id(recording, tmp_path):
+@pytest.mark.parametrize("application_id", [0x51525354, 0x46524248], ids=["foreign", "retired-schema7"])
+def test_startup_refuses_foreign_application_id(recording, tmp_path, application_id):
     foreign = tmp_path / f"{PATH_SENTINEL}-foreign.sqlite"
     foreign.write_bytes(recording.read_bytes())
     with closing(sqlite3.connect(foreign)) as connection:
-        connection.execute("PRAGMA application_id = 0x51525354")
+        connection.execute(f"PRAGMA application_id = {application_id}")
+        if application_id == 0x46524248:
+            connection.execute("PRAGMA user_version = 7")
     before = foreign.read_bytes()
     outcome = startup(foreign, tmp_path)
     assert outcome.returncode == 3 and outcome.stdout == ""

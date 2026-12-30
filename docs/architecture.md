@@ -2,7 +2,7 @@
 
 Evidattice captures explicit observations at the model, host and MCP boundaries of a host application, stores them in one SQLite file, and reads that file back without changing it. The host owns its native work; the recorder owns bounded capture and its recording. The [one-page diagram](architecture.html) shows the same structure at a glance.
 
-For schema 7 scenario recordings, see the [agent guide](agent-guide.md) and [`src/evidattice/schema_behavior.sql`](../src/evidattice/schema_behavior.sql).
+For pytest and `BehaviorRecorder` scenario recordings in the same schema 6 format, see the [agent guide](agent-guide.md).
 
 ```text
 host ──► AgentRecorder / adapters / Recorder / proxy ──► admission ──► FIFO writer ──► SQLite (schema 6)
@@ -16,7 +16,7 @@ Python modules are under `src/evidattice/`.
 
 | Layer | Files | Responsibility |
 |---|---|---|
-| Host facade | `easy.py` | `AgentRecorder`: conversations, attempts, bindings, replay keys. The host executes; the facade records. |
+| Host facade | `easy.py`, `behavior.py`, `pytest_scope.py` | `AgentRecorder`, `BehaviorRecorder`, and the pytest11 plugin over core `Recorder`. |
 | Public capture | `__init__.py`, `_recorder.py`, `_types.py`, `_config.py` | `Recorder`, scopes, receipts, admission, health, shutdown |
 | Capture preparation | `_capture.py`, `_artifacts.py`, `_values.py` | Validate and freeze JSON, build envelopes, comparison projections, retention and request manifests |
 | Writer | `_storage.py` | The single write connection, path resolution, FIFO transactions, identities, finalization |

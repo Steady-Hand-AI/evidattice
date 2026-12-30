@@ -326,19 +326,20 @@ def test_no_arguments_prints_where_to_start(tmp_path):
 
 
 @pytest.mark.parametrize("arguments", [[], ["--help"]])
-def test_schema_7_routes_precede_the_demo(arguments, tmp_path):
+def test_behavior_and_pytest_routes_precede_the_demo(arguments, tmp_path):
     from .test_agent_guide import guide_text, section
 
     result = cli(arguments, tmp_path)
     assert result.returncode == 0 and result.stderr == ""
     start, demo, _ = result.stdout.partition("evidattice demo")
-    assert demo and "schema 7" in start and "read-only SQLite" in start
+    assert demo and "schema 6" in start and "read-only SQLite" in start
+    assert "schema 7" not in result.stdout.lower()
     guide = f"https://github.com/Steady-Hand-AI/evidattice/blob/{evidattice.__version__}/docs/agent-guide.md#"
     for source, anchor in (("pytest", "record-a-test-with-pytest"),
                            ("BehaviorRecorder", "record-typed-behavior-facts")):
         assert source in start and guide + anchor in start.split()
         assert "mode=ro" in section(guide_text(), anchor)
-    assert "gate DIR" in result.stdout and "schema 6" in result.stdout and "stderr" in result.stdout
+    assert "schema 6" in result.stdout and "stderr" in result.stdout
 
 
 def test_schema_and_gate_help_explain_discovery_and_policy(tmp_path):

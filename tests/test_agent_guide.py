@@ -240,12 +240,18 @@ def test_typed_measurements_can_be_read_without_pytest(tmp_path):
     assert output.splitlines() == ["10.00", "subtotal present 10", "tax missing None"]
     recording, = recordings_under(tmp_path)
     with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA application_id").fetchone() == (0,)
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
         assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
-        rows = db.execute("SELECT metric_key, m.status, m.value_type, value_text, reason "
-                          "FROM measurements m JOIN metric_definitions USING (definition_id) ORDER BY metric_key")
+        assert db.execute("SELECT count(*) FROM operations").fetchone() == (0,)
+        rows = db.execute(
+            "SELECT e.name, e.state, json_extract(e.details_json, '$.value_type'), "
+            "json_extract(a.body_text, '$'), json_extract(e.details_json, '$.reason') "
+            "FROM events e LEFT JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_id=e.payload_ref "
+            "WHERE e.kind='host.measurement' ORDER BY e.name"
+        )
         assert rows.fetchall() == [("subtotal", "present", "decimal", "10", None),
-                                   ("tax", "missing", "decimal", None, "missing_measurement")]
+                                   ("tax", "missing", "decimal", None, "not calculated")]
 
 
 def test_cli_quickstart_reads_the_demo(tmp_path):
@@ -257,54 +263,6 @@ def test_cli_quickstart_reads_the_demo(tmp_path):
     assert "No diagnostic items" in output
     result = json.loads(output.splitlines()[-1])
     assert result["ok"] is True and result["format"] == "mfr.diagnose/1"
-
-
-def test_guide_observes_committed_rows_and_truncation(tmp_path):
-    text = guide_text()
-    walkthrough = section(text, "observe-committed-rows-with-schema-7")
-    block, = fenced(walkthrough, "sh")
-    expected, = fenced(walkthrough, "text")
-    output = run_guide_block(tmp_path, block)
-    assert output == expected
-    root, = tmp_path.glob("widgets-*")
-    lines = output.splitlines()
-
-    def readonly(path):
-        return closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True))
-
-    assert not list(root.glob("*.sqlite-wal")) and not list(root.glob("*.sqlite-shm"))
-    for n in (1, 2):
-        for mode in ("off", "on"):
-            assert f"N={n} {mode} return={n} committed={n}" in lines
-            with readonly(root / f"{mode}-{n}.sqlite") as owner:
-                assert owner.execute("SELECT item FROM ledger").fetchall() == [("widget",)] * n
-
-        original = root / f"recording-{n}.sqlite"
-        copy = root / f"copy-{n}.sqlite"
-        assert not original.samefile(copy) and original.read_bytes() == copy.read_bytes()
-        with readonly(copy) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (7,)
-            assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
-            measurement, = db.execute(
-                "SELECT m.run_id, m.execution_id, m.witness_event_id, m.status, m.value_type, m.value_int, m.reason "
-                "FROM measurements m JOIN metric_definitions d USING (definition_id) "
-                "WHERE d.namespace='adapter' AND d.metric_key='state.rows' "
-                "AND m.origin='observed' AND m.source_id='adapter.state'"
-            )
-            coverage, = db.execute(
-                "SELECT status, reason, predicate_json FROM coverage WHERE source_id='adapter.state' "
-                "AND run_id=? AND execution_id=? AND completion_event_id=?", measurement[:3]
-            )
-            assert json.loads(coverage[2])["limit"] == 1
-            if n == 1:
-                assert coverage[:2] == ("complete", None)
-                assert measurement[3:] == ("present", "int", 1, None)
-                assert type(measurement[5]) is int
-                assert "schema 7 adapter.state observed state.rows complete present int 1 NULL" in lines
-            else:
-                assert coverage[:2] == ("partial", "state_read_truncated")
-                assert measurement[3:] == ("missing", "int", None, "state_read_truncated")
-                assert "schema 7 adapter.state observed state.rows partial missing int NULL state_read_truncated" in lines
 
 
 def test_first_use_preserves_the_result_and_reopens_the_new_recording(first_use, tmp_path):
@@ -429,12 +387,13 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
         assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]
 
 
-def test_readme_routes_schema_seven_to_closed_file_queries_before_the_demo():
+def test_readme_routes_pytest_and_behavior_to_closed_file_queries_before_the_demo():
     readme = README.read_text(encoding="utf-8")
     check.less(len(readme.split()), 1296)
     start, demo = readme.split("## Try the schema 6 demo")
     assert "evidattice demo" in demo
-    for term in ("pytest", "BehaviorRecorder", "schema 7", "closed", "read-only", "SQLite"):
+    assert "schema 7" not in readme.lower()
+    for term in ("pytest", "BehaviorRecorder", "schema 6", "closed", "read-only", "SQLite"):
         check.is_in(term, start)
     for anchor in ("record-a-test-with-pytest", "record-typed-behavior-facts"):
         assert any(link.endswith(f"/docs/agent-guide.md#{anchor}") for link in LINK.findall(start))

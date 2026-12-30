@@ -13,16 +13,16 @@ python -m pip install evidattice==0.5.28
 
 The core and CLI use only the standard library. Each example works without a checkout.
 
-**Recorded with pytest or `BehaviorRecorder`?** The first two guides show how to query the closed schema 7 file with a read-only SQLite connection. The CLI readers and MCP inspector require schema 6 host recordings.
+**Recorded with pytest or `BehaviorRecorder`?** All recorders write the same schema 6 SQLite format. The first two guides show how to query closed recordings with a read-only SQLite connection, or inspect them with the CLI and MCP server.
 
 | Task | What to look for |
 |---|---|
-| [Record a test with pytest](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md#record-a-test-with-pytest) | Query the run ID, execution ID and native call outcome. |
+| [Record a test with pytest](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md#record-a-test-with-pytest) | Query the run ID, turn ID and native call outcome. |
 | [Record a Python function](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md#record-typed-behavior-facts) | Query a decimal subtotal and missing tax with the base install. |
 | [Inspect a recording over MCP](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/mcp-inspection.md#configure-a-host) | Install the MCP extra and ask the inspector for the verdict on a closed demo file. |
 | [Inspect a recording with the CLI](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/inspection.md#cli) | Run the demo, check a verdict and get diagnostics as JSON. |
 
-The host `Recorder` writes schema 6. `BehaviorRecorder` writes schema 7 for scenario events and typed measurements. Local adapters can observe HTTP requests, database transactions, committed rows, worker queues and simulated effects. [Changes in 0.5.28](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/CHANGELOG.md#0528)
+Core `Recorder`, `AgentRecorder`, `BehaviorRecorder`, the pytest plugin and `evidattice proxy` all write canonical schema 6 SQLite recordings. [Changes in 0.5.28](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/CHANGELOG.md#0528)
 
 ## Try the schema 6 demo
 
@@ -40,8 +40,6 @@ The demo needs no credentials, SDK or network. It writes four `demo_case` runs i
 | `mixed` | UNKNOWN by default; PASS with `--answers mcp`, which excludes the validated local answer | 4 / 0 |
 
 Exit 1 means a bad request. Exit 3 means the recording could not be read.
-
-Follow the [committed rows walkthrough](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md#observe-committed-rows-with-schema-7) to run the same function with capture off and on, then open a read-only copy of the closed schema 7 recording. With a one-row limit, one committed match gives a complete count of `1`. Two matches exceed the limit. The ledger still holds both rows, but the recorded count is `NULL` because the total is unknown.
 
 ## Record from your host
 
@@ -79,7 +77,7 @@ Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5
 
 ## Inspect and gate
 
-Replace `FILE` with a schema 6 file such as `evidattice-demo.sqlite`. These readers refuse schema 7 with `incompatible_profile` (exit 3).
+Replace `FILE` with a schema 6 file such as `evidattice-demo.sqlite`.
 
 ```sh
 evidattice gate FILE --text
@@ -94,7 +92,7 @@ evidattice doctor FILE --json
 - A submitted local tool answer has no MCP response to compare.
 - The gate checks evidence, not answer quality, and cannot prove that no unobserved call happened.
 - `gate`, `turns` and `explain` default to JSON and accept `--text`. `doctor` defaults to text. Use `evidattice doctor FILE --json` for automation.
-- **Automate with an explicit schema 6 file.** `gate DIR` can report PASS for an older host recording while skipping a newer failed pytest run. Check the path after `Selected recording:` on stderr. `--timeout` applies per read. See [CLI flags and directory selection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/inspection.md#cli).
+- **Automate with an explicit schema 6 file.** When passing a directory, check the path after `Selected recording:` on stderr. `--timeout` applies per read. See [CLI flags and directory selection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/inspection.md#cli).
 
 In tests:
 
@@ -135,7 +133,7 @@ Schema 6 recordings stay readable. The serialized identifiers `mfr.inspect/1`, `
 
 | Document | Content |
 |---|---|
-| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md) | Install this revision, read schema 7 measurements and inspect a schema 6 turn |
+| [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/agent-guide.md) | Install this revision, record pytest and behavior measurements, and inspect a turn |
 | [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md) | `AgentRecorder`: turns, model calls, tools, retries, streams |
 | [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/proxy.md) | Record one stdio MCP server |
 | [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/inspection.md) | Readers, CLI, gate, snapshot |
@@ -156,7 +154,7 @@ bash tools/ci.sh core          # SDK-free suite, run against a wheel built from 
 bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
 ```
 
-Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The schema sources are `src/evidattice/schema.sql` and `src/evidattice/schema_behavior.sql`. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/testing.md).
+Set `EVIDATTICE_PYTHON` to choose the interpreter. Examples are in `examples/` and ship in the source distribution, not the wheel. Runtime code is in `src/evidattice/`. The canonical schema source is `src/evidattice/schema.sql`. See [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/testing.md).
 
 ## License
 

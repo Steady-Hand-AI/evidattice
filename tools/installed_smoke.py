@@ -56,10 +56,18 @@ def main():
                 result = sum((2, 3))
             scenario.measure("result", result, value_type="int")
     with closing(sqlite3.connect(behavior_path.as_uri() + "?mode=ro", uri=True)) as behavior:
-        assert behavior.execute("PRAGMA application_id").fetchone() == (0x46524248,)
-        assert behavior.execute("PRAGMA user_version").fetchone() == (7,)
+        assert behavior.execute("PRAGMA application_id").fetchone() == (0,)
+        assert behavior.execute("PRAGMA user_version").fetchone() == (6,)
         assert behavior.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
-        assert behavior.execute("SELECT value_int FROM measurements").fetchall() == [(5,)]
+        assert behavior.execute(
+            "SELECT kind, name, state FROM events WHERE source_id='evidattice.behavior' ORDER BY sequence"
+        ).fetchall() == [("host.operation", "add", "ok"), ("host.measurement", "result", "present")]
+        assert behavior.execute(
+            "SELECT json_extract(a.body_text, '$') FROM events e "
+            "JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_id=e.payload_ref "
+            "WHERE e.kind='host.measurement' AND e.name='result'"
+        ).fetchall() == [(5,)]
+        assert behavior.execute("SELECT count(*) FROM operations").fetchone() == (0,)
         assert behavior.execute("PRAGMA foreign_key_check").fetchall() == []
     cli = str(Path(sys.executable).parent / "evidattice")
     commands = []
@@ -97,6 +105,8 @@ def main():
         {"argv": proxy_argv, "exit": forwarded.returncode,
          "wire_sha256": hashlib.sha256(forwarded.stdout).hexdigest()},
     ])
+    behavior_runs = inspect("runs", str(behavior_path))["items"]
+    assert len(behavior_runs) == 1 and behavior_runs[0]["close_state"] == "clean"
     schema = inspect("schema")
     assert schema["database_schema_version"] == 6
     assert schema["package_version"] == expected_version

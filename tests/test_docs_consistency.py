@@ -210,12 +210,15 @@ def test_map_is_linked_and_described_as_one_page():
                   msg="The page is a summary diagram; it does not render the whole document.")
 
 
-def test_readme_revision_explains_both_recording_schemas():
+def test_readme_revision_explains_unified_schema_6():
     readme = README.read_text(encoding="utf-8")
+    assert "schema 7" not in readme.lower()
+    assert "schema_behavior.sql" not in readme
     paragraphs = [" ".join(paragraph.replace("`", "").split()) for paragraph in readme.split("\n\n")]
     assert any(
-        re.search(r"\bRecorder\b[^.]*\bschema(?: version)? 6\b", paragraph, re.IGNORECASE)
-        and re.search(r"\bBehaviorRecorder\b[^.]*\bschema(?: version)? 7\b", paragraph, re.IGNORECASE)
+        re.search(r"\bRecorder\b", paragraph)
+        and re.search(r"\bBehaviorRecorder\b", paragraph)
+        and re.search(r"\bschema(?: version)? 6\b", paragraph, re.IGNORECASE)
         for paragraph in paragraphs
     )
 

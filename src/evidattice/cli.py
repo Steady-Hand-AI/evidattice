@@ -9,7 +9,7 @@ import sys
 from . import __version__
 from . import inspect
 from ._inspect_common import (DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, RECORDING_ERROR_CODES,
-                              InspectionError, encode, error_envelope, recording_profile,
+                              InspectionError, encode, error_envelope,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
@@ -18,20 +18,19 @@ from ._inspect_text import render
 _HELP = "See evidattice --help."
 _EXPECT = ("model", "host", "mcp")
 _MIN_ACTIVITY = {"answer_occurrences": 1}
-_INTRO = f"""Evidattice records Python tests, application behavior and MCP host activity.
+_INTRO = f"""Evidattice records Python tests, application behavior and MCP host activity in one schema 6 SQLite format.
 
-Read closed schema 7 files with the guide's read-only SQLite queries.
+Read closed recordings with the CLI, Python readers or read-only SQLite:
   pytest
     https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-a-test-with-pytest
   BehaviorRecorder
     https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-typed-behavior-facts
 
-For automation, pass an explicit schema 6 file to gate. The command
-gate DIR can skip a newer failed pytest run and return PASS for an older host file."""
+For automation, pass an explicit schema 6 file to gate."""
 _DISCOVERY = """The schema omits diagnose and the last option of find_turns.
 Use evidattice COMMAND --help for arguments, exit codes and an example.
 Use MCP tools/list for tool arguments."""
-_START = f"""Inspect a schema 6 host recording
+_START = f"""Inspect a schema 6 recording
   evidattice demo                        write four example runs into one recording
   evidattice gate FILE --text            the verdict: PASS, FAIL or UNKNOWN (exit 0, 2, 4)
   evidattice turns FILE --last --text    the last turn and its issue flags
@@ -47,15 +46,14 @@ Agents
   evidattice mcp FILE                    read-only MCP server (needs evidattice[mcp])
 
 runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
-can select a recording from a directory.
-They skip verified schema 7 recordings and print the selected path on stderr.
+can select the newest recording from a directory and print its path on stderr.
 The MCP server needs one schema 6 file (closed or live WAL).
 {_DISCOVERY}"""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
                   "recording; 4 unknown.")
-_DATABASE = ("Recording file, or a directory searched newest first, excluding verified behavior recordings. "
+_DATABASE = ("Recording file, or a directory searched newest first. "
              "The selected file is named on stderr.")
 
 
@@ -352,7 +350,7 @@ def _scoped(args, run_id):
                          max_depth=args.max_depth, **common)
 
 
-def _select_recording(database, *, timeout):
+def _select_recording(database):
     """Choose one direct regular database from a CLI directory argument."""
     candidate = Path(database)
     try:
@@ -389,16 +387,8 @@ def _select_recording(database, *, timeout):
     if not ranked:
         raise InspectionError("recording_unreadable", "no_recordings",
                               "The directory has no direct regular .sqlite recordings.")
-    for _, name in sorted(ranked, reverse=True):
-        path = directory / name
-        try:
-            if recording_profile(path, timeout=timeout) == "behavior":
-                continue
-        except InspectionError:
-            pass  # Let the selected command report this file's read error.
-        return path
-    raise InspectionError("incompatible_profile", "no_legacy_recordings",
-                          "The directory contains only behavior recordings. Use a legacy schema-6 recording.")
+    _, name = max(ranked)
+    return directory / name
 
 
 def _dispatch(args):
@@ -452,12 +442,12 @@ def _call_numbers(args, result):
         overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
                                    max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
     except InspectionError as error:
-        if error.code in {"incompatible_profile", "incompatible_schema"}:
+        if error.code == "incompatible_schema":
             raise
         return None
     if not overview["ok"]:
         error = overview["error"]
-        if error["code"] in {"incompatible_profile", "incompatible_schema"}:
+        if error["code"] == "incompatible_schema":
             raise InspectionError(error["code"], error["reason"], error["message"])
         return None
     return {call["model_call_id"]: index for index, call in enumerate(overview["data"]["calls"], 1)}
@@ -498,7 +488,7 @@ def main():
                 serve(args.database, allow_content=args.allow_content)
                 return 0
             if hasattr(args, "database"):
-                selected_path = _select_recording(args.database, timeout=args.timeout)
+                selected_path = _select_recording(args.database)
                 if selected_path is not None:
                     args.database = str(selected_path)
                     sys.stderr.write("Selected recording: " + json.dumps(args.database) + "\n")

@@ -4,12 +4,9 @@ Only declarative service inputs live in the checkout. Recording databases stay
 in temporary storage; tests that change them must make their own copies.
 """
 import atexit
-from contextlib import closing
 from functools import cache
-from importlib import resources
 import json
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -55,8 +52,13 @@ def integration_recording():
 
 
 def behavior_recording(path):
-    """Apply the installed behavior schema to a disposable file."""
-    sql = resources.files("evidattice").joinpath("schema_behavior.sql").read_text(encoding="utf-8")
-    with closing(sqlite3.connect(path)) as connection:
-        connection.executescript(sql)
-    return path
+    """Create a closed canonical schema 6 BehaviorRecorder recording."""
+    from evidattice.behavior import BehaviorRecorder
+
+    with BehaviorRecorder(path) as recorder:
+        with recorder.scenario("fixture-scenario", version="1", conditions={"suite": "fixture"}) as scenario:
+            with scenario.operation("compute"):
+                value = 2 + 3
+            scenario.measure("total", value, value_type="int")
+            scenario.check("total_matches", state="pass")
+    return Path(path)

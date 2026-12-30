@@ -11,8 +11,8 @@ import stat
 
 from . import __version__, inspect
 from ._inspect_common import (
-    DEFAULT_OUTPUT_BYTES, InspectionError, encode, error_envelope, recording_profile,
-    require_legacy_profile, validate_bool, validate_path,
+    DEFAULT_OUTPUT_BYTES, InspectionError, encode, error_envelope,
+    validate_bool, validate_path, verify_recording,
 )
 
 
@@ -195,7 +195,7 @@ class _Recording:
                                   "MCP inspection requires a regular SQLite recording file, not a symbolic link.")
         self.path = resolved
         self.identity = _portable_identity(self.path)
-        require_legacy_profile(recording_profile(self.path))
+        verify_recording(self.path)
         self.allow_content = allow_content
 
     def call(self, name, arguments):

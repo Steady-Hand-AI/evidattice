@@ -1,6 +1,6 @@
 # Inspection
 
-Read-only readers for legacy recordings with application ID 0 and schema version 6, as a Python module and as the `evidattice` CLI (formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
+Read-only readers for Evidattice recordings with application ID 0 and schema version 6, as a Python module and as the `evidattice` CLI (formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
 
 ```sh
 evidattice gate FILE --text                           # the verdict
@@ -79,7 +79,6 @@ The timeout applies per read. Directory selection, looking up a run or the last 
 | `sql_rejected` | 1 | Statement, function, binding or result type not allowed |
 | `query_timeout` | 1 | The deadline expired |
 | `limit_exceeded` | 1 | The result cannot fit its cap |
-| `incompatible_profile` | 3 | Verified behavior recording (schema 7). Use a legacy schema-6 recording with these readers. |
 | `incompatible_schema` | 3 | Unsupported application ID or schema version, or invalid recording schema |
 | `recording_unreadable` | 3 | Missing, unreadable or corrupt file |
 | `recording_open_wal` | 3 | The recording is still open and could not be read |
@@ -205,9 +204,9 @@ Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by
 
 ### Files and directories
 
-Every `DB` input in the table accepts a schema 6 file or a directory, including the **source** of `snapshot`. The CLI ranks direct regular `.sqlite` files by the newest modification time of the database or its WAL. It skips verified schema 7 recordings. An unreadable selection reports its error. A directory with only schema 7 files is refused.
+Every `DB` input in the table accepts a schema 6 file or a directory, including the **source** of `snapshot`. The CLI ranks direct regular `.sqlite` files by the newest modification time of the database or its WAL. An unreadable selection reports its error.
 
-For automation, pass an explicit schema 6 file. `gate DIR` can report PASS for an older host recording while skipping a newer failed pytest run. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
+For automation, pass an explicit schema 6 file. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
 
 With a directory, `evidattice runs "$parent"` prints the chosen path on stderr as `Selected recording: "/path/to/file.sqlite"`. Decode the JSON string after the prefix and reuse that path for subsequent reads. The Python readers and `evidattice mcp FILE` require an explicit file.
 

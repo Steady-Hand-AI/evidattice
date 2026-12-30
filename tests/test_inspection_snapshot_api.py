@@ -14,7 +14,6 @@ from evidattice import Recorder, inspect
 from evidattice.cli import main as cli_main
 from evidattice.testing import EvidenceReadError, assert_evidence
 
-from .recordings import behavior_recording
 from .test_inspection_snapshot import COVERAGE, closed_recording, live_recording, _drained, _source_facts
 
 
@@ -78,16 +77,25 @@ def test_public_snapshot_backup_failure_removes_private_stage(closed_recording, 
 
 @pytest.mark.parametrize(("profile", "code", "reason"), [
     ("foreign", "incompatible_schema", "schema_application_id"),
-    ("behavior", "incompatible_profile", "behavior_recording"),
+    ("retired_schema7", "incompatible_schema", "schema_application_id"),
+    ("wrong_version", "incompatible_schema", "schema_version"),
 ])
 def test_public_readers_refuse_nonlegacy_profiles(closed_recording, tmp_path, profile, code, reason):
     run = inspect.runs(closed_recording)["data"]["items"][0]["run_id"]
+    path = closed_recording
     if profile == "foreign":
-        path = closed_recording
         with closing(sqlite3.connect(path)) as connection:
             connection.execute("PRAGMA application_id = 0x51525354")
+    elif profile == "retired_schema7":
+        path = tmp_path / "retired-schema7.sqlite"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("PRAGMA application_id = 0x46524248")
+            connection.execute("PRAGMA user_version = 7")
+            connection.execute("CREATE TABLE runs(run_id TEXT PRIMARY KEY)")
+            connection.commit()
     else:
-        path = behavior_recording(tmp_path / "behavior.sqlite")
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("PRAGMA user_version = 7")
     before = path.read_bytes()
     output = tmp_path / "refused-copy.sqlite"
     results = [
@@ -263,7 +271,12 @@ def test_snapshot_overwrite_refuses_symlinks_non_regular_wal_and_foreign_targets
         conn.execute("CREATE TABLE notes(body TEXT)")
         conn.execute("INSERT INTO notes VALUES ('keep')")
         conn.commit()
-    schema7 = behavior_recording(tmp_path / "behavior-target.sqlite")
+    schema7 = tmp_path / "retired-schema7.sqlite"
+    with closing(sqlite3.connect(schema7)) as conn:
+        conn.execute("PRAGMA application_id = 0x46524248")
+        conn.execute("PRAGMA user_version = 7")
+        conn.execute("CREATE TABLE runs(run_id TEXT PRIMARY KEY)")
+        conn.commit()
     for foreign in (text_file, empty_file, third_party, schema7):
         before = foreign.read_bytes()
         res = inspect.snapshot(closed_recording, foreign, overwrite=True)
