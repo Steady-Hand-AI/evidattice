@@ -28,7 +28,6 @@ def _doc(schema, text):
 
 _RUN = "Run identifier from list_runs (data.items[].run_id); null defaults to the latest recorded run."
 _EXPECT = ("model", "host", "mcp")
-_MIN_ACTIVITY = {"answer_occurrences": 1}
 _TURN = "Turn identifier from find_turns (data.items[].turn.turn_id)."
 _COMMON = {
     "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 30, "default": 10.0,
@@ -63,17 +62,17 @@ _TOOLS = {
     "gate": (
         "gate", "Get the verdict",
         "Start here. Evaluate the whole run and return the verdict in data.status: pass, fail or unknown. "
-        "With no arguments the policy is: model, host and mcp evidence must be covered, at least one tool answer "
-        "must have been submitted to the model, and every answer is compared with its tool result. "
+        "With no arguments the policy is inferred from the recording's producers (host+model: at least one "
+        "answer occurrence; mcp-only proxy: at least one tool call; host-only behavior/pytest: at least one turn). "
         "data.expectations states the policy that was applied; data.answer_witnesses name the events to inspect.",
         {"run_id": _doc(_NULL_ID, _RUN),
          "expect": {"type": ["array", "null"], "items": {"enum": list(_EXPECT)}, "default": None,
-                    "description": "Boundaries that must be covered; model and host are always required. "
-                                   "Null means model, host and mcp."},
+                    "description": "Boundaries that must be covered: model, host, mcp. "
+                                   "Null infers the boundary profile from the recording's producers."},
          "min_activity": {"type": ["object", "null"], "default": None,
                           "additionalProperties": {"type": "integer", "minimum": 0},
                           "description": "Minimum counts; keys are turns, model_requests, model_responses, decisions, "
-                                         "tool_calls and answer_occurrences. Null means answer_occurrences at least 1."},
+                                         "tool_calls and answer_occurrences. Null uses the inferred profile default."},
          "answers": {"enum": ["all", "mcp"], "default": "all",
                      "description": "all compares every answer; mcp leaves out validated local tool answers "
                                     "and then needs at least one MCP answer."}}, []),
@@ -217,10 +216,9 @@ class _Recording:
             if _portable_identity(self.path) != self.identity:
                 raise InspectionError("recording_unreadable", "recording_changed", "The selected recording was replaced; restart with the new file.")
             if name == "gate":
-                # Same default policy as the command line and assert_evidence; the result states it.
                 arguments = {**arguments,
-                             "expect": list(_EXPECT) if arguments.get("expect") is None else arguments["expect"],
-                             "min_activity": dict(_MIN_ACTIVITY) if arguments.get("min_activity") is None else arguments["min_activity"]}
+                             "expect": arguments.get("expect"),
+                             "min_activity": arguments.get("min_activity")}
                 return inspect.gate(self.path, **arguments)
             # Readers validate values (including bool-vs-int and finite deadlines),
             # enforce the encoded JSON budget, and close every owned connection.

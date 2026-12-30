@@ -899,3 +899,44 @@ def test_binding_contradiction_neighboring_available_and_unknown_controls(record
     graph = successful(reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=1048576, no_content=no_content))
     check.equal([row["association_state"] for row in graph["answers"]], ["missing_decision", "linked"] if control == "missing-decision" else ["linked", "linked"], msg="W3 slice preserves the same explicit association classification under both output policies.")
     check.equal(hashlib.sha256(path.read_bytes()).hexdigest(), before, msg="Positive and unavailable control reads preserve the independently prepared database bytes.")
+
+
+def test_host_only_check_skips_model_complete_while_model_runs_still_require_it(tmp_path):
+    from evidattice.behavior import BehaviorRecorder
+
+    behavior = tmp_path / "behavior.sqlite"
+    with BehaviorRecorder(behavior) as rec:
+        with rec.scenario("clean") as sc:
+            sc.check("ok", "pass")
+    result = reader.check(behavior)
+    data, checks = successful(result), items(result)
+    check.equal(data["status"], "pass")
+    check.equal(checks["capture_health"]["status"], "pass")
+    check.equal(checks["coverage.host"]["status"], "pass")
+    check.equal(checks["coverage.model"]["status"], "not_applicable")
+    check.equal(checks["coverage.mcp"]["status"], "not_applicable")
+
+    empty_behavior = tmp_path / "empty-behavior.sqlite"
+    with BehaviorRecorder(empty_behavior):
+        pass
+    check.equal(successful(reader.check(empty_behavior))["status"], "pass")
+
+    partial_model = tmp_path / "partial-model.sqlite"
+    rec = Recorder(partial_model, capture="content",
+                   coverage={"producers": {"model": "checks.model", "host": "checks.host", "mcp": None},
+                             "model_complete": False})
+    try:
+        with rec.turn("incomplete model coverage"):
+            pass
+    finally:
+        close(rec)
+    model_check = reader.check(partial_model)
+    check.equal(successful(model_check)["status"], "unknown")
+    check.equal(items(model_check)["capture_health"]["witnesses"][0]["reason"], "turn_coverage_incomplete")
+
+    with closing(sqlite3.connect(behavior)) as connection:
+        connection.execute("UPDATE turns SET ended_at=NULL")
+        connection.commit()
+    broken = reader.check(behavior)
+    check.equal(successful(broken)["status"], "unknown")
+    check.equal(items(broken)["capture_health"]["witnesses"][0]["reason"], "turn_capture_incomplete")

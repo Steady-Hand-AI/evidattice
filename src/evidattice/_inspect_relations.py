@@ -601,19 +601,32 @@ def answer_origin(ctx, run_id, answer):
     if "result_event_id" not in details:
         return result(reason="result_identity_unavailable")
     selected = details["result_event_id"]
+    terminal = None
     if selected is not None:
         if type(selected) is not str or not selected:
             return result(status="fail", reason="invalid_result_identity")
         terminal = event_row(ctx, run_id, selected, observed=True)
         if terminal is None:
             return result(reason="result_unavailable")
-        if terminal["kind"] != "mcp.response" or terminal["boundary"] != "mcp":
+        if terminal["kind"] == "mcp.response":
+            if terminal["boundary"] != "mcp":
+                return result(status="fail", reason="result_kind_conflict")
+            if event_complete(terminal) is not True:
+                return result(reason="result_incomplete")
+            if terminal["sequence"] >= witness["sequence"]:
+                return result(status="fail", reason="result_witness_order")
+            return result("mcp", "pass")
+        if terminal["kind"] != "host.tool_result" or terminal["boundary"] != "host":
             return result(status="fail", reason="result_kind_conflict")
         if event_complete(terminal) is not True:
             return result(reason="result_incomplete")
         if terminal["sequence"] >= witness["sequence"]:
             return result(status="fail", reason="result_witness_order")
-        return result("mcp", "pass")
+        if ctx.connection.execute(
+            "SELECT 1 FROM links WHERE run_id=? AND relation='transformed_from' AND target_event_id=? LIMIT 1",
+            (run_id, terminal["event_id"]),
+        ).fetchone() is not None:
+            return result(status="fail", reason="result_transformed_conflict")
 
     # Include declared sources as well as stored joins: a missing link cannot
     # conceal a competing attempt. Two equal calls remain two occurrences.
@@ -635,6 +648,8 @@ def answer_origin(ctx, run_id, answer):
         return result(status="fail", reason="wrong_dispatch_kind")
     if dispatch["state"] != "local":
         return result(reason="local_execution_unproven")
+    if terminal is not None and dispatch["sequence"] >= terminal["sequence"]:
+        return result(status="fail", reason="result_dispatch_order")
     sources = json_object(dispatch["details_json"]).get("decision_event_ids")
     if type(sources) is not list or any(type(value) is not str or not value for value in sources):
         return result(reason="dispatch_sources_unavailable")
@@ -683,7 +698,7 @@ def _answer_descriptor(ctx, run_id, link_id):
         result_id = details.get("result_event_id")
         result_id = result_id if type(result_id) is str else None
         result = event_row(ctx, run_id, result_id, observed=True)
-        result_valid = result is not None and result["kind"] == "mcp.response"
+        result_valid = result is not None and result["kind"] in ("mcp.response", "host.tool_result")
         present = witness is not None and result is not None
         complete = present and event_complete(witness) is True and event_complete(result) is True
         left, token_reason = _token_value(details.get("submitted_text_digest"), run_id, "text_blocks_json/1")

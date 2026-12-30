@@ -192,7 +192,7 @@ class Artifacts:
             unresolved.append({"pointer": pointer, "reason": "decision_unavailable"})
         if result_id is not None:
             result = lookup("event", result_id)
-            if result is None or result.get("kind") != "mcp.response":
+            if result is None or result.get("kind") not in ("mcp.response", "host.tool_result"):
                 unresolved.append({"pointer": pointer, "reason": "result_unavailable"})
         return {"decision_event_id": decision, "pointer": pointer, "details": details}, unresolved
 

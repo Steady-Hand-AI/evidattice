@@ -13,20 +13,19 @@ class EvidenceReadError(Exception):
         self.reason = reason
 
 
-def assert_evidence(path, *, run=None, expect=("model", "host", "mcp"),
+def assert_evidence(path, *, run=None, expect=None,
                     min_activity=None, allow_local_tools=False):
     """Return the passing gate result for a recording file and optional run ID.
 
-    Supply expected boundaries and minimum recorded activity for your test,
-    or use the default model, host, MCP, and one submitted answer policy.
+    When expect and min_activity are omitted, inspect.gate infers the policy
+    from the recording's producers. Supply explicit boundaries or minimum
+    recorded activity to override the inferred profile.
     FAIL and UNKNOWN raise AssertionError with the bounded gate explanation.
     Unavailable evidence and invalid configuration raise EvidenceReadError.
     Set allow_local_tools=True to compare MCP answers only.
     """
     if type(allow_local_tools) is not bool:
         raise EvidenceReadError("invalid_allow_local_tools", "allow_local_tools must be a boolean.")
-    if min_activity is None:
-        min_activity = {"answer_occurrences": 1}
     result = inspect.gate(path, run_id=run, expect=expect, min_activity=min_activity,
                           answers="mcp" if allow_local_tools else "all")
     if not result["ok"]:

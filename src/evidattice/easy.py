@@ -232,6 +232,7 @@ class _Binding:
     byte_count: int = 0
     reason: str | None = None
     local: bool = False
+    comparable: bool = False
 
 
 class Conversation:
@@ -349,7 +350,8 @@ class Conversation:
             reason = "capture_unavailable"
             self.owner._note(reason, "The selected attempt lacks admitted evidence; do not substitute an earlier result.")
         entry = _Binding(message if address[0] == "identity" else None, decision, result,
-                         reason=reason, local=attempt.local)
+                         reason=reason, local=attempt.local,
+                         comparable=not attempt.local or attempt._comparable)
         previous = self._bindings.get(address)
         if previous is not None:
             if previous.reason == "binding_conflict" or (previous.decision, previous.result) != (decision, result):
@@ -408,7 +410,7 @@ class Conversation:
                 reason = reason or entry.reason
                 if reason is None:
                     annotation["bindings"] = [{"decision_event_id": entry.decision.event_id,
-                        "result_event_id": None if entry.local else entry.result.event_id, "pointer": "/content",
+                        "result_event_id": entry.result.event_id if entry.comparable else None, "pointer": "/content",
                         "text_paths": _text_paths(message.get("content")) if type(message) is dict else None}]
                 if entry.prepared is not None:
                     insertions.append({"source_event_id": entry.prepared.event_id,
@@ -600,7 +602,7 @@ class _Attempt:
 
     def __init__(self, choice, local):
         self.choice, self.local, self.scope = choice, local, choice.scope
-        self._count, self._single = 0, None
+        self._count, self._single, self._comparable = 0, None, False
         self._token = self._context = None
         self._active = False
 
@@ -628,6 +630,7 @@ class _Attempt:
     def _invoked(self):
         self._count = min(2, self._count + 1)
         self._single = None
+        self._comparable = False
         self.choice._invoked(self)
 
     def _finished(self, receipt):
@@ -657,8 +660,13 @@ class _Attempt:
         return result
 
     def _local_result(self, result):
-        # A host observation is not an MCP terminal and cannot claim an MCP answer comparison.
-        receipt = self.choice.conv.owner._observe("host.tool_result", self.scope, result, sources=[])
+        paths = _text_paths(result)
+        facts = {"sources": []}
+        if paths is not None:
+            facts["text_paths"] = paths
+        receipt = self.choice.conv.owner._observe("host.tool_result", self.scope, result, **facts)
+        if self._count == 1:
+            self._comparable = paths is not None
         self._finished(receipt)
 
     def answer(self, message, *, prepared=False, key=MISSING):

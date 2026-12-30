@@ -41,6 +41,17 @@ def _coverage_state(raw, name, expect):
     return "unknown", "coverage_malformed"
 
 
+def _model_complete_required(coverage_raw, fallback_raw=None):
+    producers = coverage_raw.get("producers")
+    if type(producers) is dict and "model" in producers:
+        return producers["model"] is not None
+    if fallback_raw is not None:
+        fallback = fallback_raw.get("producers")
+        if type(fallback) is dict and "model" in fallback:
+            return fallback["model"] is not None
+    return True
+
+
 def _health_state(ctx, run):
     policy = json_object(run["policy_json"])
     health = policy.get("health")
@@ -59,11 +70,14 @@ def _health_state(ctx, run):
         return "unknown", "capture_not_closed_cleanly"
     if any(valid[key] > 0 for key in ("partial", "unresolved", "other")):
         return "unknown", "partial_capture_diagnostics"
+    run_coverage = json_object(run["coverage_json"])
+    require_run_model = _model_complete_required(run_coverage)
     for turn in ctx.connection.execute("SELECT * FROM turns WHERE run_id=?", (ctx.run_id,)):
         ctx.check_deadline()
         if not turn["ended_at"] or turn["capture_state"] != "complete":
             return "unknown", "turn_capture_incomplete"
-        if json_object(turn["coverage_json"]).get("model_complete") is not True:
+        turn_coverage = json_object(turn["coverage_json"])
+        if (require_run_model or _model_complete_required(turn_coverage, run_coverage)) and turn_coverage.get("model_complete") is not True:
             return "unknown", "turn_coverage_incomplete"
     for event in ctx.connection.execute("SELECT details_json FROM observed_events WHERE run_id=?", (ctx.run_id,)):
         ctx.check_deadline()

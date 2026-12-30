@@ -16,8 +16,6 @@ from ._inspect_text import render
 
 
 _HELP = "See evidattice --help."
-_EXPECT = ("model", "host", "mcp")
-_MIN_ACTIVITY = {"answer_occurrences": 1}
 _INTRO = f"""Evidattice records Python tests, application behavior and MCP host activity in one schema 6 SQLite format.
 
 Read closed recordings with the CLI, Python readers or read-only SQLite:
@@ -218,18 +216,18 @@ def _parser():
                       help="Atomically replace an existing closed Evidattice schema 6 recording.")
     _timeout(copy)
     gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
-    gate.description += ("\nCLI and MCP default to model,host,mcp and one answer occurrence.\n"
-                         "Python inspect.gate requires explicit expect (including model and host)\n"
-                         "and min_activity. Custom minima need a positive count beyond turns.")
+    gate.description += ("\nCLI, MCP and Python inspect.gate infer expect and min_activity from the\n"
+                         "recording's producers when omitted (host+model: 1 answer occurrence;\n"
+                         "mcp-only proxy: 1 tool call; host-only behavior/pytest: 1 turn).\n"
+                         "Custom minima need a positive count; model policies require one beyond turns.")
     gate.add_argument("database", help=_DATABASE)
     gate.add_argument("--run", help="Run ID from evidattice runs; defaults to the latest recorded run.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
     gate.add_argument("--text", action="store_true", help="Render the completed verdict, scope and bounded evidence witnesses.")
-    gate.add_argument("--expect", help="Comma-separated boundaries that must be covered, including model and host (default model,host,mcp).")
+    gate.add_argument("--expect", help="Comma-separated boundaries that must be covered: model, host, mcp (inferred from recording when omitted).")
     for name in ("turns", "model-requests", "model-responses", "decisions", "tool-calls", "answer-occurrences"):
         gate.add_argument("--min-" + name, type=int,
-                          help="Require at least this many " + name.replace("-", " ") + "."
-                          + (" Used with 1 when no minimum is given." if name == "answer-occurrences" else ""))
+                          help="Require at least this many " + name.replace("-", " ") + ".")
     _timeout(gate)
     gate.add_argument("--max-output-bytes", type=int, default=DEFAULT_OUTPUT_BYTES,
                       help="Maximum output size in UTF-8 bytes (1024 to 1048576; default 65536).")
@@ -404,9 +402,8 @@ def _dispatch(args):
             validate_int(budget, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
             # Fit the completed evaluator result separately from the text view.
             budget = max(budget, DEFAULT_OUTPUT_BYTES)
-        # With no flags the policy is the one assert_evidence uses; the result states it under data.expectations.
-        return inspect.gate(args.database, args.run, expect=list(_EXPECT) if args.expect is None else _expect(args.expect),
-                            min_activity=minima or dict(_MIN_ACTIVITY),
+        return inspect.gate(args.database, args.run, expect=_expect(args.expect),
+                            min_activity=minima or None,
                             answers=args.answers, timeout=args.timeout, max_output_bytes=budget)
     common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content}
     if args.command == "runs":

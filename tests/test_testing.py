@@ -46,13 +46,17 @@ def test_defaults_are_fresh_and_preserve_all_answer_scope(tmp_path, monkeypatch)
         result = assert_evidence(path)
         assert result["data"]["status"] == "pass"
         assert result["scope"]["run_id"] == run
+        assert result["data"]["expectations"] == {
+            "boundaries": ["host", "mcp", "model"],
+            "min_activity": {"answer_occurrences": 1},
+            "answers": "all",
+        }
     assert gate.call_count == 2
     first, second = gate.call_args_list
     assert first.kwargs == second.kwargs == {
-        "run_id": None, "expect": ("model", "host", "mcp"),
-        "min_activity": {"answer_occurrences": 1}, "answers": "all",
+        "run_id": None, "expect": None,
+        "min_activity": None, "answers": "all",
     }
-    assert first.kwargs["min_activity"] is not second.kwargs["min_activity"]
 
 
 @pytest.mark.parametrize("policy", ["false", 1, None, object()])
@@ -84,7 +88,8 @@ def test_completed_negative_reuses_gate_explanation(tmp_path, monkeypatch, statu
     ({}, "storage_failure"),
     ({"min_activity": {}}, "invalid_activity"),
     ({"min_activity": {"answer_occurrences": True}}, "invalid_min_activity"),
-    ({"expect": ("mcp",)}, "invalid_expect"),
+    ({"expect": ("model",)}, "invalid_expect"),
+    ({"expect": ("host", "mcp")}, "invalid_expect"),
     ({"run": 7}, "invalid_run_id"),
 ])
 def test_real_read_and_configuration_errors_keep_gate_reason(tmp_path, options, reason):
@@ -136,3 +141,61 @@ def test_unrelated_exceptions_propagate(tmp_path, monkeypatch, exception):
     with pytest.raises(type(exception)) as caught:
         assert_evidence(tmp_path / "unused.sqlite")
     assert caught.value is exception
+
+
+def test_auto_profile_forwarding_across_proxy_behavior_and_local_recordings(tmp_path):
+    from evidattice import Recorder
+    from evidattice.behavior import BehaviorRecorder
+    from evidattice.easy import AgentRecorder
+
+    proxy = tmp_path / "proxy.sqlite"
+    rec = Recorder(proxy, capture="content",
+                   coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
+    started = rec.start_operation(scope=rec.capture_scope(), client_id="proxy", method="tools/call", name="op", arguments={})
+    assert started.status == "accepted"
+    assert rec.finish_operation(started.ticket, status="tool_error", result="err").status == "accepted"
+    assert rec.close().portable
+
+    proxy_pass = assert_evidence(proxy)
+    assert proxy_pass["data"]["expectations"] == {
+        "boundaries": ["mcp"], "min_activity": {"tool_calls": 1}, "answers": "all",
+    }
+    with pytest.raises(AssertionError, match="MCP-only proxy evidence cannot establish this verdict"):
+        assert_evidence(proxy, expect=("model", "host", "mcp"))
+
+    beh_pass_path = tmp_path / "beh-pass.sqlite"
+    with BehaviorRecorder(beh_pass_path) as br:
+        with br.scenario("ok") as sc:
+            sc.check("healthy", "pass")
+    beh_result = assert_evidence(beh_pass_path)
+    assert beh_result["data"]["expectations"] == {
+        "boundaries": ["host"], "min_activity": {"turns": 1}, "answers": "all",
+    }
+
+    beh_fail_path = tmp_path / "beh-fail.sqlite"
+    with BehaviorRecorder(beh_fail_path) as br:
+        with br.scenario("bad") as sc:
+            sc.check("budget", "fail", reason="over")
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(beh_fail_path)
+
+    for label, submitted, should_pass in (("local-ok", "hello", True), ("local-mutated", "tampered", False)):
+        local_path = tmp_path / f"{label}.sqlite"
+        with AgentRecorder(local_path, capture="content", all_model_calls_recorded=True) as ar:
+            conv = ar.conversation("chat")
+            with conv.turn("one"):
+                with conv.model_call({"messages": []}) as call:
+                    call.done({"content": "call local"})
+                chosen = call.choice("echo", {})
+                with chosen.run(local=True) as attempt:
+                    assert attempt.call(lambda: "hello") == "hello"
+                msg = attempt.answer({"role": "tool", "content": submitted})
+                with conv.model_call({"messages": [msg]}) as call2:
+                    call2.done({"content": "done"})
+        if should_pass:
+            res = assert_evidence(local_path)
+            assert res["data"]["answer_witnesses"][0]["origin"] == "local"
+            assert res["data"]["answer_witnesses"][0]["text_equal"] is True
+        else:
+            with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+                assert_evidence(local_path)

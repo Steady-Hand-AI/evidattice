@@ -135,17 +135,19 @@ def test_explicit_attribution_tool_error_and_discovery_controls(tmp_path, status
     assert item(result, "operation_lifecycle")["applicable"] == 2
 
 
-@pytest.mark.parametrize("expect", [None, [], ["mcp"], ["model"], ["host"], ["model", "host", "host"], "model,host", ["model", "host", 1]])
+@pytest.mark.parametrize("expect", [[], ["model"], ["host", "mcp"], ["model", "mcp"], ["model", "host", "host"], "model,host", ["model", "host", 1]])
 def test_gate_requires_explicit_host_boundaries(tmp_path, expect):
     result = inspect.gate(tmp_path / "absent.sqlite", expect=expect, min_activity={"model_requests": 1})
     assert not result["ok"] and result["error"]["reason"] == "invalid_expect"
+    assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("minimum", [None, {}, {"turns": 1}, {"model_requests": 0}, {"model_requests": True},
+@pytest.mark.parametrize("minimum", [{}, {"turns": 1}, {"turns": 0}, {"model_requests": 0}, {"model_requests": True},
                                      {"model_requests": 1.0}, {"model_requests": -1}, {"model_requests": 2**63}, {"unknown": 1}])
 def test_gate_rejects_vacuous_or_malformed_activity(tmp_path, minimum):
     result = inspect.gate(tmp_path / "absent.sqlite", expect=EXPECT, min_activity=minimum)
     assert not result["ok"] and result["error"]["code"] == "invalid_request"
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -695,3 +697,315 @@ def test_scoped_text_keeps_summary_before_long_selection_path(tmp_path):
     assert "VERDICT: PASS" in text and "scope: mcp" in text
     assert "(including replay): 1" in text and "not verified" in text
     assert "CUTOFF:" in text and len(text.encode()) <= 512
+
+
+@pytest.mark.parametrize("minimum", [{}, {"turns": 0}, {"answer_occurrences": True}, {"unknown": 1}])
+def test_auto_profile_pre_storage_activity_validation(tmp_path, minimum):
+    result = inspect.gate(tmp_path / "absent.sqlite", min_activity=minimum)
+    assert not result["ok"] and result["error"]["code"] == "invalid_request"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_proxy_auto_profile_mcp_tool_forwarding_and_explicit_override(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from evidattice._inspect_gate import ACTIVITY
+    from evidattice._inspect_text import render
+    from evidattice._mcp_inspect import _Recording
+
+    proxy = tmp_path / "proxy.sqlite"
+    rec = Recorder(proxy, capture="content",
+                   coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
+    try:
+        start = rec.start_operation(scope=rec.capture_scope(), client_id="proxy",
+                                    method="tools/call", name="tool", arguments={})
+        assert start.status == "accepted"
+        assert rec.finish_operation(start.ticket, status="tool_error", result="boom",
+                                    error={"origin": "tool", "type": "tool_error", "code": -1}).status == "accepted"
+    finally:
+        assert rec.close().portable
+
+    result = inspect.gate(proxy)
+    assert result["ok"] and result["data"]["status"] == "pass", result
+    assert result["data"]["expectations"] == {"boundaries": ["mcp"], "min_activity": {"tool_calls": 1}, "answers": "all"}
+    assert tuple(result["data"]["actual_activity"]) == ACTIVITY
+    assert item(result, "model_coverage")["status"] == "not_applicable"
+    assert item(result, "tool_attribution")["status"] == "not_applicable"
+    assert "MCP-only proxy evidence cannot establish this verdict" not in render(result)
+
+    # MCP _Recording.call forwards omitted expect/min_activity as None verbatim.
+    recording_handle = _Recording(proxy, False)
+    spy = Mock(wraps=inspect.gate)
+    monkeypatch.setattr(inspect, "gate", spy)
+    mcp_res = recording_handle.call("gate", {})
+    assert mcp_res["ok"] and mcp_res["data"]["status"] == "pass"
+    assert spy.call_args.kwargs == {"expect": None, "min_activity": None}
+    monkeypatch.undo()
+
+    explicit = recording_handle.call("gate", {"expect": ["model", "host", "mcp"]})
+    assert explicit["ok"] and explicit["data"]["status"] == "fail"
+    assert "MCP-only proxy evidence cannot establish this verdict" in render(explicit)
+
+    # Zero tool calls -> FAIL; capture loss -> FAIL; incomplete close -> UNKNOWN.
+    empty_proxy = tmp_path / "proxy-empty.sqlite"
+    rec = Recorder(empty_proxy, capture="content",
+                   coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
+    assert rec.close().portable
+    empty_res = inspect.gate(empty_proxy)
+    assert empty_res["ok"] and empty_res["data"]["status"] == "fail"
+    assert item(empty_res, "minimum_activity")["failed"] == 1
+
+    loss_proxy = tmp_path / "proxy-loss.sqlite"
+    loss_proxy.write_bytes(proxy.read_bytes())
+    mutate(loss_proxy, "UPDATE runs SET dropped_events=1")
+    assert inspect.gate(loss_proxy)["data"]["status"] == "fail"
+
+    inc_proxy = tmp_path / "proxy-inc.sqlite"
+    inc_proxy.write_bytes(proxy.read_bytes())
+    mutate(inc_proxy, "UPDATE runs SET close_state='incomplete'")
+    assert inspect.gate(inc_proxy)["data"]["status"] == "unknown"
+
+
+def test_host_only_behavior_and_boundary_conflicts(tmp_path):
+    from evidattice._inspect_gate import ACTIVITY
+    from evidattice.behavior import BehaviorRecorder
+
+    clean = tmp_path / "clean.sqlite"
+    with BehaviorRecorder(clean) as rec:
+        with rec.scenario("ok") as sc:
+            with sc.operation("step"):
+                pass
+            sc.measure("latency", 1.5, unit="ms")
+            sc.check("healthy", "pass")
+
+    passed = inspect.gate(clean)
+    assert passed["ok"] and passed["data"]["status"] == "pass", passed
+    assert passed["data"]["expectations"] == {"boundaries": ["host"], "min_activity": {"turns": 1}, "answers": "all"}
+    assert tuple(passed["data"]["actual_activity"]) == ACTIVITY
+    assert item(passed, "model_coverage")["status"] == "not_applicable"
+    assert item(passed, "host_outcomes")["status"] == "pass"
+
+    # Model-policy min_activity={"turns": 1} fails when inferred on model+host, passes on host-only.
+    assert inspect.gate(clean, min_activity={"turns": 1})["data"]["status"] == "pass"
+    model_path, _, _ = record(tmp_path)
+    vacuous = inspect.gate(model_path, min_activity={"turns": 1})
+    assert not vacuous["ok"] and vacuous["error"]["reason"] == "invalid_activity"
+
+    for kind in ("host.operation", "host.measurement", "host.check"):
+        damaged = tmp_path / f"bad-{kind}.sqlite"
+        damaged.write_bytes(clean.read_bytes())
+        mutate(damaged, "UPDATE events SET boundary='model' WHERE kind=?", (kind,))
+        res = inspect.gate(damaged)
+        assert res["ok"] and res["data"]["status"] == "fail"
+        assert item(res, "authoritative_observations")["failed"] > 0
+
+    bad_check = tmp_path / "bad-check.sqlite"
+    with BehaviorRecorder(bad_check) as rec:
+        with rec.scenario("s") as sc:
+            sc.check("budget", "fail", reason="exceeded")
+    res_check = inspect.gate(bad_check)
+    assert res_check["ok"] and res_check["data"]["status"] == "fail"
+    assert item(res_check, "host_outcomes")["failed"] == 1
+
+    unknown_check = tmp_path / "unknown-check.sqlite"
+    with BehaviorRecorder(unknown_check) as rec:
+        with rec.scenario("s") as sc:
+            sc.check("maybe", "unknown")
+    res_unknown = inspect.gate(unknown_check)
+    assert res_unknown["ok"] and res_unknown["data"]["status"] == "unknown"
+    assert item(res_unknown, "host_outcomes")["unknown"] == 1
+
+    bad_op = tmp_path / "bad-op.sqlite"
+    with BehaviorRecorder(bad_op) as rec:
+        with rec.scenario("s") as sc:
+            with pytest.raises(RuntimeError):
+                with sc.operation("boom"):
+                    raise RuntimeError("boom")
+    res_op = inspect.gate(bad_op)
+    assert res_op["ok"] and res_op["data"]["status"] == "fail"
+    assert item(res_op, "host_outcomes")["failed"] == 1
+
+
+def test_pytest_recordings_fail_reruns_pass_and_crashed_worker_unknown(tmp_path):
+    from .test_pytest_scope import _run_pytest, _write_suite
+
+    suite = tmp_path / "suite"
+    _write_suite(suite, "test_fail.py", "def test_fail():\n    assert 1 == 2\n")
+    fail_db = tmp_path / "pytest-fail.sqlite"
+    assert _run_pytest(suite, f"--evidattice-recording={fail_db}", "test_fail.py").returncode == 1
+    fail_res = inspect.gate(fail_db)
+    assert fail_res["ok"] and fail_res["data"]["status"] == "fail"
+    assert item(fail_res, "host_outcomes")["failed"] > 0
+
+    counter = tmp_path / "rerun-count.txt"
+    _write_suite(suite, "test_flaky.py", f"""
+        from pathlib import Path
+        def test_flaky(evidattice_scenario):
+            p = Path({str(counter)!r})
+            n = int(p.read_text()) + 1 if p.exists() else 1
+            p.write_text(str(n))
+            if n == 1:
+                evidattice_scenario.check("attempt_ok", "fail")
+                assert False
+            evidattice_scenario.check("attempt_ok", "pass")
+    """)
+    rerun_db = tmp_path / "pytest-reruns.sqlite"
+    assert _run_pytest(suite, "--reruns=2", f"--evidattice-recording={rerun_db}", "test_flaky.py").returncode == 0
+    rerun_res = inspect.gate(rerun_db)
+    assert rerun_res["ok"] and rerun_res["data"]["status"] == "pass", rerun_res
+    assert item(rerun_res, "host_outcomes")["status"] == "pass"
+
+    _write_suite(suite, "test_crash.py", "import os\ndef test_ok():\n    assert True\ndef test_crash():\n    os._exit(1)\n")
+    crash_db = tmp_path / "pytest-crash.sqlite"
+    assert _run_pytest(suite, "-n", "2", "-p", "no:rerunfailures", f"--evidattice-recording={crash_db}", "test_crash.py").returncode != 0
+    crash_res = inspect.gate(crash_db)
+    assert crash_res["ok"] and crash_res["data"]["status"] == "unknown", crash_res
+    assert item(crash_res, "capture_health")["status"] == "unknown"
+
+
+def test_cli_gate_forwarding_and_mixed_profile_directory_selection_both_orders(tmp_path, monkeypatch, capsys):
+    import os
+    from unittest.mock import Mock
+    from evidattice import cli, demo
+    from evidattice.behavior import BehaviorRecorder
+
+    folder = tmp_path / "mixed-dir"
+    folder.mkdir()
+    assert demo.main(["--output-dir", str(folder)]) == 0
+    demo_db = folder / "evidattice-demo.sqlite"
+    beh_db = folder / "behavior.sqlite"
+    with BehaviorRecorder(beh_db) as rec:
+        with rec.scenario("failing") as sc:
+            sc.check("broken", "fail")
+
+    # Verify cli._dispatch forwards expect=None and min_activity=None verbatim.
+    spy = Mock(wraps=inspect.gate)
+    monkeypatch.setattr(inspect, "gate", spy)
+    monkeypatch.setattr(sys, "argv", ["evidattice", "gate", str(beh_db)])
+    assert cli.main() == 2
+    assert spy.call_args.kwargs["expect"] is None
+    assert spy.call_args.kwargs["min_activity"] is None
+    capsys.readouterr()
+    monkeypatch.undo()
+
+    # Order 1: older passing demo DB + newer failing BehaviorRecorder DB -> selects BehaviorRecorder (exit 2).
+    os.utime(demo_db, (100, 100))
+    os.utime(beh_db, (200, 200))
+    monkeypatch.setattr(sys, "argv", ["evidattice", "gate", str(folder)])
+    exit_fail = cli.main()
+    out_fail = capsys.readouterr()
+    assert exit_fail == 2
+    assert str(beh_db.resolve()) in out_fail.err
+    assert json.loads(out_fail.out)["data"]["expectations"]["boundaries"] == ["host"]
+
+    # Order 2: older failing BehaviorRecorder DB + newer passing demo DB -> selects demo DB (exit 0).
+    os.utime(beh_db, (100, 100))
+    os.utime(demo_db, (300, 300))
+    monkeypatch.setattr(sys, "argv", ["evidattice", "gate", str(folder)])
+    exit_pass = cli.main()
+    out_pass = capsys.readouterr()
+    assert exit_pass == 0
+    assert str(demo_db.resolve()) in out_pass.err
+    assert json.loads(out_pass.out)["data"]["expectations"]["boundaries"] == ["host", "mcp", "model"]
+
+
+def test_real_local_text_and_text_block_tools_and_demo_mixed_end_to_end(tmp_path):
+    import asyncio
+    from evidattice import demo
+    from evidattice._inspect_text import render
+    from evidattice.easy import AgentRecorder
+
+    def run_local(name, result_value, submitted, *, async_call=False, prepared=False):
+        path = tmp_path / f"{name}.sqlite"
+        with AgentRecorder(path, capture="content", all_model_calls_recorded=True) as rec:
+            conv = rec.conversation("chat")
+            with conv.turn("local-turn"):
+                with conv.model_call({"messages": []}) as call:
+                    call.done({"content": "call"})
+                chosen = call.choice("echo", {})
+                with chosen.run(local=True) as attempt:
+                    if async_call:
+                        async def produce():
+                            return result_value
+                        assert asyncio.run(attempt.acall(produce)) == result_value
+                    else:
+                        assert attempt.call(lambda: result_value) == result_value
+                msg = attempt.answer({"role": "tool", "content": submitted}, prepared=prepared)
+                with conv.model_call({"messages": [msg]}) as call2:
+                    call2.done({"content": "done"})
+        return path
+
+    # Faithful sync text and async text blocks -> PASS, origin='local', text_equal=True, no 'No MCP result'.
+    text_ok = run_local("text-ok", "42", "42")
+    res_ok = inspect.gate(text_ok)
+    assert res_ok["ok"] and res_ok["data"]["status"] == "pass", res_ok
+    witness = res_ok["data"]["answer_witnesses"][0]
+    assert witness["origin"] == "local" and witness["text_equal"] is True
+    assert witness["ids"]["result_event_id"] is not None and witness["ids"]["dispatch_event_id"] is not None
+    assert "No MCP result to compare" not in render(res_ok)
+
+    blocks = [{"type": "text", "text": "alpha"}, {"type": "text", "text": "beta"}]
+    blocks_ok = run_local("blocks-ok", blocks, blocks, async_call=True)
+    res_blocks = inspect.gate(blocks_ok)
+    assert res_blocks["ok"] and res_blocks["data"]["status"] == "pass", res_blocks
+    assert res_blocks["data"]["answer_witnesses"][0]["origin"] == "local"
+    assert res_blocks["data"]["answer_witnesses"][0]["text_equal"] is True
+
+    # Prepared local text -> PASS.
+    prep_ok = run_local("prep-ok", "42", "Tool says: 42", prepared=True)
+    assert inspect.gate(prep_ok)["data"]["status"] == "pass"
+
+    # Mutated text -> FAIL with text_mismatch.
+    text_bad = run_local("text-bad", "42", "43")
+    res_bad = inspect.gate(text_bad)
+    assert res_bad["ok"] and res_bad["data"]["status"] == "fail"
+    assert item(res_bad, "answer_comparisons")["witnesses"][0]["reason"] == "text_mismatch"
+
+    # Non-text dict -> result_event_id=None, UNKNOWN on answers='all', emits 'No MCP result to compare'.
+    dict_local = run_local("dict-local", {"k": 1}, "1")
+    res_dict = inspect.gate(dict_local)
+    assert res_dict["ok"] and res_dict["data"]["status"] == "unknown"
+    assert res_dict["data"]["answer_witnesses"][0]["ids"]["result_event_id"] is None
+    assert "No MCP result to compare" in render(res_dict)
+
+    # Tampered local host.tool_result (transformed_from link or bad order/boundary) -> FAIL.
+    tampered_transformed = tmp_path / "tampered-transformed.sqlite"
+    tampered_transformed.write_bytes(text_ok.read_bytes())
+    result_event_id = witness["ids"]["result_event_id"]
+    with closing(sqlite3.connect(tampered_transformed)) as db:
+        run_id = db.execute("SELECT run_id FROM runs").fetchone()[0]
+        src_id = db.execute("SELECT event_id FROM events WHERE kind='model.request' ORDER BY sequence LIMIT 1").fetchone()[0]
+        db.execute(
+            "INSERT INTO links (link_id,run_id,witness_event_id,source_event_id,target_event_id,"
+            "relation,source_slot,source_pointer,target_slot,target_pointer,details_json) "
+            "VALUES ('l-fake',?,?,?,?, 'transformed_from','payload','',NULL,NULL,'{}')",
+            (run_id, result_event_id, src_id, result_event_id),
+        )
+        db.commit()
+    res_transformed = inspect.gate(tampered_transformed)
+    assert res_transformed["ok"] and res_transformed["data"]["status"] == "fail"
+    assert item(res_transformed, "answer_comparisons")["failed"] == 1
+
+    tampered_order = tmp_path / "tampered-order.sqlite"
+    tampered_order.write_bytes(text_ok.read_bytes())
+    dispatch_id = witness["ids"]["dispatch_event_id"]
+    with closing(sqlite3.connect(tampered_order)) as db:
+        d_seq = db.execute("SELECT sequence FROM events WHERE event_id=?", (dispatch_id,)).fetchone()[0]
+        r_seq = db.execute("SELECT sequence FROM events WHERE event_id=?", (result_event_id,)).fetchone()[0]
+        db.execute("UPDATE events SET sequence=-10 WHERE event_id=?", (dispatch_id,))
+        db.execute("UPDATE events SET sequence=? WHERE event_id=?", (d_seq, result_event_id))
+        db.execute("UPDATE events SET sequence=? WHERE event_id=?", (r_seq, dispatch_id))
+        db.commit()
+    res_order = inspect.gate(tampered_order)
+    assert res_order["ok"] and res_order["data"]["status"] == "fail"
+
+    # Demo 'mixed' run stays UNKNOWN on answers='all' and PASS on answers='mcp'.
+    demo_dir = tmp_path / "demo-mixed"
+    demo_dir.mkdir()
+    assert demo.main(["--output-dir", str(demo_dir)]) == 0
+    demo_db = demo_dir / "evidattice-demo.sqlite"
+    with closing(sqlite3.connect(demo_db)) as db:
+        mixed_run = db.execute(
+            "SELECT run_id FROM runs WHERE json_extract(environment_json,'$.demo_case')='mixed'"
+        ).fetchone()[0]
+    assert inspect.gate(demo_db, mixed_run)["data"]["status"] == "unknown"
+    assert inspect.gate(demo_db, mixed_run, answers="mcp")["data"]["status"] == "pass"

@@ -1,6 +1,6 @@
 """One conservative host-evidence policy over a complete owned read snapshot."""
 from ._inspect_common import invalid, json_object, run_read, validate_int
-from ._inspect_checks import _check, _count, _item, _status
+from ._inspect_checks import _check, _count, _item, _model_complete_required, _status
 from ._inspect_diagnostics import _preparation
 from ._inspect_records import event_complete
 from ._inspect_relations import answer_rows, decision_state, event_row, relation_state
@@ -10,8 +10,39 @@ ACTIVITY = ("turns", "model_requests", "model_responses", "decisions", "tool_cal
 _BOUNDARIES = {
     "model.request": "model", "model.response": "model", "model.tool_call": "model",
     "host.dispatch": "host", "host.tool_result": "host",
+    "host.operation": "host", "host.measurement": "host", "host.check": "host",
     "mcp.request": "mcp", "mcp.response": "mcp",
 }
+_VALID_BOUNDARY_SETS = (
+    frozenset(("model", "host", "mcp")),
+    frozenset(("model", "host")),
+    frozenset(("mcp",)),
+    frozenset(("host",)),
+)
+
+
+def _resolve_policy(run_coverage, expect, minimum):
+    if expect is not None:
+        resolved_expect = frozenset(expect)
+    else:
+        producers = run_coverage.get("producers")
+        if type(producers) is dict:
+            present = frozenset(name for name in ("model", "host", "mcp")
+                                if type(producers.get(name)) is str and producers[name])
+            resolved_expect = present if present in _VALID_BOUNDARY_SETS else frozenset(("model", "host", "mcp"))
+        else:
+            resolved_expect = frozenset(("model", "host", "mcp"))
+    if minimum is not None:
+        if "model" in resolved_expect and not any(value > 0 for name, value in minimum.items() if name != "turns"):
+            invalid("invalid_activity", "At least one non-turn activity minimum must be positive; for example --min-answer-occurrences 1.")
+        resolved_minimum = dict(minimum)
+    elif resolved_expect == frozenset(("mcp",)):
+        resolved_minimum = {"tool_calls": 1}
+    elif resolved_expect == frozenset(("host",)):
+        resolved_minimum = {"turns": 1}
+    else:
+        resolved_minimum = {"answer_occurrences": 1}
+    return resolved_expect, resolved_minimum
 
 
 def _attribution(ctx, operation):
@@ -78,7 +109,7 @@ def _attribution(ctx, operation):
 def _comparison(ctx, answer):
     if answer["origin_status"] != "pass":
         return answer["origin_status"], answer["origin_reason"]
-    if answer["origin"] != "mcp":
+    if answer["origin"] not in {"mcp", "local"}:
         return "unknown", "result_unavailable"
     if answer["text_equal"] is True:
         return "pass", None
@@ -111,25 +142,68 @@ def _gate_relation(ctx, run_id, link):
 
 
 def _gate(ctx, expect, minimum, answers):
-    data, shrink = _check(ctx, expect, dispatch_comparisons=False, link_validator=_gate_relation)
+    run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
+    run_coverage = json_object(run["coverage_json"])
+    resolved_expect, resolved_minimum = _resolve_policy(run_coverage, expect, minimum)
+    data, shrink = _check(ctx, resolved_expect, dispatch_comparisons=False, link_validator=_gate_relation)
     items, stats = data["items"], data["stats"]
     extra = {name: _item(name, unit) for name, unit in (
         ("model_coverage", "declaration"), ("complete_turns", "turn"),
         ("authoritative_observations", "event"), ("answer_comparisons", "answer_occurrence"),
         ("tool_attribution", "tools/call"), ("tool_witnesses", "mcp.event"),
+        ("host_outcomes", "host_outcome"),
         ("minimum_activity", "expectation"),
         ("evidence_bounds", "evaluation"))}
     items.extend(extra.values())
-    run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
-    complete = json_object(run["coverage_json"]).get("model_complete")
-    _count(extra["model_coverage"], "pass" if complete is True else "unknown",
-           {"run_id": ctx.run_id}, "model_coverage_unavailable")
+    require_run_model = _model_complete_required(run_coverage)
+    need_model_coverage = "model" in resolved_expect or require_run_model
+    host_outcomes_enabled = resolved_expect == frozenset(("host",))
+    tool_attribution_enabled = resolved_expect != frozenset(("mcp",))
+    if need_model_coverage:
+        complete = run_coverage.get("model_complete")
+        _count(extra["model_coverage"], "pass" if complete is True else "unknown",
+               {"run_id": ctx.run_id}, "model_coverage_unavailable")
+    rerun_turns = set()
     for turn in ctx.connection.execute("SELECT * FROM turns WHERE run_id=? ORDER BY started_at,turn_id", (ctx.run_id,)):
         ctx.check_deadline()
-        complete = (turn["ended_at"] and turn["capture_state"] == "complete"
-                    and json_object(turn["coverage_json"]).get("model_complete") is True)
+        turn_coverage = json_object(turn["coverage_json"])
+        need_turn_model = need_model_coverage or _model_complete_required(turn_coverage, run_coverage)
+        complete = (bool(turn["ended_at"]) and turn["capture_state"] == "complete"
+                    and (not need_turn_model or turn_coverage.get("model_complete") is True))
         _count(extra["complete_turns"], "pass" if complete else "unknown",
                {"turn_id": turn["turn_id"]}, "turn_incomplete")
+        if host_outcomes_enabled and turn["ended_at"]:
+            outcome = turn["host_outcome"]
+            if outcome == "rerun":
+                rerun_turns.add(turn["turn_id"])
+            elif outcome in {"returned", "passed", "skipped"}:
+                _count(extra["host_outcomes"], "pass", {"turn_id": turn["turn_id"]}, None)
+            elif outcome in {"failed", "error", "cancelled"}:
+                _count(extra["host_outcomes"], "fail", {"turn_id": turn["turn_id"]}, "host_turn_" + outcome)
+            else:
+                _count(extra["host_outcomes"], "unknown", {"turn_id": turn["turn_id"]}, "host_turn_outcome_unknown")
+    if host_outcomes_enabled:
+        for event in ctx.connection.execute("""SELECT event_id, turn_id, kind, state FROM observed_events
+                WHERE run_id=? AND kind IN ('host.check','host.operation')
+                ORDER BY sequence,event_id""", (ctx.run_id,)):
+            ctx.check_deadline()
+            if event["turn_id"] in rerun_turns:
+                continue
+            state = event["state"]
+            if event["kind"] == "host.check":
+                if state in {"pass", "not_applicable", "skip"}:
+                    _count(extra["host_outcomes"], "pass", {"event_id": event["event_id"]}, None)
+                elif state == "fail":
+                    _count(extra["host_outcomes"], "fail", {"event_id": event["event_id"]}, "host_check_failed")
+                else:
+                    _count(extra["host_outcomes"], "unknown", {"event_id": event["event_id"]}, "host_check_unknown")
+            else:
+                if state in {"ok", "skip"}:
+                    _count(extra["host_outcomes"], "pass", {"event_id": event["event_id"]}, None)
+                elif state in {"error", "timeout", "cancelled"}:
+                    _count(extra["host_outcomes"], "fail", {"event_id": event["event_id"]}, "host_operation_" + state)
+                else:
+                    _count(extra["host_outcomes"], "unknown", {"event_id": event["event_id"]}, "host_operation_unknown")
     for event in ctx.connection.execute("""SELECT e.*,o.event_id AS authoritative
             FROM events e LEFT JOIN observed_events o ON o.run_id=e.run_id AND o.event_id=e.event_id
             WHERE e.run_id=? ORDER BY e.sequence,e.event_id""", (ctx.run_id,)):
@@ -164,10 +238,11 @@ def _gate(ctx, expect, minimum, answers):
         scoped = _item("mcp_answer_scope", "answer_occurrence")
         items.append(scoped)
         _count(scoped, "pass" if mcp_answer_count else "unknown", {}, "no_mcp_answers_in_scope")
-    for operation in ctx.connection.execute("SELECT * FROM operations WHERE run_id=? AND method='tools/call' ORDER BY started_at,operation_id", (ctx.run_id,)):
-        ctx.check_deadline()
-        state, reason = _attribution(ctx, operation)
-        _count(extra["tool_attribution"], state, {"operation_id": operation["operation_id"]}, reason)
+    if tool_attribution_enabled:
+        for operation in ctx.connection.execute("SELECT * FROM operations WHERE run_id=? AND method='tools/call' ORDER BY started_at,operation_id", (ctx.run_id,)):
+            ctx.check_deadline()
+            state, reason = _attribution(ctx, operation)
+            _count(extra["tool_attribution"], state, {"operation_id": operation["operation_id"]}, reason)
     # Visit every endpoint, including extra endpoints reusing an otherwise
     # valid operation. Operation-row validation alone cannot see those claims.
     identities = ("turn_id", "model_call_id", "decision_id", "client_id", "server_key", "method", "name")
@@ -188,7 +263,7 @@ def _gate(ctx, expect, minimum, answers):
         _count(extra["tool_witnesses"], state, {"event_id": event["event_id"]}, reason)
     stats["tool_calls"] = ctx.connection.execute("SELECT count(*) FROM observed_events WHERE run_id=? AND kind='mcp.request' AND method='tools/call'", (ctx.run_id,)).fetchone()[0]
     actual = {name: stats[name] for name in ACTIVITY}
-    for name, value in minimum.items():
+    for name, value in resolved_minimum.items():
         _count(extra["minimum_activity"], "pass" if actual[name] >= value else "fail",
                {"count": name}, "minimum_not_met")
     # Sampling failure witnesses is safe because the intact item counts remain.
@@ -199,7 +274,7 @@ def _gate(ctx, expect, minimum, answers):
     for item in items:
         item["status"] = _status(item)
         item["witnesses_omitted"] = item["failed"] + item["unknown"] - len(item["witnesses"])
-    data.update(expectations={"boundaries": sorted(expect), "min_activity": dict(minimum), "answers": answers},
+    data.update(expectations={"boundaries": sorted(resolved_expect), "min_activity": dict(resolved_minimum), "answers": answers},
                 excluded_count=excluded_count, excluded=excluded,
                 excluded_omitted_count=excluded_count - len(excluded),
                 mcp_answer_count=mcp_answer_count, answer_witnesses=answer_witnesses,
@@ -238,16 +313,23 @@ def gate(path, run_id=None, *, expect=None, min_activity=None, answers="all", ma
     def validate():
         if type(answers) is not str or answers not in {"all", "mcp"}:
             invalid("invalid_answers", "answers must be all (default) or explicit mcp scope.")
-        if (type(expect) not in (list, tuple, set, frozenset)
+        if expect is not None and (
+                type(expect) not in (list, tuple, set, frozenset)
                 or any(type(name) is not str or name not in {"model", "host", "mcp"} for name in expect)
-                or len(set(expect)) != len(expect) or not {"model", "host"} <= set(expect)):
-            invalid("invalid_expect", "gate requires distinct expected boundaries including model and host; mcp is optional. MCP-only proxy evidence does not satisfy this host policy. Try --expect model,host,mcp --min-answer-occurrences 1 for a host recording.")
-        if type(min_activity) is not dict or not min_activity or any(type(name) is not str or name not in ACTIVITY for name in min_activity):
-            invalid("invalid_activity", "Supply named minimum activity counts for gate; for example --min-answer-occurrences 1.")
-        for value in min_activity.values():
-            validate_int(value, 0, 2**63 - 1, "min_activity")
-        if not any(value > 0 for name, value in min_activity.items() if name != "turns"):
-            invalid("invalid_activity", "At least one non-turn activity minimum must be positive; for example --min-answer-occurrences 1.")
+                or len(set(expect)) != len(expect)
+                or frozenset(expect) not in _VALID_BOUNDARY_SETS):
+            invalid("invalid_expect",
+                    "gate requires distinct expected boundaries forming a valid profile "
+                    "(model+host[+mcp], mcp, or host). Omit expect to infer from the recording.")
+        if min_activity is not None:
+            if type(min_activity) is not dict or not min_activity or any(type(name) is not str or name not in ACTIVITY for name in min_activity):
+                invalid("invalid_activity", "Supply named minimum activity counts for gate; for example --min-answer-occurrences 1.")
+            for value in min_activity.values():
+                validate_int(value, 0, 2**63 - 1, "min_activity")
+            if not any(value > 0 for value in min_activity.values()):
+                invalid("invalid_activity", "At least one activity minimum must be positive.")
+            if expect is not None and "model" in expect and not any(value > 0 for name, value in min_activity.items() if name != "turns"):
+                invalid("invalid_activity", "At least one non-turn activity minimum must be positive; for example --min-answer-occurrences 1.")
 
     return run_read("gate", path, {"run_id": run_id},
                     lambda ctx: _gate(ctx, expect, min_activity, answers), max_output_bytes=max_output_bytes,

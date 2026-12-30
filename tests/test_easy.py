@@ -111,6 +111,46 @@ def test_manual_local_native_identity_and_cross_turn_replay(tmp_path):
     assert json.loads(answers[0]['details_json'])['result_event_id'] is None
 
 
+def test_local_text_and_text_block_results_bind_comparable_result_event_id(tmp_path):
+    path = tmp_path / 'local-text.sqlite'
+    blocks = [{'type': 'text', 'text': 'part-1'}, {'type': 'text', 'text': 'part-2'}]
+
+    async def async_blocks():
+        return blocks
+
+    with AgentRecorder(path, capture='content', all_model_calls_recorded=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            c1 = choice(conv)
+            with c1.run(local=True) as a1:
+                assert a1.call(lambda: 'hello') == 'hello'
+            m1 = a1.answer({'role': 'tool', 'content': 'hello'})
+
+            c2 = choice(conv)
+            with c2.run(local=True) as a2:
+                assert asyncio.run(a2.acall(async_blocks)) == blocks
+            m2 = a2.answer({'role': 'tool', 'content': blocks})
+
+            c3 = choice(conv)
+            with c3.run(local=True) as a3:
+                assert a3.call(lambda: {'non_text': 1}) == {'non_text': 1}
+            m3 = a3.answer({'role': 'tool', 'content': 'summary'})
+
+            replay(conv, [m1, m2, m3])
+
+    events = rows(path)
+    local_results = [e for e in events if e['kind'] == 'host.tool_result']
+    assert len(local_results) == 3
+    digests = [json.loads(e['details_json'])['result_text_digest']['value'] for e in local_results]
+    assert digests[0] is not None and digests[1] is not None and digests[2] is None
+    answer_links = sorted(
+        (link for link in rows(path, 'links') if link['relation'] == 'answers'),
+        key=lambda link: link['target_pointer'],
+    )
+    bound_ids = [json.loads(link['details_json'])['result_event_id'] for link in answer_links]
+    assert bound_ids == [local_results[0]['event_id'], local_results[1]['event_id'], None]
+
+
 @pytest.mark.parametrize('capture', ['content', 'metadata'])
 def test_key_rebuilt_stripped_history_and_prepared_snapshot(tmp_path, capture):
     path = tmp_path / 'replay.sqlite'

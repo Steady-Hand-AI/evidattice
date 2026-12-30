@@ -36,8 +36,8 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
         lines.append("Run " + _label(result["scope"].get("run_id")))
         if result["operation"] == "gate":
             passed = {item["id"] for item in data["items"] if item["status"] == "pass"}
-            if not {"coverage.model", "coverage.host"} <= passed:
-                # Shown unless both producers are known to be covered; an absent item keeps the caveat.
+            if {"model", "host"} <= set(data["expectations"]["boundaries"]) and not {"coverage.model", "coverage.host"} <= passed:
+                # Shown when the policy expects model and host coverage unless both are known to pass.
                 lines.append("Host policy requires model and host coverage; MCP-only proxy evidence cannot establish this verdict.")
             for answer in data["answer_witnesses"]:
                 ids = answer["ids"]
@@ -50,7 +50,7 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 lines.append("  Origin=" + answer["origin"] + "; comparison=" + answer["status"] +
                              "; raw text_equal=" + _label(answer["text_equal"]) +
                              "; raw reason=" + _label(answer["comparison_reason"]))
-                if answer["origin"] == "local":
+                if answer["origin"] == "local" and ids["result_event_id"] is None:
                     lines.append("  No MCP result to compare (expected for this validated local origin).")
                 lines.append("  Preparation=" + answer["preparation"] + "; byte counts=unknown.")
             for item in data["items"]:
@@ -122,7 +122,7 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 for answer in detail["input_answers"]:
                     lines.append("  Answer at " + _label(answer["target_pointer"]) + " raw text_equal=" + _label(answer["text_equal"]) + " reason=" + _label(answer["comparison_reason"]))
                     lines.append("    Origin=" + answer["origin"] + " reason=" + _label(answer["origin_reason"]))
-                    if answer["origin"] == "local":
+                    if answer["origin"] == "local" and answer.get("result_event_id") is None:
                         lines.append("    No MCP result to compare (expected for this validated local origin).")
                 for link in detail["links"]:
                     lines.append("  " + _label(link["relation"]) + " " + _label(link["source_event_id"]) + " -> " + _label(link["target_event_id"]))
