@@ -35,7 +35,8 @@ from ._values import InvalidInput, MISSING, _Missing, freeze, json_text, validat
 
 
 _ObservationKind = Literal["model.request", "model.tool_call", "model.response",
-                           "host.tool_result", "cache.served"]
+                           "host.tool_result", "host.operation", "host.measurement", "host.check",
+                           "cache.served"]
 
 
 REASONS = frozenset(("invalid_input", "invalid_scope", "unavailable_boundary", "capacity",

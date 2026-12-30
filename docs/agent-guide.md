@@ -27,27 +27,28 @@ def test_quantity():
     assert sum([2, 3]) == 5
 ```
 
-On every rerun, replace `run.sqlite` with a fresh filename in both the pytest command and the read-only SQLite query.
+Repeated runs append to `run.sqlite`. The installed `pytest11` plugin stays inert unless `--evidattice-recording` is passed.
 
 ```sh
-python -m pytest -p evidattice.pytest_scope --evidattice-recording=run.sqlite test_stock.py
+python -m pytest --evidattice-recording=run.sqlite test_stock.py
 ```
 
-After pytest exits, read the closed schema 7 file.
+After pytest exits, read the closed schema 6 file.
 
 ```sh
 python -IB - <<'PY'
 import sqlite3
 
 db = sqlite3.connect("file:run.sqlite?mode=ro", uri=True)
-for row in db.execute("SELECT run_id, execution_id, kind FROM events "
-                      "WHERE source_id='pytest' AND kind LIKE 'pytest.call.%'"):
+for row in db.execute("SELECT run_id, turn_id, state FROM events "
+                      "WHERE source_id='evidattice.pytest' AND kind='host.operation' "
+                      "AND name='pytest.call'"):
     print(*row)
 db.close()
 PY
 ```
 
-Expect two IDs and `pytest.call.passed`. This reports only the native test call outcome. It says nothing about teardown or unobserved effects.
+Expect two IDs and `ok` (or `error` on failure). This reports only the native test call outcome. It says nothing about teardown or unobserved effects.
 
 ## Record typed behavior facts
 

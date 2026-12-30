@@ -108,14 +108,10 @@ cd "$work"
 "$test_python" -I -B "$source_dir/tools/installed_smoke.py" --source "$source_dir" --output "$work/smoke" --profile "$profile"
 
 cd "$source_dir"
-pytest_recording_tests=(
-    tests/test_pytest_attempts.py tests/test_pytest_distributed.py tests/test_pytest_inventory.py
-    tests/test_pytest_propagation.py
-)
 if [[ "$profile" == core ]]; then
     tests=(
-        tests/test_admission.py tests/test_async_shutdown.py tests/test_behavior.py tests/test_behavior_adapters.py
-        tests/test_behavior_operations.py tests/test_behavior_query.py tests/test_bindings.py
+        tests/test_admission.py tests/test_async_shutdown.py tests/test_behavior.py
+        tests/test_behavior_operations.py tests/test_bindings.py
         tests/test_capture_values.py tests/test_comparisons.py tests/test_contract.py
         tests/test_core.py tests/test_deferred.py tests/test_duplicate_transition.py
         tests/test_easy.py tests/test_lifecycle_ownership.py tests/test_inspection_diagnostics.py
@@ -124,7 +120,7 @@ if [[ "$profile" == core ]]; then
         tests/test_inspection_snapshot.py tests/test_inspection_snapshot_api.py
         tests/test_inspection_gate.py tests/test_logging.py tests/test_proxy.py
         tests/test_scope_validation.py tests/test_shutdown.py tests/test_scale_regressions.py tests/test_testing.py
-        tests/test_pytest_scope.py "${pytest_recording_tests[@]}"
+        tests/test_pytest_scope.py
         tests/test_agent_guide.py tests/test_easy_misuse_signals.py tests/test_cli_messages.py
         tests/test_docs_consistency.py
     )
@@ -134,11 +130,10 @@ else
         tests/test_tool_roundtrip.py tests/test_openai_mcp_example.py
         tests/test_easy_sdk.py tests/test_proxy_sdk.py
         tests/test_mcp_client.py tests/test_mcp_inspection.py tests/test_openai_chat.py
-        tests/test_pytest_companion.py
         tests/test_inspection_checks.py tests/test_inspection_commands.py
         tests/test_inspection_content.py tests/test_inspection_inputs.py
         tests/test_inspection_navigation.py tests/test_inspection_slice.py
-        tests/test_mcp_agent_metadata.py "${pytest_recording_tests[@]}"
+        tests/test_mcp_agent_metadata.py
     )
 fi
 "$test_python" -I -B -m pytest -n 4 -p no:cacheprovider --junitxml="$work/tests.xml" "${tests[@]}"

@@ -200,13 +200,13 @@ def test_pytest_walkthrough_records_the_native_call(tmp_path, passes):
     assert "python -m pip install pytest==9.2.0" in install
     source, = fenced(text, "python")
     assert source.strip() == "def test_quantity():\n    assert sum([2, 3]) == 5"
-    assert shlex.split(command) == ["python", "-m", "pytest", "-p", "evidattice.pytest_scope",
+    assert shlex.split(command) == ["python", "-m", "pytest",
                                     "--evidattice-recording=run.sqlite", "test_stock.py"]
     assert "mode=ro" in query
     if not passes:
         source = source.replace("== 5", "== 6")
     (tmp_path / "test_stock.py").write_text(source, encoding="utf-8")
-    code, outcome = (0, "passed") if passes else (1, "failed")
+    code, outcome, state = (0, "passed", "ok") if passes else (1, "failed", "error")
     native = run_guide_block(tmp_path, "python -m pytest test_stock.py", code)
     assert not recordings_under(tmp_path)
     captured = run_guide_block(tmp_path, command, code)
@@ -216,14 +216,17 @@ def test_pytest_walkthrough_records_the_native_call(tmp_path, passes):
     copy = tmp_path / "detached.sqlite"
     shutil.copyfile(recording, copy)
     with closing(sqlite3.connect(copy.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA application_id").fetchone() == (0,)
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
         assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
-        (run, execution), = db.execute(
-            "SELECT run_id, execution_id FROM scenario_executions WHERE scenario_id='test_stock.py::test_quantity'"
+        (run, turn_id, host_outcome), = db.execute(
+            "SELECT run_id, turn_id, host_outcome FROM turns WHERE dataset_item_id='test_stock.py::test_quantity'"
         )
-        expected = (run, execution, f"pytest.call.{outcome}")
-        assert db.execute("SELECT run_id, execution_id, kind FROM events "
-                          "WHERE source_id='pytest' AND kind LIKE 'pytest.call.%'").fetchall() == [expected]
+        assert host_outcome == outcome
+        expected = (run, turn_id, state)
+        assert db.execute("SELECT run_id, turn_id, state FROM events "
+                          "WHERE source_id='evidattice.pytest' AND kind='host.operation' "
+                          "AND name='pytest.call'").fetchall() == [expected]
     assert run_guide_block(tmp_path, query).strip() == " ".join(expected)
 
 

@@ -22,6 +22,9 @@ Documentation = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/README
 [project.scripts]
 evidattice = "evidattice.cli:main"
 
+[project.entry-points.pytest11]
+evidattice = "evidattice.pytest_scope"
+
 [project.optional-dependencies]
 openai-chat = ["openai>=3.35.1"]
 mcp = ["mcp>=2.3.0"]

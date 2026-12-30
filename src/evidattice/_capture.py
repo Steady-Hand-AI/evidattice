@@ -18,6 +18,9 @@ OBSERVATIONS = {
     "model.tool_call": ("model", ("name", "model_call_id", "provider_ref")),
     "model.response": ("model", ("model_call_id", "state", "usage")),
     "host.tool_result": ("host", ("sources", "text_paths")),
+    "host.operation": ("host", ("name", "state", "duration_ms", "error_type", "rerun")),
+    "host.measurement": ("host", ("name", "state", "unit", "value_type", "reason")),
+    "host.check": ("host", ("name", "state", "reason")),
     "cache.served": (None, ("owner", "operation_id", "client_id", "cache_id", "cache_scope", "ttl_ms")),
 }
 
@@ -229,6 +232,12 @@ class Preparation:
             return self._response(event, payload, facts, complete)
         if kind == "host.tool_result":
             return self._prepared_result(event, payload, facts, complete)
+        if kind == "host.operation":
+            return self._host_operation(event, payload, facts, complete)
+        if kind == "host.measurement":
+            return self._host_measurement(event, payload, facts, complete)
+        if kind == "host.check":
+            return self._host_check(event, payload, facts, complete)
         return self._cache(event, payload, facts, complete)
 
     def _request(self, event, payload, facts, complete):
@@ -292,6 +301,49 @@ class Preparation:
         event["details_json"] = json_text(details)
         return self._simple(event, payload, facts.get("retention"),
                             losses=losses, partial=not complete, links=links)
+
+    def _host_operation(self, event, payload, facts, complete):
+        name = validate_control(facts.get("name"), "operation name", nonempty=True)
+        state = facts.get("state", "ok")
+        choice(state, ("ok", "error", "timeout", "cancelled", "skip"), "operation state")
+        duration = facts.get("duration_ms")
+        if duration is not None and (type(duration) not in (int, float) or duration < 0
+                                     or type(duration) is float and not math.isfinite(duration)):
+            raise InvalidInput("duration_ms must be finite nonnegative milliseconds")
+        error_type = validate_control(facts.get("error_type"), "error_type", nullable=True)
+        rerun = boolean(facts.get("rerun", False), "rerun")
+        details = json.loads(event["details_json"])
+        if duration is not None:
+            details["duration_ms"] = duration
+        if error_type is not None:
+            details["error_type"] = error_type
+        if rerun:
+            details["rerun"] = True
+        event.update(name=name, state=state, details_json=json_text(details))
+        return self._simple(event, payload, facts.get("retention"), partial=not complete)
+
+    def _host_measurement(self, event, payload, facts, complete):
+        name = validate_control(facts.get("name"), "measurement name", nonempty=True)
+        state = facts.get("state", "present")
+        choice(state, ("present", "missing", "redacted", "censored"), "measurement state")
+        details = json.loads(event["details_json"])
+        for field in ("unit", "value_type", "reason"):
+            value = validate_control(facts.get(field), field, nullable=True)
+            if value is not None:
+                details[field] = value
+        event.update(name=name, state=state, details_json=json_text(details))
+        return self._simple(event, payload, facts.get("retention"), partial=not complete)
+
+    def _host_check(self, event, payload, facts, complete):
+        name = validate_control(facts.get("name"), "check name", nonempty=True)
+        state = facts.get("state")
+        choice(state, ("pass", "fail", "unknown", "not_applicable", "skip"), "check state")
+        details = json.loads(event["details_json"])
+        reason = validate_control(facts.get("reason"), "reason", nullable=True)
+        if reason is not None:
+            details["reason"] = reason
+        event.update(name=name, state=state, details_json=json_text(details))
+        return self._simple(event, payload, facts.get("retention"), partial=not complete)
 
     def _cache(self, event, payload, facts, complete):
         details = json.loads(event["details_json"])
