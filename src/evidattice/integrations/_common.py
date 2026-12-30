@@ -13,8 +13,8 @@ _logger = logging.getLogger(__name__)
 
 
 LOSS_CODES = frozenset(("request_unavailable", "projection_failed", "stream_capture_limit",
-                        "decision_limit", "partial_tool_call", "invalid_decision", "capture_rejected",
-                        "retention_policy_failed"))
+                        "decision_limit", "partial_tool_call", "empty_choices", "invalid_decision",
+                        "capture_rejected", "retention_policy_failed"))
 
 
 def validate_label(value, name, optional=False):

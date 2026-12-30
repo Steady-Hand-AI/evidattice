@@ -353,7 +353,8 @@ async def run_host(inputs: Path, recorder: Recorder | None = None):
 
 
 async def record_fixture(output, inputs):
-    recorder = Recorder(output, capture="content", comparisons=True, coverage=COVERAGE, environment=environment())
+    recorder = Recorder(output, capture="content", comparisons=True, coverage=COVERAGE, environment=environment(),
+                        mode="exclusive")
     try:
         summary = await run_host(inputs, recorder)
     finally:

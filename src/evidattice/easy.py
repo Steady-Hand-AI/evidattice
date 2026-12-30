@@ -20,7 +20,34 @@ from .integrations._common import (EvidenceBase, copy_json, policy_retention,
 __all__ = ("AgentRecorder", "IntegrationError")
 _ACTIVE = ContextVar("evidattice_easy_attempt", default=None)
 _TURN = ContextVar("evidattice_easy_turn", default=None)
+_MCP_KINDS = ("client", "session", "session_legacy")
 _logger = logging.getLogger(__name__)
+
+
+def _method_params(native, name):
+    try:
+        method = getattr(native, name, None)
+        return inspect.signature(method).parameters if callable(method) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _detect_mcp_kind(native):
+    list_params = _method_params(native, "list_tools")
+    if list_params is not None:
+        if "cache_mode" in list_params:
+            return "client"
+        if "params" in list_params:
+            return "session_legacy" if "cursor" in list_params else "session"
+        cursor = list_params.get("cursor")
+        if cursor is not None and cursor.kind in (
+            inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ):
+            return "session_legacy"
+    call_params = _method_params(native, "call_tool")
+    if call_params is not None and ("allow_input_required" in call_params or "allow_claimed" in call_params):
+        return "session"
+    return "client"
 
 
 class IntegrationError(ValueError):
@@ -161,16 +188,19 @@ class AgentRecorder:
         self._conversations.add(conv)
         return conv
 
-    def mcp(self, native, *, name="tools", kind="client"):
-        """Return a handle that observes a host-owned MCP client's discovery and calls.
+    def mcp(self, native, *, name="tools", kind=None):
+        """Return a handle that observes a host-owned MCP client or session.
 
-        Set ``kind="session"`` for a native client session. The host keeps its
-        client lifecycle and receives the native results.
+        By default (``kind=None``), inspects the native method signatures to
+        choose ``"client"``, ``"session"``, or ``"session_legacy"``. Pass an
+        explicit ``kind`` to override detection. The host keeps its client
+        lifecycle and receives the native results.
         """
-        if kind not in ("client", "session"):
-            raise ValueError("kind must be client or session")
+        if kind is not None and (type(kind) is not str or kind not in _MCP_KINDS):
+            raise ValueError("kind must be None, client, session or session_legacy")
         validate_label(name, "name")
-        return _MCP(self, native, name, kind)
+        resolved = _detect_mcp_kind(native) if kind is None else kind
+        return _MCP(self, native, name, resolved)
 
     def _observe(self, kind, scope, payload=MISSING, **facts):
         if not self._live() or self._recorder is None or scope is None:
@@ -691,6 +721,21 @@ class _MCP:
 
     def __init__(self, owner, native, name, kind):
         self.owner, self.native, self.name, self.kind = owner, native, name, kind
+        self._resolved = None
+
+    def _resolve_wrap(self):
+        resolved = self._resolved
+        if resolved is None:
+            from .integrations._mcp_capture import OperationEvidence
+            if self.kind == "session":
+                from .integrations.mcp_session import wrap_session as wrap
+            elif self.kind == "session_legacy":
+                from .integrations.mcp_session_legacy import wrap_session as wrap
+            else:
+                from .integrations.mcp_client import wrap_mcp as wrap
+            resolved = (OperationEvidence, wrap)
+            self._resolved = resolved
+        return resolved
 
     def _call(self, method, args, kwargs):
         owner, attempt = self.owner, _ACTIVE.get()
@@ -704,12 +749,8 @@ class _MCP:
                 attempt._invoked()
             if rec is None or not owner._live() or generation != owner._generation:
                 return await getattr(self.native, method)(*args, **kwargs)
-            from .integrations._mcp_capture import OperationEvidence
-            if self.kind == "session":
-                from .integrations.mcp_session import wrap_session as wrap
-            else:
-                from .integrations.mcp_client import wrap_mcp as wrap
-            evidence = OperationEvidence()
+            evidence_type, wrap = self._resolve_wrap()
+            evidence = evidence_type()
             observed_scope = attempt.scope if active else scope if method == "list_tools" else None
             observer = wrap(_Scoped(rec, observed_scope),
                             self.native, client_id=self.name, retention_policy=owner._retention_policy)

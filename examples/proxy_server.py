@@ -9,7 +9,7 @@ import asyncio
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-import mcp.types as types
+import mcp_types as types
 
 
 async def list_tools(context, params):

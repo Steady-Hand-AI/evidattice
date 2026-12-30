@@ -1445,3 +1445,135 @@ def test_mcp_overlapping_policies_keep_method_and_name_invocation_local(recordin
         check.equal(item.losses, (), msg="An overlapping valid policy creates no observation loss.")
     check.equal((rec.health().open_operations, rec.health().completion.used_slots), (0, 0),
                 msg="Both interleaved operations release their own reservations.")
+
+
+def test_agent_recorder_mcp_kind_detection_validation_and_stateless_cache(tmp_path, monkeypatch, run_sdk_async):
+    import sys
+    import types as py_types
+
+    from evidattice.easy import AgentRecorder
+    from evidattice.integrations import mcp_client, mcp_session
+    from evidattice.integrations._common import capture_scope, claim_evidence
+    from evidattice.integrations._mcp_capture import _OperationObserver
+    from evidattice.integrations._mcp_native import _translate_error, _translate_result
+
+    class LegacySessionDouble:
+        def __init__(self, target):
+            self._target = target
+
+        async def list_tools(self, cursor=None, *, params=None):
+            return await self._target.list_tools(params=params)
+
+        async def call_tool(self, name, arguments=None, read_timeout_seconds=None,
+                            progress_callback=None, *, meta=None):
+            return await self._target.call_tool(
+                name, arguments, read_timeout_seconds, progress_callback, meta=meta,
+            )
+
+    class LegacyObserverStub(_OperationObserver):
+        def list_tools(self, cursor=None, *, params=None, evidence=None):
+            evidence = claim_evidence(evidence, OperationEvidence)
+            scope = capture_scope(evidence, self._recorder)
+            return self._execute(self._native_list, (cursor,), {"params": params}, scope, evidence,
+                                 method="tools/list", name=None,
+                                 arguments={"cursor": cursor, "params": params}, decision=None)
+
+        def call_tool(self, name, arguments=None, read_timeout_seconds=None,
+                      progress_callback=None, *, meta=None, evidence=None, decision=None):
+            evidence = claim_evidence(evidence, OperationEvidence)
+            scope = capture_scope(evidence, self._recorder)
+            return self._execute(self._native_call,
+                                 (name, arguments, read_timeout_seconds, progress_callback),
+                                 {"meta": meta}, scope, evidence, method="tools/call", name=name,
+                                 arguments=arguments, decision=decision)
+
+    legacy_calls = []
+
+    def stub_legacy_wrap(recorder, native_session, *, client_id, server_key=None, retention_policy=None):
+        legacy_calls.append(recorder)
+        return LegacyObserverStub(
+            recorder, native_session, client_id, server_key,
+            _translate_result, _translate_error, retention_policy,
+        )
+
+    legacy_module = py_types.ModuleType("evidattice.integrations.mcp_session_legacy")
+    legacy_module.wrap_session = stub_legacy_wrap
+    monkeypatch.setitem(sys.modules, "evidattice.integrations.mcp_session_legacy", legacy_module)
+
+    client_scopes, session_scopes = [], []
+    real_wrap_mcp = mcp_client.wrap_mcp
+    real_wrap_session = mcp_session.wrap_session
+
+    def spy_wrap_mcp(recorder, *args, **kwargs):
+        client_scopes.append(recorder)
+        return real_wrap_mcp(recorder, *args, **kwargs)
+
+    def spy_wrap_session(recorder, *args, **kwargs):
+        session_scopes.append(recorder)
+        return real_wrap_session(recorder, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "wrap_mcp", spy_wrap_mcp)
+    monkeypatch.setattr(mcp_session, "wrap_session", spy_wrap_session)
+
+    path = tmp_path / "mcp-kinds.sqlite"
+
+    async def exercise():
+        server, _ = peer()
+        with AgentRecorder(path, capture="content") as rec:
+            for bad_kind in ("invalid", "", 123, True, ["client"]):
+                with pytest.raises(ValueError, match="kind must be"):
+                    rec.mcp(object(), kind=bad_kind)
+
+            async with Client(server) as native_client:
+                native_session = native_client.session
+                legacy_double = LegacySessionDouble(native_session)
+
+                auto_client = rec.mcp(native_client, name="auto-client")
+                auto_session = rec.mcp(native_session, name="auto-session")
+                auto_legacy = rec.mcp(legacy_double, name="auto-legacy")
+                assert (auto_client.kind, auto_session.kind, auto_legacy.kind) == (
+                    "client", "session", "session_legacy"
+                )
+                assert rec.mcp(native_client, kind="session").kind == "session"
+                assert rec.mcp(native_session, kind="client").kind == "client"
+                assert rec.mcp(native_client, kind="session_legacy").kind == "session_legacy"
+                assert (auto_client._resolved, auto_session._resolved, auto_legacy._resolved) == (
+                    None, None, None
+                )
+
+                conv = rec.conversation("kinds")
+                with conv.turn("exercise all three mcp flavors"):
+                    assert (await auto_client.list_tools()).tools[0].name == "echo"
+                    assert (await auto_session.list_tools()).tools[0].name == "echo"
+                    assert (await auto_legacy.list_tools()).tools[0].name == "echo"
+                    cached = (auto_client._resolved, auto_session._resolved, auto_legacy._resolved)
+                    assert cached[0] == (OperationEvidence, spy_wrap_mcp)
+                    assert cached[1] == (OperationEvidence, spy_wrap_session)
+                    assert cached[2] == (OperationEvidence, stub_legacy_wrap)
+
+                    # Re-patching module attributes after first resolution must not replace cached stateless wrappers.
+                    monkeypatch.setattr(mcp_client, "wrap_mcp", lambda *a, **kw: pytest.fail("must reuse cached wrap_mcp"))
+                    monkeypatch.setattr(mcp_session, "wrap_session", lambda *a, **kw: pytest.fail("must reuse cached wrap_session"))
+                    legacy_module.wrap_session = lambda *a, **kw: pytest.fail("must reuse cached legacy wrap_session")
+
+                    for label, handle in (("c", auto_client), ("s", auto_session), ("l", auto_legacy)):
+                        with conv.host_call("echo", {"text": label}).run():
+                            result = await handle.call_tool("echo", {"text": label})
+                        assert result.content[0].text == label
+
+                    assert (auto_client._resolved, auto_session._resolved, auto_legacy._resolved) == cached
+
+    run_sdk_async(exercise())
+    assert len(client_scopes) == 2 and client_scopes[0] is not client_scopes[1]
+    # spy_wrap_session serves auto_session (2 calls) + stub_legacy_wrap delegates to real_wrap_session directly.
+    assert len(session_scopes) == 2 and session_scopes[0] is not session_scopes[1]
+    assert len(legacy_calls) == 2 and legacy_calls[0] is not legacy_calls[1]
+    ops = query(path, "SELECT client_id, method, status FROM operations ORDER BY rowid")
+    assert ops == [
+        {"client_id": "auto-client", "method": "tools/list", "status": "ok"},
+        {"client_id": "auto-session", "method": "tools/list", "status": "ok"},
+        {"client_id": "auto-legacy", "method": "tools/list", "status": "ok"},
+        {"client_id": "auto-client", "method": "tools/call", "status": "ok"},
+        {"client_id": "auto-session", "method": "tools/call", "status": "ok"},
+        {"client_id": "auto-legacy", "method": "tools/call", "status": "ok"},
+    ]

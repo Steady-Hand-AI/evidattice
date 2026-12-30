@@ -695,3 +695,189 @@ def test_partial_native_stream_cannot_disprove_a_host_selection(tmp_path, run_sd
                     assert not any(note["reason"] == "choice_unavailable" for note in recorder.diagnostics)
         assert (frames.reads, frames.closes) == (1, 1)
     run_sdk_async(host())
+
+
+@pytest.mark.parametrize("flavor", ["client", "session", "session_legacy"])
+@pytest.mark.parametrize("order", ["gather_then_closed", "closed_then_gather"])
+def test_mcp_auto_detection_concurrency_and_closed_attempt_both_orders(
+        tmp_path, run_sdk_async, monkeypatch, flavor, order):
+    import sys
+    import types as py_types
+
+    from mcp import MCPError
+    from evidattice.integrations._common import capture_scope, claim_evidence
+    from evidattice.integrations._mcp_capture import OperationEvidence, _OperationObserver
+    from evidattice.integrations._mcp_native import _translate_error, _translate_result
+
+    class LegacySessionDouble:
+        def __init__(self, target):
+            self._target = target
+
+        async def list_tools(self, cursor=None, *, params=None):
+            return await self._target.list_tools(params=params)
+
+        async def call_tool(self, name, arguments=None, read_timeout_seconds=None,
+                            progress_callback=None, *, meta=None):
+            return await self._target.call_tool(
+                name, arguments, read_timeout_seconds, progress_callback, meta=meta,
+            )
+
+    class LegacyObserverStub(_OperationObserver):
+        def list_tools(self, cursor=None, *, params=None, evidence=None):
+            evidence = claim_evidence(evidence, OperationEvidence)
+            scope = capture_scope(evidence, self._recorder)
+            return self._execute(self._native_list, (cursor,), {"params": params}, scope, evidence,
+                                 method="tools/list", name=None,
+                                 arguments={"cursor": cursor, "params": params}, decision=None)
+
+        def call_tool(self, name, arguments=None, read_timeout_seconds=None,
+                      progress_callback=None, *, meta=None, evidence=None, decision=None):
+            evidence = claim_evidence(evidence, OperationEvidence)
+            scope = capture_scope(evidence, self._recorder)
+            return self._execute(self._native_call,
+                                 (name, arguments, read_timeout_seconds, progress_callback),
+                                 {"meta": meta}, scope, evidence, method="tools/call", name=name,
+                                 arguments=arguments, decision=decision)
+
+    if flavor == "session_legacy":
+        legacy_module = py_types.ModuleType("evidattice.integrations.mcp_session_legacy")
+        legacy_module.wrap_session = lambda recorder, native, *, client_id, server_key=None, retention_policy=None: (
+            LegacyObserverStub(recorder, native, client_id, server_key,
+                               _translate_result, _translate_error, retention_policy)
+        )
+        monkeypatch.setitem(sys.modules, "evidattice.integrations.mcp_session_legacy", legacy_module)
+
+    async def exercise():
+        entered = {label: asyncio.Event() for label in ("alpha", "beta")}
+        release = {label: asyncio.Event() for label in ("alpha", "beta")}
+
+        async def listing(context, params):
+            return mcp_types.ListToolsResult(tools=[mcp_types.Tool(
+                name="echo",
+                input_schema={"type": "object", "properties": {"text": {"type": "string"}},
+                              "required": ["text"]},
+            )])
+
+        async def calling(context, params):
+            label = params.arguments["text"]
+            if label == "boom":
+                raise MCPError(-32602, "native error preserved")
+            if label in entered:
+                entered[label].set()
+                await asyncio.wait_for(release[label].wait(), timeout=5)
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text=label)], is_error=False,
+            )
+
+        server = Server("mcp-concurrency", on_list_tools=listing, on_call_tool=calling)
+        path = tmp_path / f"{flavor}-{order}.sqlite"
+        recorder = AgentRecorder(path, capture="content").start()
+        conv_a = recorder.conversation("conv-a")
+        conv_b = recorder.conversation("conv-b")
+        conv_late = recorder.conversation("conv-late")
+        try:
+            async with Client(server) as native_client:
+                target = (native_client if flavor == "client"
+                          else native_client.session if flavor == "session"
+                          else LegacySessionDouble(native_client.session))
+                tools = recorder.mcp(target, name=f"mcp-{flavor}")
+                assert tools.kind == flavor
+                assert tools._resolved is None
+
+                async def run_concurrent_gather():
+                    async def one(conv, label):
+                        with conv.turn(f"turn-{label}"):
+                            with conv.model_call({"messages": []}) as call:
+                                call.done({"tool": "echo", "text": label})
+                            choice = call.choice("echo", {"text": label})
+                            with choice.run() as attempt:
+                                res = await tools.call_tool("echo", {"text": label})
+                            msg = {"role": "tool", "content": res.content[0].text}
+                            attempt.answer(msg)
+                            with conv.model_call({"messages": [msg]}) as follow:
+                                follow.done({"ok": label})
+                            return res.content[0].text
+
+                    task_a = asyncio.create_task(one(conv_a, "alpha"))
+                    task_b = asyncio.create_task(one(conv_b, "beta"))
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(entered["alpha"].wait(), entered["beta"].wait()),
+                            timeout=5,
+                        )
+                        release["beta"].set()
+                        release["alpha"].set()
+                        return await asyncio.gather(task_a, task_b)
+                    finally:
+                        release["alpha"].set()
+                        release["beta"].set()
+                        for task in (task_a, task_b):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(task_a, task_b, return_exceptions=True)
+
+                async def run_closed_attempt_and_error():
+                    with conv_late.turn("originating-late"):
+                        with conv_late.model_call({"messages": []}) as call:
+                            call.done({"tool": "echo", "text": "late"})
+                        choice = call.choice("echo", {"text": "late"})
+                        with choice.run() as closed_attempt:
+                            pending = tools.call_tool("echo", {"text": "late"})
+                    with conv_late.turn("later-turn"):
+                        late_res = await pending
+                        assert late_res.content[0].text == "late"
+                        with conv_late.host_call("echo", {"text": "boom"}).run():
+                            with pytest.raises(MCPError) as caught:
+                                await tools.call_tool("echo", {"text": "boom"})
+                        assert caught.value.code == -32602
+                        msg = {"role": "tool", "content": late_res.content[0].text}
+                        closed_attempt.answer(msg)
+                        with conv_late.model_call({"messages": [msg]}) as submitted:
+                            submitted.done({"ok": "late"})
+
+                if order == "gather_then_closed":
+                    results = await run_concurrent_gather()
+                    cached = tools._resolved
+                    assert cached is not None
+                    await run_closed_attempt_and_error()
+                    assert tools._resolved is cached
+                else:
+                    await run_closed_attempt_and_error()
+                    cached = tools._resolved
+                    assert cached is not None
+                    results = await run_concurrent_gather()
+                    assert tools._resolved is cached
+                assert results == ["alpha", "beta"]
+        finally:
+            conv_a.close()
+            conv_b.close()
+            conv_late.close()
+            closed = await recorder.aclose()
+            assert closed.writer_stopped and closed.portable
+        return path
+
+    path = run_sdk_async(exercise())
+    events, links = persisted(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        ops = [dict(row) for row in db.execute(
+            "SELECT o.turn_id, o.decision_id, o.status, a.body_text FROM operations o "
+            "JOIN events s ON s.event_id=o.start_event_id "
+            "LEFT JOIN artifacts a ON a.artifact_id=s.payload_ref "
+            "WHERE o.method='tools/call' ORDER BY s.sequence"
+        )]
+    # Only alpha, beta, and boom (in later-turn) may be recorded; late closed_attempt MUST NOT be recorded.
+    arg_texts = [json.loads(op["body_text"])["arguments"]["text"] for op in ops]
+    assert sorted(arg_texts) == ["alpha", "beta", "boom"]
+    by_arg = {json.loads(op["body_text"])["arguments"]["text"]: op for op in ops}
+    assert by_arg["alpha"]["turn_id"] != by_arg["beta"]["turn_id"]
+    assert by_arg["alpha"]["decision_id"] != by_arg["beta"]["decision_id"]
+    assert by_arg["alpha"]["status"] == by_arg["beta"]["status"] == "ok"
+    assert by_arg["boom"]["status"] == "protocol_error"
+    answer_links = [row for row in links if row["relation"] == "answers"]
+    assert len(answer_links) == 2
+    late_requests = [row for row in events if row["kind"] == "model.request"
+                     and row["details"].get("unresolved_answers")]
+    assert len(late_requests) == 1
+    assert late_requests[0]["details"]["unresolved_answers"] == [
+        {"pointer": "/messages/0/content", "reason": "capture_unavailable"}]

@@ -1112,3 +1112,104 @@ def test_projection_gap_double_taints_new_keys_but_preserves_prior_selection(
                 msg="The retained normalized output discloses a gap rather than reconstructing its missing chunk.")
     check.equal(events[-1]["state"], "partial" if gap else "complete",
                 msg="Only the no-gap valid neighbor has full stream evidence.")
+
+
+def test_normal_ollama_stop_tool_call_gates_pass_and_empty_choices_loss(evidence_path, run_sdk_async):
+    from openai.types.chat import ChatCompletion
+
+    from evidattice import inspect as evidattice_inspect
+
+    stop_tool_payload = {
+        "id": "ollama-stop-1", "object": "chat.completion", "created": 1, "model": MODEL,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "call-ollama-1", "type": "function",
+                            "function": {"name": "echo", "arguments": '{"x":7}'}}],
+        }}],
+    }
+    final_payload = {
+        "id": "ollama-stop-2", "object": "chat.completion", "created": 2, "model": MODEL,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant", "content": "7",
+        }}],
+    }
+    empty_payload = {
+        "id": "ollama-empty", "object": "chat.completion", "created": 3, "model": MODEL,
+        "choices": [],
+    }
+    length_tool_payload = {
+        "id": "ollama-length", "object": "chat.completion", "created": 4, "model": MODEL,
+        "choices": [{"index": 0, "finish_reason": "length", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "call-ollama-2", "type": "function",
+                            "function": {"name": "echo", "arguments": '{"x":7}'}}],
+        }}],
+    }
+
+    gate_path = evidence_path / "ollama-stop-gate.sqlite"
+    gate_recorder = Recorder(gate_path, capture="content", coverage={**COVERAGE, "model_complete": True})
+    ev_tool, ev_final = ModelEvidence(), ModelEvidence()
+    scripted = [ChatCompletion.model_validate(stop_tool_payload), ChatCompletion.model_validate(final_payload)]
+
+    async def scripted_native(model, messages, *, stream=None, **kwargs):
+        return scripted.pop(0)
+
+    async def run_gate():
+        create = wrap_model(gate_recorder, scripted_native, instance_id="ollama")
+        with gate_recorder.turn(PROMPT):
+            first = await create(MODEL, [{"role": "user", "content": PROMPT}], stream=False, evidence=ev_tool)
+            assert first.choices[0].finish_reason == "stop"
+            assert len(ev_tool.decisions) == 1
+            decision = ev_tool.decisions[0].receipt
+            assert decision is not None and decision.status == "accepted"
+            with gate_recorder.dispatch(action="local", name="echo", arguments={"x": 7},
+                                        decision_event_ids=[decision.event_id]):
+                tool_result = gate_recorder.observe(
+                    "host.tool_result", scope=gate_recorder.capture_scope(), payload="7",
+                    facts={"sources": [], "text_paths": [""]},
+                )
+            annotations = [
+                {"bindings": [], "unresolved": [], "complete": True},
+                {"bindings": [], "unresolved": [], "complete": True},
+                {"bindings": [{"decision_event_id": decision.event_id,
+                               "result_event_id": tool_result.event_id,
+                               "pointer": "/content", "text_paths": [""]}],
+                 "unresolved": [], "complete": True},
+            ]
+            await create(MODEL, [
+                {"role": "user", "content": PROMPT},
+                stop_tool_payload["choices"][0]["message"],
+                {"role": "tool", "tool_call_id": "call-ollama-1", "content": "7"},
+            ], stream=False, annotations=annotations, evidence=ev_final)
+
+    run_sdk_async(run_gate())
+    events, _, _, _ = persisted(gate_recorder, gate_path)
+    decisions = [event for event in events if event["kind"] == "model.tool_call"]
+    responses = [event for event in events if event["kind"] == "model.response"]
+    check.equal(ev_tool.losses, ())
+    check.equal(ev_final.losses, ())
+    check.is_true(len(decisions) == 1 and decisions[0]["details"]["complete"])
+    check.equal([event["state"] for event in responses], ["complete", "complete"])
+    gate = evidattice_inspect.gate(gate_path)
+    check.is_true(gate["ok"] and gate["data"]["status"] == "pass", msg=f"gate={gate}")
+
+    edge_path = evidence_path / "ollama-edges.sqlite"
+    edge_recorder = Recorder(edge_path, capture="content", coverage=COVERAGE)
+    ev_empty, ev_length = ModelEvidence(), ModelEvidence()
+
+    async def run_edges():
+        empty_res = ChatCompletion.model_validate(empty_payload)
+        length_res = ChatCompletion.model_validate(length_tool_payload)
+        returned_empty = await wrap_model(edge_recorder, boundary_method(empty_res), instance_id="ollama")(
+            MODEL, [{"role": "user", "content": PROMPT}], stream=False, evidence=ev_empty)
+        returned_length = await wrap_model(edge_recorder, boundary_method(length_res), instance_id="ollama")(
+            MODEL, [{"role": "user", "content": PROMPT}], stream=False, evidence=ev_length)
+        check.is_true(returned_empty is empty_res)
+        check.is_true(returned_length is length_res)
+
+    run_sdk_async(run_edges())
+    edge_events, _, _, _ = persisted(edge_recorder, edge_path)
+    edge_responses = [event for event in edge_events if event["kind"] == "model.response"]
+    check.equal(ev_empty.losses, ("empty_choices",))
+    check.equal(ev_length.losses, ("partial_tool_call",))
+    check.equal([event["state"] for event in edge_responses], ["partial", "partial"])

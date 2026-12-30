@@ -231,7 +231,8 @@ class ModelCall:
         finally:
             self._usage = None
 
-    def _normal_tool(self, tool, choice, position, finish, seen):
+    def _normal_tool(self, tool, choice, position, finish, seen,
+                     tool_terminal_reasons=frozenset(("tool_calls",))):
         if type(tool) is not dict or tool.get("type") != "function":
             self.loss("partial_tool_call")
             return
@@ -245,9 +246,11 @@ class ModelCall:
         seen.add(key)
         payload, name, reference, fields_complete = function_fields(tool)
         self.decision(choice, position, payload, name, reference,
-                      fields_complete and finish == "tool_calls", len(seen) - 1)
+                      fields_complete and type(finish) is str and finish in tool_terminal_reasons,
+                      len(seen) - 1)
 
-    def _normal_choice(self, choice, seen):
+    def _normal_choice(self, choice, seen,
+                       tool_terminal_reasons=frozenset(("tool_calls",))):
         if type(choice) is not dict or not exposed_index(choice.get("index")):
             self.loss("partial_tool_call")
             return
@@ -264,9 +267,10 @@ class ModelCall:
             self.loss("partial_tool_call")
             return
         for position, tool in enumerate(tools):
-            self._normal_tool(tool, choice["index"], position, choice.get("finish_reason"), seen)
+            self._normal_tool(tool, choice["index"], position, choice.get("finish_reason"), seen,
+                              tool_terminal_reasons)
 
-    def normal(self, native):
+    def normal(self, native, tool_terminal_reasons=frozenset(("tool_calls",))):
         self.observe_usage(native)
         try:
             payload = project_model(native)
@@ -276,12 +280,14 @@ class ModelCall:
             return
         try:
             choices = payload.get("choices")
-            if type(choices) is not list or not choices:
+            if type(choices) is not list:
                 self.loss("partial_tool_call")
+            elif not choices:
+                self.loss("empty_choices")
             else:
                 seen = set()
                 for choice in choices:
-                    self._normal_choice(choice, seen)
+                    self._normal_choice(choice, seen, tool_terminal_reasons)
         except Exception:
             self.loss("projection_failed")
         self.terminal(payload)

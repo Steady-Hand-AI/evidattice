@@ -135,7 +135,7 @@ class AgentRecorder:
         native: _NativeMCP[_ListParameters, _ListResult, _CallParameters, _CallResult],
         *,
         name: str = "tools",
-        kind: Literal["client", "session"] = "client",
+        kind: Literal["client", "session", "session_legacy"] | None = None,
     ) -> _MCP[_ListParameters, _ListResult, _CallParameters, _CallResult]: ...
     def close(self, timeout: float = 5.0) -> CloseResult | None: ...
     async def aclose(self, timeout: float = 5.0) -> CloseResult | None: ...
@@ -264,6 +264,7 @@ class _Attempt:
     ) -> _Value: ...
 
 class _MCP(Generic[_ListParameters, _ListResult, _CallParameters, _CallResult]):
+    kind: Literal["client", "session", "session_legacy"]
     def list_tools(
         self, *args: _ListParameters.args, **kwargs: _ListParameters.kwargs,
     ) -> Coroutine[Any, Any, _ListResult]: ...

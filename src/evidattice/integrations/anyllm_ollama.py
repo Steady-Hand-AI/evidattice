@@ -37,6 +37,7 @@ _OLLAMA_OPTIONS = frozenset((
     "frequency_penalty", "stop", "num_ctx", "num_batch",
 ))
 _NON_BODY = frozenset(("timeout", "session_label"))
+_TOOL_TERMINAL_REASONS = frozenset(("stop", "tool_calls"))
 
 _Chunk = TypeVar("_Chunk")
 _ChunkCo = TypeVar("_ChunkCo", covariant=True)
@@ -73,7 +74,7 @@ class _ObservedIterator(Generic[_ChunkCo]):
         self._native = native
         self._capture = StreamCapture(
             call, representation="anyllm_ollama_stream/1",
-            tool_terminal_reasons=frozenset(("stop", "tool_calls")),
+            tool_terminal_reasons=_TOOL_TERMINAL_REASONS,
         )
 
     def __aiter__(self) -> Self:
@@ -157,7 +158,7 @@ def wrap_model(recorder: Recorder, native_acompletion: _NativeOllamaCreate[_Nati
                 raise
             if _is_closeable_iterator(native):
                 return _ObservedIterator(native, call)
-            call.normal(native)
+            call.normal(native, tool_terminal_reasons=_TOOL_TERMINAL_REASONS)
             return native
 
         return execute()

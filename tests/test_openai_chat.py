@@ -3039,3 +3039,148 @@ def test_stream_policy_retains_only_consumed_decisions_and_aggregate(recording_f
     assert marker not in artifacts[rows[4]["payload_ref"]]["body_text"] and marker not in artifacts[rows[5]["payload_ref"]]["body_text"]
     health = rec.health()
     assert health.dropped_events == 0 and (health.ordinary.used_slots, health.completion.used_slots) == (0, 0)
+
+
+def test_normal_empty_choices_emits_empty_choices_loss_without_error(recording_factory, run_sdk_async):
+    rec, path = recording_factory()
+    empty_output = normal()
+    empty_output["choices"] = []
+    malformed_output = normal()
+    malformed_output["choices"] = {"not": "an array"}
+    valid_output = normal(content="ok")
+    responses = [empty_output, malformed_output, valid_output]
+    evidences = [ModelEvidence(), ModelEvidence(), ModelEvidence()]
+
+    async def handler(request):
+        return httpx2.Response(200, json=responses.pop(0))
+
+    async def run():
+        async with native_client(handler) as client:
+            spy, seen = observed_method(client.chat.completions.create)
+            create = wrap_model(rec, spy, instance_id="model")
+            for idx, evidence in enumerate(evidences):
+                result = await create(model="fixture-model", messages=[], evidence=evidence)
+                assert result is seen["results"][idx]
+
+    run_sdk_async(run())
+    rows, _, _ = persisted(rec, path)
+    terminals = [row for row in rows if row["kind"] == "model.response"]
+    assert len(terminals) == 3
+    assert evidences[0].losses == ("empty_choices",)
+    assert terminals[0]["state"] == "partial" and terminals[0]["details"]["complete"] is False
+    assert terminals[0]["body"]["choices"] == []
+    assert evidences[1].losses == ("partial_tool_call",)
+    assert terminals[1]["state"] == "partial" and terminals[1]["details"]["complete"] is False
+    assert evidences[2].losses == ()
+    assert terminals[2]["state"] == "complete" and terminals[2]["details"]["complete"] is True
+
+
+def test_normal_tool_terminal_reasons_accepts_ollama_stop_and_gates_pass(
+        tmp_path, run_sdk_async, monkeypatch):
+    import importlib.util
+    import sys
+    import types as py_types
+
+    from evidattice import inspect as evidattice_inspect
+    from evidattice.integrations._model_capture import ModelCall
+
+    stubbed = "any_llm" not in sys.modules and importlib.util.find_spec("any_llm") is None
+    if stubbed:
+        monkeypatch.setitem(sys.modules, "any_llm", py_types.ModuleType("any_llm"))
+    try:
+        from evidattice.integrations import anyllm_ollama
+
+        stop_tool_output = normal(tools=[function_call('{"text":"42"}', reference="call_1")],
+                                  finish="stop", content=None)
+        length_tool_output = normal(tools=[function_call('{"text":"42"}', reference="call_2")],
+                                    finish="length", content=None)
+        malformed_stop_output = normal(
+            tools=[{"id": "call_3", "type": "function", "function": {"name": "echo"}}],
+            finish="stop", content=None,
+        )
+        final_answer_output = normal(content="42", finish="stop")
+        completion_stop = ChatCompletion.construct(**stop_tool_output)
+        completion_length = ChatCompletion.construct(**length_tool_output)
+        completion_malformed = ChatCompletion.construct(**malformed_stop_output)
+        completion_final = ChatCompletion.construct(**final_answer_output)
+
+        # 1. End-to-end non-streaming anyllm_ollama finish_reason='stop' -> complete=True, losses=(), gate PASS
+        gate_path = tmp_path / "ollama-gate.sqlite"
+        gate_cov = {"producers": {"model": "test.model", "host": "test.host", "mcp": None},
+                    "model_complete": True}
+        gate_rec = Recorder(gate_path, capture="content", coverage=gate_cov)
+        ev_first, ev_second = ModelEvidence(), ModelEvidence()
+        scripted = [completion_stop, completion_final]
+
+        async def native_ollama(model, messages, *, stream=None, **kwargs):
+            return scripted.pop(0)
+
+        async def run_gate():
+            create = anyllm_ollama.wrap_model(gate_rec, native_ollama, instance_id="ollama")
+            with gate_rec.turn("answer please"):
+                first = await create("ollama-model", [{"role": "user", "content": "answer please"}],
+                                     stream=False, evidence=ev_first)
+                assert first is completion_stop
+                assert ev_first.losses == ()
+                assert len(ev_first.decisions) == 1
+                decision = accepted(ev_first.decisions[0].receipt)
+                with gate_rec.dispatch(action="local", name="echo", arguments={"text": "42"},
+                                       decision_event_ids=[decision.event_id]):
+                    tool_result = accepted(gate_rec.observe(
+                        "host.tool_result", scope=gate_rec.capture_scope(), payload="42",
+                        facts={"sources": [], "text_paths": [""]},
+                    ))
+                annotations = [
+                    {"bindings": [], "unresolved": [], "complete": True},
+                    {"bindings": [], "unresolved": [], "complete": True},
+                    {"bindings": [{"decision_event_id": decision.event_id,
+                                   "result_event_id": tool_result.event_id,
+                                   "pointer": "/content", "text_paths": [""]}],
+                     "unresolved": [], "complete": True},
+                ]
+                second = await create("ollama-model", [
+                    {"role": "user", "content": "answer please"},
+                    {"role": "assistant", "content": None, "tool_calls": stop_tool_output["choices"][0]["message"]["tool_calls"]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+                ], stream=False, annotations=annotations, evidence=ev_second)
+                assert second is completion_final
+                assert ev_second.losses == ()
+
+        run_sdk_async(run_gate())
+        gate_rows, _, _ = persisted(gate_rec, gate_path)
+        decisions = [row for row in gate_rows if row["kind"] == "model.tool_call"]
+        responses = [row for row in gate_rows if row["kind"] == "model.response"]
+        assert len(decisions) == 1 and decisions[0]["details"]["complete"] is True
+        assert [row["state"] for row in responses] == ["complete", "complete"]
+        gate = evidattice_inspect.gate(gate_path)
+        assert gate["ok"] is True and gate["data"]["status"] == "pass", gate
+
+        # 2. Default OpenAI tool_terminal_reasons, malformed stop, non-terminal length, unhashable finish_reason
+        edge_path = tmp_path / "terminal-edges.sqlite"
+        edge_rec = Recorder(edge_path, capture="content", coverage=COVERAGE)
+        ev_openai_stop = ModelEvidence()
+        ev_ollama_length = ModelEvidence()
+        ev_ollama_malformed = ModelEvidence()
+        ev_unhashable = ModelEvidence()
+        unhashable_finish = ChatCompletion.construct(**{
+            **stop_tool_output,
+            "choices": [{**stop_tool_output["choices"][0], "finish_reason": {"unexpected": 1}}],
+        })
+        for evidence, obj, reasons in (
+            (ev_openai_stop, completion_stop, frozenset(("tool_calls",))),
+            (ev_ollama_length, completion_length, frozenset(("stop", "tool_calls"))),
+            (ev_ollama_malformed, completion_malformed, frozenset(("stop", "tool_calls"))),
+            (ev_unhashable, unhashable_finish, frozenset(("stop", "tool_calls"))),
+        ):
+            call = ModelCall(edge_rec, edge_rec.capture_scope(), "model", evidence)
+            call.normal(obj, tool_terminal_reasons=reasons)
+
+        edge_rows, _, _ = persisted(edge_rec, edge_path)
+        assert ev_openai_stop.losses == ("partial_tool_call",)
+        assert ev_ollama_length.losses == ("partial_tool_call",)
+        assert ev_ollama_malformed.losses == ("partial_tool_call",)
+        assert ev_unhashable.losses == ("partial_tool_call",)
+        assert all(row["state"] == "partial" for row in edge_rows if row["kind"] == "model.response")
+    finally:
+        if stubbed:
+            sys.modules.pop("evidattice.integrations.anyllm_ollama", None)
