@@ -134,3 +134,35 @@ def test_strict_never_started_names_the_missing_start(tmp_path):
                 msg="A recorder that never started must be reported as the unavailable conversation.")
     check.is_not_in("turn_required", rendered,
                     msg="The host opened a turn; blaming the turn hides the missing start().")
+
+
+def test_uncalled_create_warns_once_and_strict_raises_without_leaking_text(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="evidattice")
+    path = tmp_path / f"uncalled-{LEAF}.sqlite"
+    with AgentRecorder(path) as rec:
+        conv = rec.conversation("chat")
+        with conv.turn(PROMPT):
+            for _ in range(2):
+                with conv.model_call({"messages": [{"role": "user", "content": BODY}]},
+                                     create=lambda **kw: None):
+                    pass
+    counts = {note["reason"]: note["count"] for note in rec.diagnostics}
+    check.equal(counts.get("model_create_missing"), 2)
+    check.equal(len(misuse_records(caplog.records, "model_create_missing")), 1)
+    assert_no_host_text(caplog.records)
+
+    with AgentRecorder(tmp_path / "strict-uncalled.sqlite", strict=True) as strict_rec:
+        conv = strict_rec.conversation("chat")
+        with conv.turn(PROMPT):
+            with pytest.raises(IntegrationError, match="model_create_missing"):
+                with conv.model_call({"messages": []}, create=lambda **kw: None):
+                    pass
+
+    caplog.clear()
+    with AgentRecorder(tmp_path / "disabled-uncalled.sqlite", enabled=False) as disabled_rec:
+        conv = disabled_rec.conversation("chat")
+        with conv.turn(PROMPT):
+            with conv.model_call({"messages": []}, create=lambda **kw: None):
+                pass
+    check.equal([record.getMessage() for record in library_warnings(caplog.records)], [])
+    check.is_false((tmp_path / "disabled-uncalled.sqlite").exists())

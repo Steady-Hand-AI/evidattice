@@ -199,3 +199,28 @@ def test_auto_profile_forwarding_across_proxy_behavior_and_local_recordings(tmp_
         else:
             with pytest.raises(AssertionError, match="VERDICT: FAIL"):
                 assert_evidence(local_path)
+
+
+def test_default_path_matches_default_agent_recorder(tmp_path, monkeypatch):
+    from evidattice.easy import AgentRecorder
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(EvidenceReadError) as absent:
+        assert_evidence()
+    assert absent.value.reason == "storage_failure"
+    assert list(tmp_path.iterdir()) == []
+
+    with AgentRecorder() as rec:
+        conv = rec.conversation("default")
+        with conv.turn("echo"):
+            with conv.model_call({"messages": [{"role": "user", "content": "echo"}]}) as call:
+                call.done({"content": "tool"})
+            chosen = call.choice("echo", {"text": "ok"})
+            with chosen.run(local=True) as attempt:
+                assert attempt.call(lambda: "ok") == "ok"
+            msg = attempt.answer({"role": "tool", "tool_call_id": "tc1", "content": "ok"})
+            with conv.model_call({"messages": [{"role": "user", "content": "echo"}, dict(msg)]}) as call2:
+                call2.done({"content": "done"})
+    assert (tmp_path / "evidattice.sqlite").is_file()
+    result = assert_evidence()
+    assert result["data"]["status"] == "pass"

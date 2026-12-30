@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from os import PathLike
 from types import TracebackType
 from typing import Any, Generic, Literal, Never, ParamSpec, Protocol, Required, Self, TypedDict, TypeVar, overload
@@ -73,6 +73,31 @@ class _ChatStream(Protocol[_Chunk]):
         traceback: TracebackType | None, /,
     ) -> None: ...
 
+class _SyncChatStream(Protocol[_Chunk]):
+    def __iter__(self) -> Iterator[_Chunk]: ...
+    def __next__(self) -> _Chunk: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        traceback: TracebackType | None, /,
+    ) -> None: ...
+
+class _SyncStreamingCreate(Protocol[_Chunk]):
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[True],
+    ) -> _SyncChatStream[_Chunk]: ...
+
+class _SyncChatCreate(Protocol[_ModelResult, _Chunk]):
+    @overload
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[False] = False,
+    ) -> _ModelResult: ...
+    @overload
+    def __call__(
+        self, *, model: str, messages: Any, stream: Literal[True],
+    ) -> _SyncChatStream[_Chunk]: ...
+
 class _StreamingCreate(Protocol[_Chunk]):
     def __call__(
         self, *, model: str, messages: Any, stream: Literal[True],
@@ -94,6 +119,7 @@ class IntegrationError(ValueError):
     def __init__(self, reason: str, hint: str) -> None: ...
 
 class AgentRecorder:
+    enabled: bool
     path: _Path | None
     strict: bool
     binding_limit: int
@@ -101,11 +127,12 @@ class AgentRecorder:
     key_byte_limit: int
     def __init__(
         self,
-        path: _Path | None = None,
+        path: _Path | None = "evidattice.sqlite",
         *,
-        capture: _CaptureMode = "metadata",
+        capture: _CaptureMode = "content",
         comparisons: bool = True,
-        all_model_calls_recorded: bool = False,
+        all_model_calls_recorded: bool = True,
+        enabled: bool = True,
         strict: bool = False,
         binding_limit: int = 1024,
         prepared_byte_limit: int = 1048576,
@@ -176,7 +203,7 @@ class Conversation:
         create: _StreamingCreate[_Chunk],
         name: str = "model",
         record_usage: bool = False,
-    ) -> _Model[_ChatStream[_Chunk]]: ...
+    ) -> _Model[Awaitable[_ChatStream[_Chunk]]]: ...
     @overload
     def model_call(
         self,
@@ -186,7 +213,7 @@ class Conversation:
         create: _ChatCreate[_ModelResult, _Chunk],
         name: str = "model",
         record_usage: bool = False,
-    ) -> _Model[_ModelResult]: ...
+    ) -> _Model[Awaitable[_ModelResult]]: ...
     @overload
     def model_call(
         self,
@@ -196,14 +223,44 @@ class Conversation:
         create: _ChatCreate[_ModelResult, _Chunk],
         name: str = "model",
         record_usage: bool = False,
-    ) -> _Model[_ModelResult | _ChatStream[_Chunk]]: ...
+    ) -> _Model[Awaitable[_ModelResult | _ChatStream[_Chunk]]]: ...
+    @overload
+    def model_call(
+        self,
+        payload: _StreamingPayload,
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: _SyncStreamingCreate[_Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_SyncChatStream[_Chunk]]: ...
+    @overload
+    def model_call(
+        self,
+        payload: _NonStreamingPayload,
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: _SyncChatCreate[_ModelResult, _Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ModelResult]: ...
     @overload
     def model_call(
         self,
         payload: Mapping[str, object],
         *,
         message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
-        create: Callable[..., Awaitable[_ModelResult]] | None,
+        create: _SyncChatCreate[_ModelResult, _Chunk],
+        name: str = "model",
+        record_usage: bool = False,
+    ) -> _Model[_ModelResult | _SyncChatStream[_Chunk]]: ...
+    @overload
+    def model_call(
+        self,
+        payload: Mapping[str, object],
+        *,
+        message_keys: list[_MessageKey] | tuple[str | None, ...] | None = None,
+        create: Callable[..., _ModelResult] | None,
         name: str = "model",
         record_usage: bool = False,
     ) -> _Model[_ModelResult]: ...
@@ -226,7 +283,18 @@ class _Model(Generic[_ModelResult]):
         traceback: TracebackType | None,
     ) -> Literal[False]: ...
     def done(self, response: _Value) -> _Value: ...
-    def create(self) -> Awaitable[_ModelResult]: ...
+    def create(self) -> _ModelResult: ...
+    @overload
+    def choice(
+        self,
+        name: object,
+        arguments: _Missing = MISSING,
+        *,
+        raw: object = None,
+        choice_index: int | None = None,
+        tool_index: int | None = None,
+    ) -> _Choice: ...
+    @overload
     def choice(
         self,
         name: str,

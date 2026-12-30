@@ -52,14 +52,21 @@ def test_inert_core_import_and_disabled_host(tmp_path):
     assert not destination.exists()
     code = "import sys; from evidattice.easy import AgentRecorder; assert not any(x in sys.modules for x in ['openai','mcp','httpx2'])"
     assert subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path).returncode == 0
-    with AgentRecorder() as disabled:
+    with AgentRecorder(None) as disabled:
         conv = disabled.conversation('chat')
         with conv.turn('one'):
             message, attempt = selected(conv)
             replay(conv, [message])
+    with AgentRecorder(destination, enabled=False) as disabled_flag:
+        assert disabled_flag.path is None
+        conv2 = disabled_flag.conversation('chat')
+        with conv2.turn('one'):
+            message, attempt = selected(conv2)
+            replay(conv2, [message])
     assert not destination.exists()
     assert conv.binding_count == conv.prepared_bytes == 0
-    assert disabled.finalize() is None
+    assert conv2.binding_count == conv2.prepared_bytes == 0
+    assert disabled.finalize() is None and disabled_flag.finalize() is None
 
 
 def test_conversation_turn_forwards_dataset_fields(tmp_path):
@@ -658,13 +665,15 @@ def test_unsupported_prepared_cycle_and_surrogate_key_are_diagnostics(tmp_path):
         assert {'prepared_content_unavailable', 'binding_key_invalid'} <= {note['reason'] for note in rec.diagnostics}
 
 
-def test_disabled_answer_is_inert_and_does_not_report_capture_loss():
-    with AgentRecorder() as rec:
-        conv = rec.conversation('disabled')
-        with conv.turn('one'):
-            selected(conv, prepared=True)
-        assert conv.binding_count == 0
-        assert rec.diagnostics == ()
+def test_disabled_answer_is_inert_and_does_not_report_capture_loss(tmp_path):
+    for rec in (AgentRecorder(None), AgentRecorder(tmp_path / 'never.sqlite', enabled=False)):
+        with rec:
+            conv = rec.conversation('disabled')
+            with conv.turn('one'):
+                selected(conv, prepared=True)
+            assert conv.binding_count == 0
+            assert rec.diagnostics == ()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_late_choice_cannot_attach_dispatch_to_later_turn(tmp_path):
@@ -820,3 +829,252 @@ def test_first_note_warning_is_claimed_once_under_threads(tmp_path, caplog, monk
     assert errors == [] and not any(thread.is_alive() for thread in threads)
     messages = [record.getMessage() for record in caplog.records if record.name == 'evidattice.easy']
     assert messages == ['integration_note reason=turn_required'], messages
+
+
+def test_default_agent_recorder_path_content_model_complete_and_disabled_modes(tmp_path, monkeypatch):
+    from evidattice.testing import assert_evidence
+
+    for bad_enabled in (0, 1, 'false', None):
+        with pytest.raises(ValueError, match='enabled must be boolean'):
+            AgentRecorder(tmp_path / 'bad.sqlite', enabled=bad_enabled)
+
+    # Disabled no-op modes create zero files and zero directories.
+    disabled_dir = tmp_path / 'disabled-root'
+    disabled_dir.mkdir()
+    monkeypatch.chdir(disabled_dir)
+    for rec in (
+        AgentRecorder(None),
+        AgentRecorder(enabled=False),
+        AgentRecorder(disabled_dir / 'never.sqlite', enabled=False),
+        AgentRecorder(str(disabled_dir / 'never-dir') + '/', enabled=False),
+    ):
+        with rec:
+            assert rec.path is None
+            conv = rec.conversation('noop')
+            with conv.turn('one'):
+                msg, _ = selected(conv, message={'role': 'tool', 'tool_call_id': 'tc1', 'content': 'alpha'})
+                replay(conv, [dict(msg)])
+            assert rec.diagnostics == ()
+    assert list(disabled_dir.iterdir()) == []
+
+    # Default AgentRecorder() writes ./evidattice.sqlite with capture='content' and model_complete=True.
+    work_ok = tmp_path / 'default-ok'
+    work_ok.mkdir()
+    monkeypatch.chdir(work_ok)
+    with AgentRecorder() as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('echo'):
+            msg, _ = selected(conv, value='alpha',
+                              message={'role': 'tool', 'tool_call_id': 'tc_ok', 'content': 'alpha'})
+            replay(conv, [
+                {'role': 'user', 'content': 'echo'},
+                {'role': 'assistant', 'content': None},
+                dict(msg),
+            ])
+    default_db = work_ok / 'evidattice.sqlite'
+    assert default_db.is_file()
+    run_row, = rows(default_db, 'runs')
+    assert json.loads(run_row['coverage_json'])['model_complete'] is True
+    artifacts = rows(default_db, 'artifacts')
+    assert any(row['body_text'] and 'alpha' in row['body_text'] for row in artifacts)
+    gate_ok = assert_evidence()
+    assert gate_ok['data']['status'] == 'pass'
+
+    # Mutating a dict(tool_msg) copy still auto-binds and fails answer_comparisons (VERDICT: FAIL).
+    work_bad = tmp_path / 'default-mutated'
+    work_bad.mkdir()
+    monkeypatch.chdir(work_bad)
+    with AgentRecorder() as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('echo'):
+            msg, _ = selected(conv, value='alpha',
+                              message={'role': 'tool', 'tool_call_id': 'tc_bad', 'content': 'alpha'})
+            tampered = dict(msg)
+            tampered['content'] = 'tampered'
+            replay(conv, [{'role': 'user', 'content': 'echo'}, tampered])
+    with pytest.raises(AssertionError, match='VERDICT: FAIL'):
+        assert_evidence()
+
+    # Explicit opt-outs (capture='metadata', all_model_calls_recorded=False) stay respected.
+    opt_out = tmp_path / 'opt-out.sqlite'
+    with AgentRecorder(opt_out, capture='metadata', all_model_calls_recorded=False) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('echo'):
+            msg, _ = selected(conv, value='secret-body')
+            replay(conv, [msg])
+    assert json.loads(rows(opt_out, 'runs')[0]['coverage_json'])['model_complete'] is False
+    opt_artifacts = rows(opt_out, 'artifacts')
+    assert all(row['body_text'] is None or row['representation'] == 'request_refs/2' for row in opt_artifacts)
+    assert all('secret-body' not in (row['body_text'] or '') for row in opt_artifacts)
+
+
+def test_answer_autobind_omitted_retries_and_duplicate_tool_call_id_conflict(tmp_path):
+    from evidattice.testing import assert_evidence
+
+    # 1. Omitting attempt.answer() leaves tool message unresolved (never guesses from tool_call_id).
+    omitted_path = tmp_path / 'omitted.sqlite'
+    with AgentRecorder(omitted_path) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            c = choice(conv)
+            with c.run(local=True) as att:
+                att.call(lambda: 'alpha')
+            replay(conv, [{'role': 'tool', 'tool_call_id': 'tc_unanswered', 'content': 'alpha'}])
+    assert not [link for link in rows(omitted_path, 'links') if link['relation'] == 'answers']
+    assert 'binding_key_missing' in json.dumps(rows(omitted_path))
+
+    # 2. Retried choice.run() without answer() never indexes tool_call_id; explicit answer on retry binds to 2nd only.
+    retry_path = tmp_path / 'retry.sqlite'
+    with AgentRecorder(retry_path) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            c = choice(conv)
+            with c.run(local=True) as first_retry:
+                first_retry.call(lambda: 'stale-first')
+            with c.run(local=True) as second_retry:
+                second_retry.call(lambda: 'fresh-second')
+            msg = second_retry.answer({'role': 'tool', 'tool_call_id': 'tc_retry', 'content': 'fresh-second'})
+            assert conv.binding_count == 1
+            assert rec.diagnostics == ()
+            replay(conv, [dict(msg)])
+    local_results = [e for e in rows(retry_path) if e['kind'] == 'host.tool_result']
+    assert len(local_results) == 2
+    retry_links = [link for link in rows(retry_path, 'links') if link['relation'] == 'answers']
+    assert len(retry_links) == 1
+    assert json.loads(retry_links[0]['details_json'])['result_event_id'] == local_results[1]['event_id']
+    assert json.loads(retry_links[0]['details_json'])['result_event_id'] != local_results[0]['event_id']
+
+    # Retried choice.run() where NO attempt calls answer() never auto-binds tool_call_id.
+    retry_unanswered = tmp_path / 'retry-unanswered.sqlite'
+    with AgentRecorder(retry_unanswered) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            c = choice(conv)
+            with c.run(local=True) as first_retry:
+                first_retry.call(lambda: 'stale-first')
+            with c.run(local=True) as second_retry:
+                second_retry.call(lambda: 'fresh-second')
+            replay(conv, [{'role': 'tool', 'tool_call_id': 'tc_retry_none', 'content': 'fresh-second'}])
+    assert not [link for link in rows(retry_unanswered, 'links') if link['relation'] == 'answers']
+    assert 'binding_key_missing' in json.dumps(rows(retry_unanswered))
+
+    # 3. Duplicate tool_call_id across two distinct attempts reports binding_conflict instead of guessing.
+    for strict in (False, True):
+        dup_path = tmp_path / f'dup-{strict}.sqlite'
+        with AgentRecorder(dup_path, strict=strict) as rec:
+            conv = rec.conversation('chat')
+            with conv.turn('one'):
+                m1, _ = selected(conv, value='one',
+                                 message={'role': 'tool', 'tool_call_id': 'dup_id', 'content': 'one'})
+                if strict:
+                    with pytest.raises(IntegrationError, match='binding_conflict'):
+                        selected(conv, value='two',
+                                 message={'role': 'tool', 'tool_call_id': 'dup_id', 'content': 'two'})
+                else:
+                    m2, _ = selected(conv, value='two',
+                                     message={'role': 'tool', 'tool_call_id': 'dup_id', 'content': 'two'})
+                    replay(conv, [dict(m1), dict(m2)])
+            assert any(note['reason'] == 'binding_conflict' for note in rec.diagnostics)
+        if not strict:
+            assert not [link for link in rows(dup_path, 'links') if link['relation'] == 'answers']
+            assert 'binding_conflict' in json.dumps(rows(dup_path))
+
+    # 4. Identity reuse conflict also poisons tool_call_id fallback so dict(msg) cannot bypass conflict.
+    reuse_path = tmp_path / 'reuse.sqlite'
+    with AgentRecorder(reuse_path) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            shared = {'role': 'tool', 'tool_call_id': 'reused_id', 'content': 'one'}
+            selected(conv, value='one', message=shared)
+            selected(conv, value='two', message=shared)
+            replay(conv, [dict(shared)])
+    assert not [link for link in rows(reuse_path, 'links') if link['relation'] == 'answers']
+    assert 'binding_conflict' in json.dumps(rows(reuse_path))
+
+    # 5. binding_limit=1 counts primary bindings, not the secondary tool_call_id alias.
+    limit_path = tmp_path / 'limit.sqlite'
+    with AgentRecorder(limit_path, binding_limit=1) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            m1, _ = selected(conv, value='one',
+                             message={'role': 'tool', 'tool_call_id': 'tc_limit_1', 'content': 'one'})
+            m2, _ = selected(conv, value='two',
+                             message={'role': 'tool', 'tool_call_id': 'tc_limit_2', 'content': 'two'})
+            assert conv.binding_count == 1
+            replay(conv, [dict(m1), dict(m2)])
+        assert any(note['reason'] == 'binding_limit' for note in rec.diagnostics)
+    assert len([link for link in rows(limit_path, 'links') if link['relation'] == 'answers']) == 1
+
+
+def test_conversation_key_callback_ignores_non_tool_messages_and_flags_missing_tool_keys(tmp_path):
+    from evidattice.testing import assert_evidence
+
+    # Mixed [user, assistant, tool] with key= callback passes without poisoning non-tool messages.
+    ok_path = tmp_path / 'key-mixed.sqlite'
+    with AgentRecorder(ok_path, strict=True) as rec:
+        conv = rec.conversation('chat', key=lambda m: m.get('tool_call_id'))
+        with conv.turn('ask'):
+            msg, _ = selected(conv, value='42',
+                              message={'role': 'tool', 'tool_call_id': 'tc_k1', 'content': '42'})
+            replay(conv, [
+                {'role': 'user', 'content': 'ask'},
+                {'role': 'assistant', 'content': None, 'tool_calls': []},
+                deepcopy(msg),
+            ])
+        assert rec.diagnostics == ()
+    assert assert_evidence(ok_path)['data']['status'] == 'pass'
+
+    # Missing key on an actual tool message (or predicate-matched message) STILL emits binding_key_missing.
+    missing_path = tmp_path / 'key-missing-tool.sqlite'
+    with AgentRecorder(missing_path) as rec:
+        conv = rec.conversation(
+            'chat',
+            is_tool_message=lambda m: m.get('source') == 'tool',
+            key=lambda m: m.get('tool_call_id'),
+        )
+        with conv.turn('ask'):
+            replay(conv, [
+                {'role': 'user', 'content': 'ask'},
+                {'role': 'tool', 'content': 'no-id'},
+                {'role': 'system', 'source': 'tool', 'content': 'pred-no-id'},
+            ])
+        counts = {note['reason']: note['count'] for note in rec.diagnostics}
+        assert counts == {'binding_key_missing': 2}
+    req, = [json.loads(e['details_json']) for e in rows(missing_path) if e['kind'] == 'model.request']
+    assert req['unresolved_answers'] == [
+        {'pointer': '/messages/1/content', 'reason': 'binding_key_missing'},
+        {'pointer': '/messages/2/content', 'reason': 'binding_key_missing'},
+    ]
+
+
+def test_uncalled_create_strict_and_host_exception_preservation(tmp_path):
+    # Clean exit without calling call.create() raises IntegrationError under strict=True.
+    strict_path = tmp_path / 'uncalled-strict.sqlite'
+    with AgentRecorder(strict_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            with pytest.raises(IntegrationError, match='model_create_missing'):
+                with conv.model_call({'messages': []}, create=lambda **kw: None):
+                    pass
+        assert any(note['reason'] == 'model_create_missing' for note in rec.diagnostics)
+
+    # Non-strict records diagnostic without raising.
+    non_strict_path = tmp_path / 'uncalled-nonstrict.sqlite'
+    with AgentRecorder(non_strict_path, strict=False) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            with conv.model_call({'messages': []}, create=lambda **kw: None):
+                pass
+        assert [note['reason'] for note in rec.diagnostics] == ['model_create_missing']
+
+    # Host exception inside model_call before call.create() is never masked by model_create_missing.
+    exc_path = tmp_path / 'uncalled-exc.sqlite'
+    with AgentRecorder(exc_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            boom = RuntimeError('host aborted before create')
+            with pytest.raises(RuntimeError) as caught:
+                with conv.model_call({'messages': []}, create=lambda **kw: None):
+                    raise boom
+            assert caught.value is boom
+        assert rec.diagnostics == ()

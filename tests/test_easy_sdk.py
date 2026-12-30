@@ -364,7 +364,7 @@ def test_deferred_native_request_resolves_messages_at_actual_await(tmp_path, run
                             pending = call.create()
                             assert requests == [], "Creating a native coroutine must remain lazy."
                             if mutation == "replace":
-                                messages[0] = dict(bound)  # Same bytes/position, deliberately no binding.
+                                messages[0] = {"role": "tool", "content": bound["content"]}  # Unbound message at same position.
                             elif mutation == "shift":
                                 messages.insert(0, {"role": "user", "content": "An intervening message."})
                             else:
@@ -881,3 +881,315 @@ def test_mcp_auto_detection_concurrency_and_closed_attempt_both_orders(
     assert len(late_requests) == 1
     assert late_requests[0]["details"]["unresolved_answers"] == [
         {"pointer": "/messages/0/content", "reason": "capture_unavailable"}]
+
+
+class SyncFrames(httpx2.SyncByteStream):
+    def __init__(self):
+        self.reads = self.closes = 0
+        self.frames = []
+        for text, finish in (("one", None), ("two", "stop")):
+            chunk = {"id": "sync-stream", "object": "chat.completion.chunk", "created": 0,
+                     "model": "fixture-model", "choices": [{"index": 0, "delta": {"content": text},
+                                                              "finish_reason": finish}]}
+            self.frames.append(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.frames.append(b"data: [DONE]\n\n")
+
+    def __iter__(self):
+        while self.frames:
+            self.reads += 1
+            yield self.frames.pop(0)
+
+    def close(self):
+        self.closes += 1
+
+
+def test_sync_openai_create_nonstreaming_streaming_error_and_single_arg_choice(tmp_path):
+    import inspect as py_inspect
+    from openai import OpenAI
+    from evidattice.testing import assert_evidence
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0,
+                   "model": "fixture-model", "choices": [
+                       {"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+
+    def run_sync_roundtrip(path, *, mutate=False, enabled=True):
+        scripted = [COMPLETION, final_reply]
+        observed_bodies = []
+
+        def provider(request):
+            observed_bodies.append(json.loads(request.content))
+            return httpx2.Response(200, json=scripted.pop(0))
+
+        with AgentRecorder(path, enabled=enabled, strict=True) as rec:
+            conv = rec.conversation("sync-chat")
+            with OpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                        http_client=httpx2.Client(transport=httpx2.MockTransport(provider), trust_env=False)) as client:
+                with conv.turn("Call echo synchronously"):
+                    messages = [{"role": "user", "content": "Call echo synchronously"}]
+                    with conv.model_call({"model": "fixture-model", "messages": messages},
+                                         create=client.chat.completions.create) as call:
+                        response = call.create()
+                        assert not py_inspect.iscoroutine(response)
+                    tc = response.choices[0].message.tool_calls[0]
+                    chosen = call.choice(tc)
+                    with chosen.run(local=True) as attempt:
+                        value = attempt.call(lambda: "alpha")
+                    tool_msg = attempt.answer({"role": "tool", "tool_call_id": tc.id, "content": value})
+                    copied = dict(tool_msg)
+                    if mutate:
+                        copied["content"] = "mutated"
+                    messages += [
+                        response.choices[0].message.to_dict(mode="json", use_api_names=True, exclude_unset=True),
+                        copied,
+                    ]
+                    with conv.model_call({"model": "fixture-model", "messages": messages},
+                                         create=client.chat.completions.create) as followup:
+                        second = followup.create()
+                        assert not py_inspect.iscoroutine(second)
+                        assert second.id == "final"
+        return observed_bodies
+
+    # Disabled sync controls create zero files.
+    baseline = run_sync_roundtrip(None)
+    assert run_sync_roundtrip(tmp_path / "disabled.sqlite", enabled=False) == baseline
+    assert not (tmp_path / "disabled.sqlite").exists()
+
+    # Recorded faithful sync roundtrip passes assert_evidence with 1-arg choice + dict(tool_msg).
+    ok_path = tmp_path / "sync-ok.sqlite"
+    assert run_sync_roundtrip(ok_path) == baseline
+    assert assert_evidence(ok_path)["data"]["status"] == "pass"
+
+    # Mutated dict(tool_msg) copy fails gate honestly.
+    bad_path = tmp_path / "sync-mutated.sqlite"
+    run_sync_roundtrip(bad_path, mutate=True)
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(bad_path)
+
+    # Sync streaming (complete & early close) and sync HTTP 503 error.
+    for early in (False, True):
+        frames = SyncFrames()
+        stream_path = tmp_path / f"sync-stream-{early}.sqlite"
+        with AgentRecorder(stream_path, strict=True) as rec:
+            conv = rec.conversation("sync-stream")
+            with OpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                        http_client=httpx2.Client(
+                            transport=httpx2.MockTransport(
+                                lambda req: httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+                            ), trust_env=False)) as client:
+                with conv.turn("Stream sync"):
+                    with conv.model_call({"model": "fixture-model", "messages": [{"role": "user", "content": "hi"}],
+                                          "stream": True}, create=client.chat.completions.create) as call:
+                        stream = call.create()
+                        assert not py_inspect.iscoroutine(stream)
+                        assert frames.reads == 0
+                        chunks = []
+                        try:
+                            for chunk in stream:
+                                chunks.append(chunk.choices[0].delta.content)
+                                if early:
+                                    break
+                        finally:
+                            stream.close()
+        assert chunks == (["one"] if early else ["one", "two"])
+        assert frames.closes == 1
+        events, _ = persisted(stream_path)
+        assert [row["state"] for row in events if row["kind"] == "model.response"] == ["partial" if early else "complete"]
+
+    err_path = tmp_path / "sync-error.sqlite"
+    with AgentRecorder(err_path, strict=True) as rec:
+        conv = rec.conversation("sync-error")
+        with OpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.Client(
+                        transport=httpx2.MockTransport(
+                            lambda req: httpx2.Response(503, json={"error": {"message": "sync outage"}})
+                        ), trust_env=False)) as client:
+            with conv.turn("Fail sync"):
+                with pytest.raises(Exception) as caught:
+                    with conv.model_call({"model": "fixture-model", "messages": []},
+                                         create=client.chat.completions.create) as call:
+                        call.create()
+                assert caught.value.status_code == 503
+    events, _ = persisted(err_path)
+    assert [row["state"] for row in events if row["kind"] == "model.response"] == ["error"]
+
+
+def test_async_openai_mcp_and_anyllm_create_single_arg_choice_and_strict_exit(
+        tmp_path, run_sdk_async, monkeypatch):
+    import importlib.util
+    import sys
+    import types as py_types
+    from openai.types.chat import ChatCompletion
+    from evidattice.testing import assert_evidence
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0,
+                   "model": "fixture-model", "choices": [
+                       {"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+
+    # 1. Async OpenAI + MCP + 1-arg choice(tc) + dict(tool_msg) copy + deferred await under strict=True.
+    async def run_async_mcp(path, *, mutate=False):
+        observed = []
+        scripted = [COMPLETION, final_reply]
+
+        async def provider(request):
+            return httpx2.Response(200, json=scripted.pop(0))
+
+        with AgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("async-mcp")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                async with Client(echo_server(observed)) as native:
+                    tools = rec.mcp(native)
+                    with conv.turn("Async MCP flow"):
+                        await tools.list_tools()
+                        messages = [{"role": "user", "content": "Echo alpha"}]
+                        # Deferred await exits model_call cleanly under strict=True (self._created is True).
+                        with conv.model_call({"model": "fixture-model", "messages": messages},
+                                             create=model.chat.completions.create) as call:
+                            pending = call.create()
+                        response = await pending
+                        tc = response.choices[0].message.tool_calls[0]
+                        chosen = call.choice(tc)
+                        with chosen.run() as attempt:
+                            result = await tools.call_tool(tc.function.name, json.loads(tc.function.arguments))
+                        msg = attempt.answer({"role": "tool", "tool_call_id": tc.id,
+                                              "content": result.content[0].text})
+                        copied = dict(msg)
+                        if mutate:
+                            copied["content"] = "mutated-mcp"
+                        messages += [
+                            response.choices[0].message.to_dict(mode="json", use_api_names=True, exclude_unset=True),
+                            copied,
+                        ]
+                        with conv.model_call({"model": "fixture-model", "messages": messages},
+                                             create=model.chat.completions.create) as followup:
+                            assert (await followup.create()).id == "final"
+
+                        # Omitting call.create() raises IntegrationError under strict=True.
+                        with pytest.raises(IntegrationError, match="model_create_missing"):
+                            with conv.model_call({"model": "fixture-model", "messages": messages},
+                                                 create=model.chat.completions.create):
+                                pass
+
+    async_ok = tmp_path / "async-mcp-ok.sqlite"
+    run_sdk_async(run_async_mcp(async_ok))
+    assert assert_evidence(async_ok)["data"]["status"] == "pass"
+
+    async_bad = tmp_path / "async-mcp-bad.sqlite"
+    run_sdk_async(run_async_mcp(async_bad, mutate=True))
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(async_bad)
+
+    # 2. AnyLLM async callable routes via anyllm_ollama.wrap_model (honoring Ollama finish_reason='stop').
+    stubbed = "any_llm" not in sys.modules and importlib.util.find_spec("any_llm") is None
+    if stubbed:
+        monkeypatch.setitem(sys.modules, "any_llm", py_types.ModuleType("any_llm"))
+    try:
+        ollama_tool = ChatCompletion.construct(**{
+            "id": "ollama-1", "object": "chat.completion", "created": 0, "model": "ollama-model",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": None, "tool_calls": [tool("alpha")],
+            }}],
+        })
+        ollama_done = ChatCompletion.construct(**final_reply)
+        scripted_ollama = [ollama_tool, ollama_done]
+
+        async def acompletion(model, messages, *, stream=None, **kwargs):
+            return scripted_ollama.pop(0)
+
+        acompletion.__module__ = "any_llm.api"
+
+        async def run_anyllm(path):
+            with AgentRecorder(path, strict=True) as rec:
+                conv = rec.conversation("anyllm")
+                with conv.turn("Use ollama"):
+                    messages = [{"role": "user", "content": "Use ollama"}]
+                    with conv.model_call({"model": "ollama-model", "messages": messages, "stream": False},
+                                         create=acompletion) as call:
+                        first = await call.create()
+                    assert first is ollama_tool
+                    assert call.evidence.losses == ()
+                    tc = first.choices[0].message.tool_calls[0]
+                    chosen = call.choice(tc)
+                    with chosen.run(local=True) as attempt:
+                        out = attempt.call(lambda: "alpha")
+                    msg = attempt.answer({"role": "tool", "tool_call_id": tc.id, "content": out})
+                    messages += [
+                        first.choices[0].message.to_dict(mode="json", use_api_names=True, exclude_unset=True),
+                        dict(msg),
+                    ]
+                    with conv.model_call({"model": "ollama-model", "messages": messages, "stream": False},
+                                         create=acompletion) as followup:
+                        assert (await followup.create()) is ollama_done
+
+        anyllm_path = tmp_path / "anyllm.sqlite"
+        run_sdk_async(run_anyllm(anyllm_path))
+        assert assert_evidence(anyllm_path)["data"]["status"] == "pass"
+    finally:
+        if stubbed:
+            sys.modules.pop("evidattice.integrations.anyllm_ollama", None)
+
+
+def test_single_arg_choice_ambiguous_missing_dict_and_invalid_id(tmp_path, run_sdk_async):
+    from types import SimpleNamespace
+
+    duplicate_completion = {
+        "id": "dup", "object": "chat.completion", "created": 0, "model": "fixture-model",
+        "choices": [{
+            "index": 0, "finish_reason": "tool_calls",
+            "message": {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_dup", "type": "function", "function": {"name": "echo", "arguments": '{"text": "a"}'}},
+                {"id": "call_dup", "type": "function", "function": {"name": "echo", "arguments": '{"text": "b"}'}},
+                {"id": "call_unique", "type": "function", "function": {"name": "echo", "arguments": '{"text": "u"}'}},
+            ]},
+        }],
+    }
+
+    async def exercise(path, strict):
+        async def provider(request):
+            return httpx2.Response(200, json=duplicate_completion)
+
+        with AgentRecorder(path, strict=strict) as rec:
+            conv = rec.conversation("choice-edges")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                with conv.turn("Edge choices"):
+                    with conv.model_call({"model": "fixture-model", "messages": []},
+                                         create=model.chat.completions.create) as call:
+                        response = await call.create()
+                    dup_tc = response.choices[0].message.tool_calls[0]
+                    unique_tc = response.choices[0].message.tool_calls[2]
+                    # 1. Unambiguous SDK object and dict fallback both bind cleanly.
+                    assert call.choice(unique_tc).receipt is not None or path is None
+                    dict_tc = unique_tc.to_dict(mode="json", use_api_names=True, exclude_unset=True)
+                    assert call.choice(dict_tc).receipt is not None or path is None
+                    # 2. Ambiguous provider_ref is never guessed; explicit indices disambiguate.
+                    if path is not None:
+                        if strict:
+                            with pytest.raises(IntegrationError, match="choice_unavailable"):
+                                call.choice(dup_tc)
+                        else:
+                            ambig = call.choice(dup_tc)
+                            assert ambig.receipt is None
+                        disambig = call.choice(dup_tc, choice_index=0, tool_index=1)
+                        assert disambig.receipt is not None
+                        # 3. Missing id on complete response -> choice_unavailable.
+                        absent = SimpleNamespace(id="call_absent", function=SimpleNamespace(name="echo", arguments="{}"))
+                        if strict:
+                            with pytest.raises(IntegrationError, match="choice_unavailable"):
+                                call.choice(absent)
+                        else:
+                            assert call.choice(absent).receipt is None
+                    # 4. Invalid id shape -> choice_unavailable even when disabled.
+                    bad = SimpleNamespace(id="", function=SimpleNamespace(name="echo", arguments="{}"))
+                    if strict:
+                        with pytest.raises(IntegrationError, match="choice_unavailable"):
+                            call.choice(bad)
+                    else:
+                        assert call.choice(bad).receipt is None
+            return rec.diagnostics
+
+    for strict in (False, True):
+        diag = run_sdk_async(exercise(tmp_path / f"choice-{strict}.sqlite", strict))
+        assert any(note["reason"] == "choice_unavailable" for note in diag)
+    disabled_diag = run_sdk_async(exercise(None, True))
+    assert any(note["reason"] == "choice_unavailable" for note in disabled_diag)

@@ -13,7 +13,7 @@ class EvidenceReadError(Exception):
         self.reason = reason
 
 
-def assert_evidence(path, *, run=None, expect=None,
+def assert_evidence(path="evidattice.sqlite", *, run=None, expect=None,
                     min_activity=None, allow_local_tools=False):
     """Return the passing gate result for a recording file and optional run ID.
 

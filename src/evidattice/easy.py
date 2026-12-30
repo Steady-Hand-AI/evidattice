@@ -3,8 +3,10 @@
 Only ordinary JSON and the named native SDK adapters are supported. Importing
 this module starts no writer and imports no optional SDK.
 """
+import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
+import functools
 import inspect
 import json
 import logging
@@ -50,6 +52,128 @@ def _detect_mcp_kind(native):
     return "client"
 
 
+def _unwrap_callable(target):
+    seen = set()
+    while target is not None and id(target) not in seen:
+        seen.add(id(target))
+        yield target
+        if isinstance(target, functools.partial):
+            target = target.func
+        elif hasattr(target, "__wrapped__"):
+            target = target.__wrapped__
+        elif not inspect.isfunction(target) and not inspect.ismethod(target) and callable(getattr(target, "__call__", None)):
+            call = target.__call__
+            if call is target:
+                break
+            target = call
+        else:
+            break
+
+
+def _is_async_callable(native):
+    return any(inspect.iscoroutinefunction(target) for target in _unwrap_callable(native))
+
+
+def _is_anyllm_callable(native):
+    for target in _unwrap_callable(native):
+        module = getattr(target, "__module__", None)
+        if isinstance(module, str) and (module == "any_llm" or module.startswith("any_llm.")):
+            return True
+        owner = getattr(target, "__self__", None)
+        if owner is not None:
+            owner_module = getattr(type(owner), "__module__", None)
+            if isinstance(owner_module, str) and (owner_module == "any_llm" or owner_module.startswith("any_llm.")):
+                return True
+    return False
+
+
+def _extract_tool_call(tool_call):
+    if type(tool_call) is dict:
+        tc_id = tool_call.get("id")
+        fn = tool_call.get("function")
+    else:
+        tc_id = getattr(tool_call, "id", None)
+        fn = getattr(tool_call, "function", None)
+    if type(fn) is dict:
+        fn_name, raw_args = fn.get("name"), fn.get("arguments")
+    else:
+        fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
+    if type(raw_args) is str:
+        try:
+            fn_args = json.loads(raw_args)
+        except (ValueError, TypeError):
+            fn_args = {"raw": raw_args}
+    else:
+        fn_args = raw_args
+    return tc_id, fn_name, fn_args
+
+
+class _ObservedSyncStream:
+    """Delegate synchronous stream reads and cleanup to StreamCapture."""
+    def __init__(self, native, call):
+        from .integrations._model_stream import StreamCapture
+        self._native = native
+        self._capture = StreamCapture(call)
+
+    @property
+    def response(self):
+        return self._native.response
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            chunk = next(self._native)
+        except StopIteration:
+            self._capture.finish("complete")
+            raise
+        except asyncio.CancelledError:
+            self._capture.finish("cancelled")
+            raise
+        except BaseException:
+            self._capture.finish("error")
+            raise
+        self._capture.consume(chunk)
+        return chunk
+
+    def close(self):
+        try:
+            result = self._native.close()
+        except asyncio.CancelledError:
+            self._capture.finish("cancelled")
+            raise
+        except BaseException:
+            self._capture.finish("error")
+            raise
+        self._capture.finish("partial")
+        return result
+
+    def __enter__(self):
+        try:
+            self._native.__enter__()
+        except asyncio.CancelledError:
+            self._capture.finish("cancelled")
+            raise
+        except BaseException:
+            self._capture.finish("error")
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "partial"
+        try:
+            result = self._native.__exit__(exc_type, exc, traceback)
+        except asyncio.CancelledError:
+            self._capture.finish("cancelled")
+            raise
+        except BaseException:
+            self._capture.finish("error")
+            raise
+        self._capture.finish(state)
+        return result
+
+
 class IntegrationError(ValueError):
     """Actionable facade misuse, raised only by explicit strict mode."""
     def __init__(self, reason, hint):
@@ -90,21 +214,25 @@ def _cleanup(context, variable, token, owner, exc):
 class AgentRecorder:
     """Configure a recording destination and start it in the host worker.
 
-    Use an explicit file or a directory (resolved to ``<dir>/evidattice.sqlite``).
-    ``None`` disables recording. Existing verified Evidattice databases append by
-    default (``mode="append"``); ``mode="exclusive"`` refuses existing files and
-    ``mode="overwrite"`` resets a verified database in place. Set
-    ``all_model_calls_recorded`` only when the host captures every call. A
-    ``with`` block starts and closes the recorder.
+    Defaults to ``"evidattice.sqlite"`` with ``capture="content"`` and
+    ``all_model_calls_recorded=True``. Use an explicit file or a directory
+    (resolved to ``<dir>/evidattice.sqlite``). ``None`` or ``enabled=False``
+    disables recording without creating files. Existing verified Evidattice
+    databases append by default (``mode="append"``); ``mode="exclusive"``
+    refuses existing files and ``mode="overwrite"`` resets a verified database
+    in place. Set ``all_model_calls_recorded=False`` when the host captures
+    only part of its model traffic. A ``with`` block starts and closes the
+    recorder.
     """
-    def __init__(self, path=None, *, capture="metadata", comparisons=True,
-                 all_model_calls_recorded=False, strict=False, binding_limit=1024,
+    def __init__(self, path="evidattice.sqlite", *, capture="content", comparisons=True,
+                 all_model_calls_recorded=True, enabled=True, strict=False, binding_limit=1024,
                  prepared_byte_limit=1048576, key_byte_limit=256, limits=None,
                  environment=None, retention_policy=None, mode="append"):
         if type(mode) is not str or mode not in ("append", "exclusive", "overwrite"):
             raise ValueError("mode must be append, exclusive or overwrite")
         for name, value in (("strict", strict),
-                            ("all_model_calls_recorded", all_model_calls_recorded)):
+                            ("all_model_calls_recorded", all_model_calls_recorded),
+                            ("enabled", enabled)):
             if type(value) is not bool:
                 raise ValueError(name + " must be boolean")
         for name, value in (("binding_limit", binding_limit),
@@ -112,8 +240,10 @@ class AgentRecorder:
                             ("key_byte_limit", key_byte_limit)):
             if type(value) is not int or value < 1:
                 raise ValueError(name + " must be a positive integer")
-        self.path, self.strict = path, strict
-        self._destination = path
+        self.enabled = enabled
+        self.path = None if not enabled else path
+        self.strict = strict
+        self._destination = None if not enabled else path
         self._retention_policy = validate_retention_policy(retention_policy)
         self.binding_limit, self.prepared_byte_limit = binding_limit, prepared_byte_limit
         self.key_byte_limit = key_byte_limit
@@ -139,7 +269,7 @@ class AgentRecorder:
         fresh = {"count": 0, "hint": hint}
         item = self._notes.setdefault(reason, fresh)
         item["count"] = min(item["count"] + 1, 2 ** 63 - 1)
-        if item is fresh and self._destination is not None:
+        if item is fresh and self.enabled and self._destination is not None:
             # Once per reason for a recorder that was meant to record; a disabled one stays silent.
             # setdefault keeps one entry per reason, so only the thread whose entry was stored logs.
             emit(_logger, logging.WARNING, "integration_note reason=%s", reason)
@@ -164,7 +294,8 @@ class AgentRecorder:
             self._destination = path
         self._pid = os.getpid()
         self._generation += 1
-        destination = None if self._destination is None else resolve_recording_path(self._destination)
+        destination = (None if (not self.enabled or self._destination is None)
+                       else resolve_recording_path(self._destination))
         recorder = None if destination is None else Recorder(destination, **self._options)
         self._recorder, self.path = recorder, destination
         self._started = True
@@ -263,6 +394,7 @@ class _Binding:
     reason: str | None = None
     local: bool = False
     comparable: bool = False
+    tool_call_id: str | None = None
 
 
 class Conversation:
@@ -286,7 +418,7 @@ class Conversation:
     @property
     def binding_count(self):
         """Number of retained answer bindings in this conversation."""
-        return len(self._bindings)
+        return sum(1 for key in self._bindings if key[0] != "tool_call_id")
 
     @property
     def prepared_bytes(self):
@@ -342,7 +474,13 @@ class Conversation:
         self.owner._note("turn_required", "Use this conversation's turn context around native work.", misuse=True)
         return None
 
-    def _address(self, message, key):
+    def _valid_key(self, key):
+        try:
+            return type(key) is str and bool(key) and len(key.encode("utf-8")) <= self.owner.key_byte_limit
+        except UnicodeError:
+            return False
+
+    def _address(self, message, key, *, require_key=True):
         if key is MISSING and self._key is not None:
             try:
                 key = self._key(message)
@@ -350,15 +488,13 @@ class Conversation:
                 self.owner._note("binding_key_invalid", "The key callback must return a bounded stable string.", misuse=True)
                 return None
             if key is None:
-                self.owner._note("binding_key_missing", "The configured key callback could not resolve this message; supply its stable key explicitly.")
-                return None
+                if require_key:
+                    self.owner._note("binding_key_missing", "The configured key callback could not resolve this message; supply its stable key explicitly.")
+                    return None
+                return ("absent", None)
         if key is MISSING or key is None:
             return ("identity", id(message))
-        try:
-            valid = type(key) is str and bool(key) and len(key.encode("utf-8")) <= self.owner.key_byte_limit
-        except UnicodeError:
-            valid = False
-        if not valid:
+        if not self._valid_key(key):
             self.owner._note("binding_key_invalid", "Supply a nonempty stable string within key_byte_limit.", misuse=True)
             return None
         return ("key", key)
@@ -368,7 +504,7 @@ class Conversation:
             return message
         if self.owner._recorder is None:
             return message
-        address = self._address(message, key)
+        address = self._address(message, key, require_key=True)
         if address is None:
             return message
         reason = None
@@ -379,17 +515,35 @@ class Conversation:
         elif not _accepted(decision) or not _accepted(result):
             reason = "capture_unavailable"
             self.owner._note(reason, "The selected attempt lacks admitted evidence; do not substitute an earlier result.")
+        auto_tc = (
+            message.get("tool_call_id")
+            if key is MISSING and self._key is None and address[0] == "identity" and type(message) is dict
+            else None
+        )
+        if not self._valid_key(auto_tc):
+            auto_tc = None
         entry = _Binding(message if address[0] == "identity" else None, decision, result,
                          reason=reason, local=attempt.local,
-                         comparable=not attempt.local or attempt._comparable)
+                         comparable=not attempt.local or attempt._comparable,
+                         tool_call_id=auto_tc)
         previous = self._bindings.get(address)
         if previous is not None:
             if previous.reason == "binding_conflict" or (previous.decision, previous.result) != (decision, result):
                 self._prepared_bytes -= previous.byte_count
-                self._bindings[address] = _Binding(previous.message, None, None, reason="binding_conflict")
+                self._bindings[address] = _Binding(previous.message, None, None, reason="binding_conflict",
+                                                   tool_call_id=previous.tool_call_id)
+                if previous.tool_call_id is not None:
+                    self._bindings[("tool_call_id", previous.tool_call_id)] = _Binding(
+                        None, None, None, reason="binding_conflict")
+                if auto_tc is not None and auto_tc != previous.tool_call_id:
+                    prev_tc = self._bindings.get(("tool_call_id", auto_tc))
+                    if prev_tc is not None and (prev_tc.reason == "binding_conflict"
+                                                or (prev_tc.decision, prev_tc.result) != (decision, result)):
+                        self._bindings[("tool_call_id", auto_tc)] = _Binding(
+                            None, None, None, reason="binding_conflict")
                 self.owner._note("binding_conflict", "Use a distinct stable key or message object for each selected occurrence.", misuse=True)
             return message
-        if len(self._bindings) >= self.owner.binding_limit:
+        if self.binding_count >= self.owner.binding_limit:
             self.owner._note("binding_limit", "Close completed conversations or increase binding_limit; new answers remain unknown.", misuse=True)
             return message
         if prepared:
@@ -411,6 +565,20 @@ class Conversation:
                         entry.prepared, entry.content, entry.byte_count = receipt, content, size
                         self._prepared_bytes += size
         self._bindings[address] = entry
+        if auto_tc is not None:
+            tc_addr = ("tool_call_id", auto_tc)
+            prev_tc = self._bindings.get(tc_addr)
+            if prev_tc is not None:
+                if prev_tc.reason == "binding_conflict" or (prev_tc.decision, prev_tc.result) != (decision, result):
+                    self._bindings[tc_addr] = _Binding(None, None, None, reason="binding_conflict")
+                    self.owner._note("binding_conflict", "Use a distinct stable key or message object for each selected occurrence.", misuse=True)
+            else:
+                self._bindings[tc_addr] = _Binding(
+                    None, entry.decision, entry.result,
+                    prepared=entry.prepared, content=entry.content, byte_count=0,
+                    reason=entry.reason, local=entry.local, comparable=entry.comparable,
+                    tool_call_id=auto_tc,
+                )
         return message
 
     def _annotations(self, payload, keys):
@@ -424,8 +592,6 @@ class Conversation:
         valid = self._valid()
         annotations, insertions = [], []
         for index, message in enumerate(messages):
-            address = self._address(message, MISSING if keys is None else keys[index])
-            entry = self._bindings.get(address) if valid and address is not None else None
             reason = None
             tool_message = type(message) is dict and message.get("role") == "tool"
             if self._predicate is not None:
@@ -435,6 +601,13 @@ class Conversation:
                 except Exception:
                     reason = "tool_message_predicate_failed"
                     self.owner._note(reason, "The host predicate must identify tool answers without raising.", misuse=True)
+            address = self._address(message, MISSING if keys is None else keys[index],
+                                    require_key=tool_message)
+            entry = self._bindings.get(address) if valid and address is not None else None
+            if entry is None and valid and keys is None and self._key is None and tool_message and type(message) is dict:
+                tc_id = message.get("tool_call_id")
+                if self._valid_key(tc_id):
+                    entry = self._bindings.get(("tool_call_id", tc_id))
             annotation = {"bindings": [], "unresolved": [], "complete": True}
             if entry is not None:
                 reason = reason or entry.reason
@@ -531,6 +704,12 @@ class _Model:
             except Exception:
                 if exc_type is None:
                     raise
+        elif self.native is not None and not self._created and exc_type is None:
+            self.conv.owner._note(
+                "model_create_missing",
+                "Call call.create() inside the model_call context when create= is supplied.",
+                misuse=True,
+            )
         return False
 
     def _terminal(self, payload, state):
@@ -547,7 +726,7 @@ class _Model:
         return response
 
     def create(self):
-        """Return the awaitable native call with its SDK response or stream."""
+        """Invoke or return the awaitable native call with its SDK response or stream."""
         if self.native is None:
             raise IntegrationError("model_create_invalid", "Set create=the native method and call create once inside its context.")
         if self._created or not self._entered or self._closed:
@@ -561,39 +740,135 @@ class _Model:
         if self.conv.owner._recorder is None or not self.conv.owner._live():
             return self.native(**payload)
         rec, generation = self.conv.owner._recorder, self.conv.owner._generation
-        async def execute():
-            if not self.conv._valid() or generation != self.conv.owner._generation:
-                return await self.native(**payload)
-            from .integrations.openai_chat import ModelEvidence, wrap_model
-            self.evidence = ModelEvidence()
-            annotations, insertions = self.conv._annotations(payload, self.keys)
-            scope = self.scope if self._turn is not None and not self._turn.closed else None
-            create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
-                                record_usage=self.record_usage,
-                                retention_policy=self.conv.owner._retention_policy)
-            return await create(evidence=self.evidence, annotations=annotations,
-                                insertions=insertions, **payload)
-        return execute()
+        is_anyllm = _is_anyllm_callable(self.native)
+        if _is_async_callable(self.native):
+            async def execute():
+                if not self.conv._valid() or generation != self.conv.owner._generation:
+                    return await self.native(**payload)
+                if is_anyllm:
+                    from .integrations.anyllm_ollama import ModelEvidence, wrap_model
+                    self.evidence = ModelEvidence()
+                    annotations, insertions = self.conv._annotations(payload, self.keys)
+                    scope = self.scope if self._turn is not None and not self._turn.closed else None
+                    create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
+                                        retention_policy=self.conv.owner._retention_policy)
+                else:
+                    from .integrations.openai_chat import ModelEvidence, wrap_model
+                    self.evidence = ModelEvidence()
+                    annotations, insertions = self.conv._annotations(payload, self.keys)
+                    scope = self.scope if self._turn is not None and not self._turn.closed else None
+                    create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
+                                        record_usage=self.record_usage,
+                                        retention_policy=self.conv.owner._retention_policy)
+                return await create(evidence=self.evidence, annotations=annotations,
+                                    insertions=insertions, **payload)
+            return execute()
+        if not self.conv._valid():
+            return self.native(**payload)
+        try:
+            from openai import Stream
+        except ImportError as error:
+            raise ImportError("OpenAI observation requires evidattice[openai-chat]") from error
+        from .integrations._model_capture import ModelCall, ModelEvidence
+        inspect.signature(self.native).bind(**payload)
+        self.evidence = ModelEvidence()
+        self.evidence._claimed = True
+        annotations, insertions = self.conv._annotations(payload, self.keys)
+        scope = self.scope if self._turn is not None and not self._turn.closed else None
+        call = ModelCall(_Scoped(rec, scope), scope, self.name, self.evidence,
+                         retention_policy=self.conv.owner._retention_policy,
+                         record_usage=self.record_usage)
+        call.request(payload, annotations, insertions)
+        try:
+            native = self.native(**payload)
+        except asyncio.CancelledError:
+            call.terminal(state="cancelled")
+            raise
+        except BaseException:
+            call.terminal(state="error")
+            raise
+        if isinstance(native, Stream):
+            return _ObservedSyncStream(native, call)
+        if is_anyllm:
+            call.normal(native, tool_terminal_reasons=frozenset(("stop", "tool_calls")))
+        else:
+            call.normal(native)
+        return native
 
-    def choice(self, name, arguments, *, raw=None, choice_index=None, tool_index=None):
-        """Return the host-selected tool choice. Use the SDK positions for native calls."""
+    def _match_indexed_choice(self, choice_index, tool_index):
+        valid_indices = all(type(index) is int and index >= 0
+                            for index in (choice_index, tool_index))
+        if not valid_indices:
+            self.conv.owner._note("choice_unavailable", "Supply nonnegative integer choice_index and tool_index from the native response.", misuse=True)
+        matches = [] if self.evidence is None or not valid_indices else [item for item in self.evidence.decisions
+            if item.choice_index == choice_index and item.tool_index == tool_index]
+        if len(matches) == 1:
+            return matches[0].receipt
+        if valid_indices and self.evidence is not None and _accepted(self.evidence.response) and (
+                not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
+            # Only a complete observed selection can disprove this position.
+            # Disabled, partial or lost capture is not an execution gate.
+            self.conv.owner._note("choice_unavailable", "Supply the actual choice_index and tool_index exposed by the native response.", misuse=True)
+        elif valid_indices and self.conv.owner._recorder is not None:
+            self.conv.owner._note("capture_unavailable", "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.")
+        return None
+
+    def choice(self, name, arguments=MISSING, *, raw=None, choice_index=None, tool_index=None):
+        """Return the host-selected tool choice. Pass an SDK tool call or name, arguments and SDK positions."""
         receipt = None
+        if arguments is MISSING:
+            tc_id, fn_name, fn_args = _extract_tool_call(name)
+            if self.native is not None:
+                if choice_index is not None or tool_index is not None:
+                    receipt = self._match_indexed_choice(choice_index, tool_index)
+                else:
+                    valid_id = type(tc_id) is str and bool(tc_id)
+                    if not valid_id:
+                        self.conv.owner._note(
+                            "choice_unavailable",
+                            "Pass a native SDK tool call with a valid id, or supply choice_index and tool_index.",
+                            misuse=True,
+                        )
+                    matches = ([] if self.evidence is None or not valid_id
+                               else [item for item in self.evidence.decisions if item.provider_ref == tc_id])
+                    if len(matches) == 1:
+                        receipt = matches[0].receipt
+                    elif len(matches) > 1:
+                        self.conv.owner._note(
+                            "choice_unavailable",
+                            "Multiple native tool calls share this id; supply choice_index and tool_index to disambiguate.",
+                            misuse=True,
+                        )
+                    elif valid_id and self.evidence is not None and _accepted(self.evidence.response) and (
+                            not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
+                        self.conv.owner._note(
+                            "choice_unavailable",
+                            "Supply an actual tool call exposed by the native response.",
+                            misuse=True,
+                        )
+                    elif valid_id and self.conv.owner._recorder is not None:
+                        self.conv.owner._note(
+                            "capture_unavailable",
+                            "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.",
+                        )
+            else:
+                if type(fn_name) is not str or not fn_name:
+                    self.conv.owner._note(
+                        "choice_unavailable",
+                        "Supply a tool call with a valid function name, or pass name and arguments.",
+                        misuse=True,
+                    )
+                else:
+                    payload = {"arguments": fn_args}
+                    if raw is not None:
+                        payload["raw"] = raw
+                    receipt = self.conv.owner._observe(
+                        "model.tool_call", self.scope, payload, name=fn_name,
+                        model_call_id=self.request.model_call_id if _accepted(self.request) else None,
+                    )
+            return _Choice(self.conv, fn_name, fn_args, receipt, self.scope, turn=self._turn)
         if self.native is not None:
-            valid_indices = all(type(index) is int and index >= 0
-                                for index in (choice_index, tool_index))
-            if not valid_indices:
-                self.conv.owner._note("choice_unavailable", "Supply nonnegative integer choice_index and tool_index from the native response.", misuse=True)
-            matches = [] if self.evidence is None or not valid_indices else [item for item in self.evidence.decisions
-                if item.choice_index == choice_index and item.tool_index == tool_index]
-            if len(matches) == 1:
-                receipt = matches[0].receipt
-            elif valid_indices and self.evidence is not None and _accepted(self.evidence.response) and (
-                    not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
-                # Only a complete observed selection can disprove this position.
-                # Disabled, partial or lost capture is not an execution gate.
-                self.conv.owner._note("choice_unavailable", "Supply the actual choice_index and tool_index exposed by the native response.", misuse=True)
-            elif valid_indices and self.conv.owner._recorder is not None:
-                self.conv.owner._note("capture_unavailable", "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.")
+            receipt = self._match_indexed_choice(choice_index, tool_index)
         else:
             payload = {"arguments": arguments}
             if raw is not None:

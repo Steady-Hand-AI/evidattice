@@ -85,7 +85,9 @@ async def exercise(directory, mode, *, fault=None, scenario="ordinary"):
     if scenario == "claimed-extension":
         child.append("--claimed-extension")
     proxy_args = ["proxy"]
-    if mode != "forward":
+    if mode == "default":
+        proxy_args += ["--record", str(directory / "recording.sqlite")]
+    elif mode != "forward":
         proxy_args += ["--record", str(directory / "recording.sqlite"), "--capture", mode]
     proxy_args += ["--", *child]
     if mode == "direct":
@@ -205,9 +207,29 @@ def test_installed_proxy_preserves_genuine_modern_roundtrip(tmp_path, run_sdk_as
     check.equal(coverage, {"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
     if mode == "metadata":
         check.is_true(all(o["arguments"] is None and o["result"] is None for o in operations),
-                      msg="Default metadata retains no recoverable tool payload body.")
+                      msg="Explicit metadata retains no recoverable tool payload body.")
     else:
         check.is_true(all(o["arguments"] is not None and o["result"] is not None for o in operations))
+
+
+def test_installed_proxy_default_capture_retains_content_and_passes_gate(tmp_path, run_sdk_async):
+    async def scenario():
+        direct = await exercise(tmp_path / "direct", "direct")
+        proxied = await exercise(tmp_path / "proxy", "default")
+        check.equal(proxied, direct)
+    run_sdk_async(scenario(), timeout=30)
+    assert_peer_equal(tmp_path / "direct", tmp_path / "proxy")
+    stderr_text = (tmp_path / "proxy" / "stderr.log").read_text(encoding="utf-8")
+    check.is_true("evidattice proxy: recording_path: " in stderr_text)
+    check.is_false("mfr.proxy:" in stderr_text)
+    db = tmp_path / "proxy/recording.sqlite"
+    operations = stored(tmp_path / "proxy")
+    check.equal(len(operations), 5)
+    check.is_true(all(o["arguments"] is not None and o["result"] is not None for o in operations))
+    coverage = json.loads(rows(db, "SELECT coverage_json FROM runs")[0]["coverage_json"])
+    check.equal(coverage, {"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
+    gate = inspect.gate(db)
+    check.is_true(gate["ok"] and gate["data"]["status"] == "pass")
 
 
 @pytest.mark.parametrize("extension", [False, True])

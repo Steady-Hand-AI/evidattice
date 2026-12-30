@@ -218,7 +218,7 @@ def test_retention_default_and_explicit_content_do_not_change_wire(tmp_path, cap
     data, response = wire(request(1, arguments={"text": marker})), wire(answer(1, marker))
     child, observed, _ = fixture(tmp_path, response)
     path = tmp_path / "capture.sqlite"
-    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
+    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "content"
             else proxy(child, path, capture=capture))
     result = run(argv, data, tmp_path)
     assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data
@@ -246,7 +246,7 @@ def test_real_installed_capture_failure_preserves_native_result_count_and_exit(t
     assert observed.read_bytes() == observed_direct.read_bytes() == data and gone(pid)
     proof = [json.loads(line) for line in evidence.read_text().splitlines()]
     assert "site-packages" in proof[0]["installed_origin"]
-    assert b"mfr.proxy:" in result.stderr and len(result.stderr) < 8192
+    assert b"evidattice proxy:" in result.stderr and len(result.stderr) < 8192
     if fault in {"start-rejected", "capacity"}:
         starts = [row for row in proof if row["kind"] == "start"]
         assert len(starts) == 2 and all(row["status"] == "rejected" and not row["ticket"] for row in starts)
@@ -266,7 +266,7 @@ def test_existing_destination_is_preserved_while_native_child_runs(tmp_path):
     result = run(proxy(child, path), data, tmp_path)
     assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data
     assert path.read_bytes() == b"preserved existing file"
-    assert b"mfr.proxy:" in result.stderr
+    assert b"evidattice proxy:" in result.stderr
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -283,8 +283,8 @@ def test_directory_recordings_append_and_announce_after_initialization(tmp_path,
         assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data
         assert gone(pid)
         lines = result.stderr.decode('ascii').splitlines()
-        announced = [line.removeprefix('mfr.proxy: recording_path: ') for line in lines
-                     if line.startswith('mfr.proxy: recording_path: ')]
+        announced = [line.removeprefix('evidattice proxy: recording_path: ') for line in lines
+                     if line.startswith('evidattice proxy: recording_path: ')]
         assert len(announced) == 1
         path = Path(json.loads(announced[0]))
         assert path.is_absolute() and path == directory / 'evidattice.sqlite'
@@ -436,7 +436,7 @@ def test_relative_destination_reports_absolute_path_without_recursive_creation(t
     assert result.returncode == 0 and result.stdout == response and gone(pid)
     assert b'relative_recording_path' in result.stderr
     announced = next(line.split(': ', 2)[2] for line in result.stderr.decode('ascii').splitlines()
-                     if line.startswith('mfr.proxy: recording_path: '))
+                     if line.startswith('evidattice proxy: recording_path: '))
     path = Path(json.loads(announced))
     assert path.is_absolute() and path.parent == tmp_path / 'new recordings'
     assert len(operations(path)) == 1
@@ -627,7 +627,7 @@ def test_large_native_stderr_never_enters_protocol_stdout(tmp_path):
     recording = tmp_path / "capture.sqlite"
     result = run(proxy(child, recording), data, tmp_path)
     assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data and gone(pid)
-    notice = ("mfr.proxy: recording_path: " + json.dumps(str(recording.absolute())) + "\n").encode()
+    notice = ("evidattice proxy: recording_path: " + json.dumps(str(recording.absolute())) + "\n").encode()
     assert result.stderr.count(notice) == 1
     expected = (b"NATIVE-STDERR\n" * (300000 // len(b"NATIVE-STDERR\n") + 1))[:300000]
     assert result.stderr.replace(notice, b"", 1) == expected
@@ -800,8 +800,8 @@ def test_result_discriminator_controls_projection_without_changing_wire_or_next_
     native = run(direct, first_data + next_data, tmp_path)
     child, observed, pid = fixture(tmp_path / "proxy", first_response, *options)
     path = tmp_path / "capture.sqlite"
-    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "metadata"
-            else proxy(child, path))
+    argv = ([CLI, "proxy", "--record", str(path), "--", *child] if capture == "content"
+            else proxy(child, path, capture=capture))
     with launched(argv, tmp_path) as process:
         process.stdin.write(first_data); process.stdin.flush()
         assert read_bytes(process.stdout, len(first_response)) == first_response
@@ -840,3 +840,105 @@ def test_result_discriminator_controls_projection_without_changing_wire_or_next_
         assert digest["value"] is None and digest["reason"] == "text_paths_unavailable"
     assert details["complete"] is complete
     assert_portable(path)
+
+
+def test_parent_stdio_remains_blocking_during_and_after_backpressure_session(tmp_path):
+    """Shared open file descriptions for parent stdin/stdout must stay blocking throughout."""
+    data = b"client-backpressure-" * 4000  # 80 KiB > pipe buffer
+    response = b"server-backpressure-" * 4000  # 80 KiB > pipe buffer
+    child, observed, pid = fixture(tmp_path, response, "--output-before-input", "--read-size", 256)
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    assert os.get_blocking(in_r) is True and os.get_blocking(out_w) is True
+    blocking_violations = []
+    stop_poll = threading.Event()
+
+    def monitor():
+        while not stop_poll.is_set():
+            if not os.get_blocking(in_r) or not os.get_blocking(out_w):
+                blocking_violations.append((os.get_blocking(in_r), os.get_blocking(out_w)))
+                return
+            time.sleep(0.001)
+
+    poller = threading.Thread(target=monitor, daemon=True)
+    poller.start()
+    process = None
+    try:
+        process = subprocess.Popen(
+            [CLI, "proxy", "--", *child], cwd=tmp_path,
+            stdin=in_r, stdout=out_w, stderr=subprocess.PIPE,
+        )
+        failures = []
+
+        def write_input():
+            try:
+                view = memoryview(data)
+                sent = 0
+                while sent < len(data):
+                    sent += os.write(in_w, view[sent:])
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                os.close(in_w)
+
+        writer = threading.Thread(target=write_input, daemon=True)
+        writer.start()
+        received = bytearray()
+        deadline = time.monotonic() + 10
+        while len(received) < len(response):
+            assert time.monotonic() < deadline, "Timed out reading proxied backpressure output."
+            ready, _, _ = select.select([out_r], [], [], 0.2)
+            if ready:
+                chunk = os.read(out_r, 4096)
+                if not chunk:
+                    break
+                received.extend(chunk)
+        writer.join(timeout=5)
+        assert not writer.is_alive() and not failures
+        assert process.wait(timeout=8) == 0
+        stderr = process.stderr.read()
+        assert stderr == b""
+        assert bytes(received) == response and observed.read_bytes() == data and gone(pid)
+        assert os.get_blocking(in_r) is True and os.get_blocking(out_w) is True
+    finally:
+        stop_poll.set()
+        poller.join(timeout=2)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        if process is not None and process.stderr is not None:
+            process.stderr.close()
+        for fd in (in_r, out_r, out_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    assert blocking_violations == [], f"Proxy mutated parent stdio blocking state: {blocking_violations}"
+
+
+def test_default_content_capture_passes_auto_gate_and_preserves_exit_codes(tmp_path):
+    """Default proxy --record retains content, uses evidattice proxy: stderr, and passes gate."""
+    marker = "default-content-marker"
+    data, response = wire(request(1, "echo", {"text": marker})), wire(answer(1, marker))
+    child, observed, pid = fixture(tmp_path, response)
+    path = tmp_path / "default.sqlite"
+    result = run([CLI, "proxy", "--record", str(path), "--", *child], data, tmp_path)
+    assert result.returncode == 0 and result.stdout == response and observed.read_bytes() == data and gone(pid)
+    assert b"evidattice proxy: recording_path: " in result.stderr
+    assert b"mfr.proxy:" not in result.stderr
+    coverage = json.loads(rows(path, "SELECT coverage_json FROM runs")[0]["coverage_json"])
+    assert coverage == {"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False}
+    bodies = rows(path, "SELECT body_text, omitted_reason FROM artifacts")
+    assert bodies and all(row["body_text"] is not None and row["omitted_reason"] is None for row in bodies)
+    assert any(marker in row["body_text"] for row in bodies)
+    gate = inspect.gate(path)
+    assert gate["ok"] is True and gate["data"]["status"] == "pass"
+    assert_portable(path)
+
+    # Usage error (exit 2) vs startup failure (exit 1) remain distinct.
+    usage = run([CLI, "proxy", "--capture", "metadata", "--", *child], b"", tmp_path)
+    assert usage.returncode == 2
+    conflict = tmp_path / "foreign.sqlite"
+    conflict.write_bytes(b"not sqlite")
+    startup = run([CLI, "proxy", "--record", str(conflict), "--require-recording", "--", *child], b"", tmp_path)
+    assert startup.returncode == 1 and conflict.read_bytes() == b"not sqlite"

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import select
 import selectors
 import signal
 import subprocess
@@ -58,7 +59,7 @@ class _Diagnostics:
             try:
                 # Do not hold Python's buffered stderr lock: an inherited full
                 # pipe may block this daemon beyond interpreter shutdown.
-                os.write(sys.stderr.fileno(), ("mfr.proxy: " + reason + "\n").encode("ascii"))
+                os.write(sys.stderr.fileno(), ("evidattice proxy: " + reason + "\n").encode("ascii"))
             except (OSError, ValueError):
                 return
 
@@ -335,91 +336,87 @@ def _bridge(child, observer, diagnostics, interrupted):
     """One selector owner for all transport buffers and closure decisions."""
     stdin, stdout = sys.stdin.fileno(), sys.stdout.fileno()
     child_in, child_out = child.stdin.fileno(), child.stdout.fileno()
-    original = {fd: os.get_blocking(fd) for fd in (stdin, stdout)}
     to_child, to_client = bytearray(), bytearray()
     input_open = output_open = True
     sink_open = True
     deadline = None
     failed = False
-    try:
-        for fd in (stdin, stdout, child_in, child_out):
-            os.set_blocking(fd, False)
-        while True:
-            now = time.monotonic()
-            if interrupted[0] or child.poll() is not None:
-                input_open = False
-                if deadline is None:
-                    deadline = now + SHUTDOWN_GRACE
-            if not input_open and not to_child and not child.stdin.closed:
-                child.stdin.close()
-                if deadline is None:
-                    deadline = now + SHUTDOWN_GRACE
-            if child.poll() is not None and not output_open and not to_client:
-                break
-            if deadline is not None and now >= deadline:
-                if child.poll() is None:
-                    diagnostics.note("child_shutdown_timeout")
-                if to_child or to_client:
-                    diagnostics.note("transport_not_drained")
-                break
-            # SelectSelector supports ordinary redirected files as well as pipes
-            # on POSIX. Reads never exceed the receiving buffer's free space.
-            with selectors.SelectSelector() as selector:
-                if input_open and not child.stdin.closed and len(to_child) < BUFFER_BYTES:
-                    selector.register(stdin, selectors.EVENT_READ, "input")
-                if output_open and len(to_client) < BUFFER_BYTES:
-                    selector.register(child_out, selectors.EVENT_READ, "output")
-                if to_child and not child.stdin.closed:
-                    selector.register(child_in, selectors.EVENT_WRITE, "child")
-                if to_client and sink_open:
-                    selector.register(stdout, selectors.EVENT_WRITE, "client")
-                for key, _ in selector.select(timeout=0.05):
-                    try:
-                        if key.data in ("input", "output"):
-                            target = to_child if key.data == "input" else to_client
-                            data = os.read(key.fd, min(CHUNK_BYTES, BUFFER_BYTES - len(target)))
-                            if data:
-                                target.extend(data)
-                                if observer is not None:
-                                    observer.offer("client" if key.data == "input" else "server", data)
-                            elif key.data == "input":
-                                input_open = False
-                                if deadline is None:
-                                    deadline = time.monotonic() + SHUTDOWN_GRACE
-                            else:
-                                output_open = input_open = False
-                                if deadline is None:
-                                    deadline = time.monotonic() + SHUTDOWN_GRACE
+    for fd in (child_in, child_out):
+        os.set_blocking(fd, False)
+    while True:
+        now = time.monotonic()
+        if interrupted[0] or child.poll() is not None:
+            input_open = False
+            if deadline is None:
+                deadline = now + SHUTDOWN_GRACE
+        if not input_open and not to_child and not child.stdin.closed:
+            child.stdin.close()
+            if deadline is None:
+                deadline = now + SHUTDOWN_GRACE
+        if child.poll() is not None and not output_open and not to_client:
+            break
+        if deadline is not None and now >= deadline:
+            if child.poll() is None:
+                diagnostics.note("child_shutdown_timeout")
+            if to_child or to_client:
+                diagnostics.note("transport_not_drained")
+            break
+        # SelectSelector supports ordinary redirected files as well as pipes
+        # on POSIX. Reads never exceed the receiving buffer's free space.
+        with selectors.SelectSelector() as selector:
+            if input_open and not child.stdin.closed and len(to_child) < BUFFER_BYTES:
+                selector.register(stdin, selectors.EVENT_READ, "input")
+            if output_open and len(to_client) < BUFFER_BYTES:
+                selector.register(child_out, selectors.EVENT_READ, "output")
+            if to_child and not child.stdin.closed:
+                selector.register(child_in, selectors.EVENT_WRITE, "child")
+            if to_client and sink_open:
+                selector.register(stdout, selectors.EVENT_WRITE, "client")
+            for key, _ in selector.select(timeout=0.05):
+                try:
+                    if key.data in ("input", "output"):
+                        target = to_child if key.data == "input" else to_client
+                        data = os.read(key.fd, min(CHUNK_BYTES, BUFFER_BYTES - len(target)))
+                        if data:
+                            target.extend(data)
+                            if observer is not None:
+                                observer.offer("client" if key.data == "input" else "server", data)
+                        elif key.data == "input":
+                            input_open = False
+                            if deadline is None:
+                                deadline = time.monotonic() + SHUTDOWN_GRACE
                         else:
-                            target = to_child if key.data == "child" else to_client
+                            output_open = input_open = False
+                            if deadline is None:
+                                deadline = time.monotonic() + SHUTDOWN_GRACE
+                    else:
+                        target = to_child if key.data == "child" else to_client
+                        if key.data == "client":
+                            with memoryview(target) as view:
+                                written = os.write(key.fd, view[:select.PIPE_BUF])
+                        else:
                             written = os.write(key.fd, target)
-                            del target[:written]
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        failed = True
-                        diagnostics.note("transport_failed")
-                        input_open = False
-                        if key.data == "child":
-                            child.stdin.close()
-                            to_child.clear()
-                        elif key.data == "client":
-                            sink_open = output_open = False
-                            to_client.clear()
-                        elif key.data == "output":
-                            output_open = False
-                        if deadline is None:
-                            deadline = time.monotonic() + SHUTDOWN_GRACE
-        return failed
-    finally:
-        for fd, blocking in original.items():
-            try:
-                os.set_blocking(fd, blocking)
-            except OSError:
-                diagnostics.note("transport_failed")
+                        del target[:written]
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    failed = True
+                    diagnostics.note("transport_failed")
+                    input_open = False
+                    if key.data == "child":
+                        child.stdin.close()
+                        to_child.clear()
+                    elif key.data == "client":
+                        sink_open = output_open = False
+                        to_client.clear()
+                    elif key.data == "output":
+                        output_open = False
+                    if deadline is None:
+                        deadline = time.monotonic() + SHUTDOWN_GRACE
+    return failed
 
 
-def run(command, *, record=None, capture="metadata", require_recording=False):
+def run(command, *, record=None, capture="content", require_recording=False):
     """Forward one child; optional strictness promises recording startup only."""
     if require_recording and record is None:
         raise ValueError('require_recording requires a recording destination')
@@ -496,7 +493,7 @@ def main(arguments):
     )
     parser.add_argument("--record", metavar="FILE_OR_DIR", help="Record to a file (appending to an existing Evidattice database); an existing directory or trailing / uses <dir>/evidattice.sqlite. Omit for forwarding only.")
     parser.add_argument("--require-recording", action="store_true", help="Require actual recording initialization before child startup; later capture loss still reports loss. Requires --record.")
-    parser.add_argument("--capture", choices=("metadata", "content"), help="Recording retention; default metadata.")
+    parser.add_argument("--capture", choices=("metadata", "content"), help="Recording retention; default content.")
     parser.add_argument("child", nargs=argparse.REMAINDER, help="Child command and arguments after --.")
     args = parser.parse_args(arguments)
     if len(args.child) < 2 or args.child[0] != "--" or not args.child[1]:
@@ -507,5 +504,5 @@ def main(arguments):
         parser.error("capture requires a recording")
     if os.name != "posix":
         parser.exit(2, "evidattice proxy: this stdio bridge requires POSIX pipes.\n")
-    return run(args.child[1:], record=args.record, capture=args.capture or "metadata",
+    return run(args.child[1:], record=args.record, capture=args.capture or "content",
                require_recording=args.require_recording)
