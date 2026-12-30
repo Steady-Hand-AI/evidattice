@@ -5,7 +5,7 @@ import json
 
 from . import __version__
 from ._inspect_common import (
-    RECORDING_ERROR_CODES, Context, InspectionError, _context_envelope, encode, finish_envelope, invalid,
+    RECORDING_ERROR_CODES, Context, InspectionError, _context_envelope, display, encode, finish_envelope, invalid,
     json_object, run_read, validate_id, validate_int,
 )
 from ._inspect_query import QUERY_VALUE_BYTES
@@ -108,7 +108,50 @@ def _page(ctx, items, ordering, has_more, scope):
     return data, shrink
 
 
-def runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=False, timeout=10.0):
+def _run_tags(ctx, row, path):
+    if ctx.no_content:
+        return None
+    raw = json_object(row["environment_json"])
+    if not raw:
+        return None
+    ordered = []
+    if "demo_case" in raw:
+        ordered.append(("demo_case", raw["demo_case"]))
+    for key in sorted(raw):
+        if key != "demo_case":
+            ordered.append((key, raw[key]))
+    tags = {}
+    budget = 512
+    used = 2
+    omitted = 0
+    for key, value in ordered:
+        if type(key) is not str:
+            continue
+        entry_key = display(key, ctx, path, identity=False)
+        if type(value) is str:
+            entry_val = display(value, ctx, path, identity=False)
+        elif type(value) in (int, float, bool) or value is None:
+            entry_val = value
+        else:
+            try:
+                entry_val = display(encode(value).decode("utf-8"), ctx, path, identity=False)
+            except (TypeError, ValueError, RecursionError):
+                continue
+        try:
+            pair_size = len(encode({entry_key: entry_val})) - 2 + (1 if tags else 0)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if used + pair_size > budget:
+            omitted += 1
+            continue
+        tags[entry_key] = entry_val
+        used += pair_size
+    if omitted:
+        ctx.cutoff("string_limit", path, {"run_id": row["run_id"]}, omitted)
+    return tags or None
+
+
+def runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=False, timeout=10.0, _text=False):
     def work(ctx):
         binding = _cursor_scope(ctx, {}, ["started_at", "run_id"])
         last = _read_cursor(cursor, binding)
@@ -119,7 +162,32 @@ def runs(path, *, limit=50, cursor=None, max_output_bytes=65536, no_content=Fals
         raw = rows(ctx, statement + " ORDER BY started_at,run_id LIMIT ?", (*params, limit + 1))
         selected = raw[:limit]
         items = [run_record(ctx, row, "/items/" + str(index)) for index, row in enumerate(selected)]
-        return _page(ctx, items, [(row["started_at"], row["run_id"]) for row in selected], len(raw) > limit, binding)
+        data, shrink = _page(ctx, items, [(row["started_at"], row["run_id"]) for row in selected], len(raw) > limit, binding)
+        if _text and not ctx.no_content:
+            run_tags = {}
+            for index, row in enumerate(selected):
+                tags = _run_tags(ctx, row, "/items/" + str(index))
+                if tags:
+                    run_tags[row["run_id"]] = tags
+            if run_tags:
+                data["run_tags"] = run_tags
+
+            def shrink_with_tags():
+                if shrink():
+                    kept = {item["run_id"] for item in items}
+                    for run_id in list(run_tags):
+                        if run_id not in kept:
+                            del run_tags[run_id]
+                    if not run_tags and "run_tags" in data:
+                        del data["run_tags"]
+                    return True
+                if "run_tags" in data:
+                    del data["run_tags"]
+                    return True
+                return False
+
+            return data, shrink_with_tags
+        return data, shrink
     return run_read("runs", path, {}, work, max_output_bytes=max_output_bytes, no_content=no_content,
                     timeout=timeout, validate=lambda: validate_int(limit, 1, 200, "limit"))
 
@@ -454,7 +522,12 @@ def schema():
     common = {"max_output_bytes": 65536, "no_content": False}
     specifications = [
         ("check", "check", ["path"], {"run_id": None, "expect": None, "timeout": 10.0, **common}, "reader"),
-        ("find_turns", "turns", ["path"], {"run_id": None, "filters": None, "limit": 50, "cursor": None, "timeout": 10.0, **common}, "reader"),
+        ("diagnose", "doctor", ["path"],
+         {"run_id": None, "turn_id": None, "limit": 50, "timeout": 10.0, "max_output_bytes": 65536, "no_content": True},
+         "diagnostics"),
+        ("find_turns", "turns", ["path"],
+         {"run_id": None, "filters": None, "limit": 50, "cursor": None, "last": False, "timeout": 10.0, **common},
+         "reader"),
         ("explain", "explain", ["path"], {"run_id": None, "turn_id": None, "model_call_id": None, "timeout": 10.0, **common}, "reader"),
         ("payload", "payload", ["path", "artifact_id"], {"run_id": None, "offset": 0, "max_bytes": 4096, "timeout": 10.0, **common}, "reader"),
         ("slice", "slice", ["path", "request_event_id"], {"run_id": None, "limit": 1000, "max_depth": 12, "timeout": 10.0, **common}, "reader"),
@@ -473,6 +546,7 @@ def schema():
     errors.update({code: 3 for code in RECORDING_ERROR_CODES})
     limits = {"max_output_bytes": {"default": 65536, "min": 1024, "max": 1048576}, "display_string_bytes": 512,
               "runs_items": {"default": 50, "min": 1, "max": 200}, "find_turns_items": {"default": 50, "min": 1, "max": 200},
+              "diagnose_events": {"default": 50, "min": 1, "max": 200},
               "cursor_chars": CURSOR_CHARS, "explain_calls": 50, "explain_detail_records": 200, "check_witnesses": 10,
               "slice_records": {"default": 1000, "min": 1, "max": 1000}, "slice_depth": {"default": 12, "min": 0, "max": 12},
               "payload_bytes": {"default": 4096, "min": 4, "max": 65536}, "query_rows": {"default": 200, "min": 1, "max": 1000},
@@ -486,7 +560,21 @@ def schema():
                                "exits": {"pass": 0, "not_applicable": 0, "unknown": 4, "fail": 2}},
             "gate_statuses": {"values": ["pass", "fail", "unknown"],
                               "exits": {"pass": 0, "fail": 2, "unknown": 4},
-                              "required_boundaries": ["model", "host"],
+                              "auto_profile": True,
+                              "default_profiles": {
+                                  "model_and_host": {
+                                      "boundaries": ["model", "host", "mcp"],
+                                      "min_activity": {"answer_occurrences": 1},
+                                  },
+                                  "mcp_only": {
+                                      "boundaries": ["mcp"],
+                                      "min_activity": {"tool_calls": 1},
+                                  },
+                                  "host_only": {
+                                      "boundaries": ["host"],
+                                      "min_activity": {"turns": 1},
+                                  },
+                              },
                               "activity_counts": ["turns", "model_requests", "model_responses", "decisions",
                                                   "tool_calls", "answer_occurrences"]},
             "expect_boundaries": ["model", "host", "mcp"],

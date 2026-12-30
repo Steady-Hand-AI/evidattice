@@ -25,12 +25,11 @@ Read closed recordings with the CLI, Python readers or read-only SQLite:
     https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-typed-behavior-facts
 
 For automation, pass an explicit schema 6 file to gate."""
-_DISCOVERY = """The schema omits diagnose and the last option of find_turns.
-Use evidattice COMMAND --help for arguments, exit codes and an example.
-Use MCP tools/list for tool arguments."""
 _START = f"""Inspect a schema 6 recording
   evidattice demo                        write four example runs into one recording
+  evidattice runs FILE --text            list recorded runs and tags
   evidattice gate FILE --text            the verdict: PASS, FAIL or UNKNOWN (exit 0, 2, 4)
+  evidattice check FILE --text           integrity and coverage check (not a verdict)
   evidattice turns FILE --last --text    the last turn and its issue flags
   evidattice explain FILE --last --text  that turn in detail
   evidattice doctor FILE                 capture gaps and how to fix them
@@ -45,8 +44,9 @@ Agents
 
 runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
 can select the newest recording from a directory and print its path on stderr.
+runs, check, turns, explain, gate and doctor accept --json and --text (doctor defaults to text).
 The MCP server needs one schema 6 file (closed or live WAL).
-{_DISCOVERY}"""
+Use evidattice COMMAND --help for arguments, exit codes and an example."""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
 _EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
 _VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
@@ -127,6 +127,12 @@ def _run_options(parser):
     _timeout(parser)
 
 
+def _format_options(parser, *, json_help, text_help):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--json", action="store_true", help=json_help)
+    group.add_argument("--text", action="store_true", help=text_help)
+
+
 def _parser():
     parser = Parser(prog="evidattice", description=_INTRO,
                     formatter_class=argparse.RawDescriptionHelpFormatter, epilog=_START)
@@ -143,18 +149,26 @@ def _parser():
     _common(runs)
     runs.add_argument("--limit", type=int, default=50, help="Maximum number of runs per page (1 to 200; default 50).")
     runs.add_argument("--cursor", help="Continue from the next_cursor of a previous result.")
+    _format_options(runs,
+                    json_help="Emit the JSON envelope (the default).",
+                    text_help="Render readable run summaries and environment tags.")
     _timeout(runs)
     check = add("check", "Check integrity and evidence availability; not a verdict on answers.", _VERDICT_EXITS,
                 "FILE --expect model,host,mcp")
     check.add_argument("database", help=_DATABASE)
     _run_options(check)
     check.add_argument("--expect", help="Comma-separated boundaries that must be covered: model, host, mcp.")
+    _format_options(check,
+                    json_help="Emit the JSON envelope (the default).",
+                    text_help="Render readable check status, stats and witnesses.")
     turns = add("turns", "List turns with their issue flags.", _EXITS, "FILE --last --text")
     turns.add_argument("database", help=_DATABASE)
     _run_options(turns)
     turns.add_argument("--limit", type=int, default=50, help="Maximum number of turns per page (1 to 200; default 50).")
     turns.add_argument("--cursor", help="Continue from the next_cursor of a previous result of the same query.")
-    turns.add_argument("--text", action="store_true", help="Render readable labels and machine IDs.")
+    _format_options(turns,
+                    json_help="Emit the JSON envelope (the default).",
+                    text_help="Render readable labels and machine IDs.")
     turns.add_argument("--last", action="store_true", help="Select the latest matching recorded turn.")
     for name, text in (("condition-key", "Only turns with this exact condition key."),
                        ("host-outcome", "Only turns with this host outcome: returned, error or cancelled."),
@@ -172,7 +186,9 @@ def _parser():
     selection.add_argument("--turn", help="Turn ID from evidattice turns.")
     selection.add_argument("--last", action="store_true", help="Select the latest recorded turn in the selected run.")
     explain.add_argument("--model-call", help="Model call ID from the turn overview; shows that call in detail.")
-    explain.add_argument("--text", action="store_true", help="Render a readable view instead of JSON.")
+    _format_options(explain,
+                    json_help="Emit the JSON envelope (the default).",
+                    text_help="Render a readable view instead of JSON.")
     _run_options(explain)
     doctor = add("doctor", "List capture gaps and how to fix them; not a verdict.", _EXITS,
                  "FILE")
@@ -180,7 +196,9 @@ def _parser():
     _run_options(doctor)
     doctor.add_argument("--limit", type=int, default=50,
                         help="Maximum number of events inspected and diagnostics shown (1 to 200; default 50).")
-    doctor.add_argument("--json", action="store_true", help="Emit the mfr.diagnose/1 JSON envelope. The default is text.")
+    _format_options(doctor,
+                    json_help="Emit the mfr.diagnose/1 JSON envelope. The default is text.",
+                    text_help="Render readable diagnostics text (the default).")
     selection = doctor.add_mutually_exclusive_group()
     selection.add_argument("--turn", help="Limit the report to this turn ID.")
     selection.add_argument("--last", action="store_true", help="Limit the report to the latest recorded turn.")
@@ -207,7 +225,9 @@ def _parser():
     _timeout(query)
     _common(query)
     commands.add_parser("schema", help="Print the inspection schema as JSON.", formatter_class=raw,
-                        description="Print the inspection schema as JSON. No recording is needed.\n" + _DISCOVERY,
+                        description="Print the inspection schema as JSON. No recording is needed.\n"
+                                    "Covers all installed Python readers, limits, exit codes and gate profiles.\n"
+                                    "Use evidattice COMMAND --help for CLI options and MCP tools/list for tool arguments.",
                         epilog="Exit codes: 0 success, 1 invalid request.\nExample: evidattice schema")
     copy = add("snapshot", "Copy a recording, even an open one, into a portable file.", _EXITS, "FILE OUTPUT")
     copy.add_argument("database", help=_DATABASE + " The source may still be open.")
@@ -223,7 +243,9 @@ def _parser():
     gate.add_argument("database", help=_DATABASE)
     gate.add_argument("--run", help="Run ID from evidattice runs; defaults to the latest recorded run.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")
-    gate.add_argument("--text", action="store_true", help="Render the completed verdict, scope and bounded evidence witnesses.")
+    _format_options(gate,
+                    json_help="Emit the JSON envelope (the default).",
+                    text_help="Render the completed verdict, scope and bounded evidence witnesses.")
     gate.add_argument("--expect", help="Comma-separated boundaries that must be covered: model, host, mcp (inferred from recording when omitted).")
     for name in ("turns", "model-requests", "model-responses", "decisions", "tool-calls", "answer-occurrences"):
         gate.add_argument("--min-" + name, type=int,
@@ -407,7 +429,8 @@ def _dispatch(args):
                             answers=args.answers, timeout=args.timeout, max_output_bytes=budget)
     common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content}
     if args.command == "runs":
-        return inspect.runs(args.database, limit=args.limit, cursor=args.cursor, timeout=args.timeout, **common)
+        return inspect.runs(args.database, limit=args.limit, cursor=args.cursor, timeout=args.timeout,
+                            _text=args.text, **common)
     if args.command == "sql":
         return inspect.query(args.database, args.sql, _params(args.params), limit=args.limit,
                              timeout=args.timeout, **common)

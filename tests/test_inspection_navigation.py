@@ -110,21 +110,30 @@ def test_schema_exact_discovery_contract():
     check.equal(data["package_version"], "0.5.28", msg="Schema names this release version")
     check.equal(data["database_schema_version"], 6, msg="Inspection preserves the accepted database schema")
     check.equal(data["api_format"], "mfr.inspect/1", msg="Discovery advertises the common public envelope format")
-    expected = {"check": "check", "find_turns": "turns", "explain": "explain", "payload": "payload", "slice": "slice", "query": "sql", "runs": "runs", "schema": "schema", "snapshot": "snapshot", "gate": "gate"}
-    check.equal(set(data["operations"]), set(expected), msg="Discovery promises exactly the assigned readers, helpers and local copy command")
+    expected = {"check": "check", "diagnose": "doctor", "find_turns": "turns", "explain": "explain",
+                "payload": "payload", "slice": "slice", "query": "sql", "runs": "runs",
+                "schema": "schema", "snapshot": "snapshot", "gate": "gate"}
+    check.equal(set(data["operations"]), set(expected), msg="Discovery promises all installed readers, helpers, diagnostics and local copy commands")
+    check.equal(set(data["operations"]), set(inspect.__all__), msg="Discovery covers every public inspect export")
     for name, cli in expected.items():
         item = data["operations"][name]
         check.equal(item["cli"], cli, msg=f"{name} advertises its assigned CLI spelling")
         check.equal(item["python"], name, msg=f"{name} advertises its public Python entry")
         check.is_true(callable(getattr(inspect, name)), msg=f"The advertised public {name} function is installed")
     check.equal(data["operations"]["check"]["required"], ["path"], msg="Check requires only the recording path when run_id defaults to latest")
+    check.equal(data["operations"]["diagnose"]["required"], ["path"], msg="Diagnose requires only the recording path when run_id defaults to latest")
+    check.equal(data["operations"]["diagnose"]["designation"], "diagnostics", msg="Diagnose carries the diagnostics designation")
+    check.equal(data["operations"]["diagnose"]["optional_defaults"],
+                {"run_id": None, "turn_id": None, "limit": 50, "timeout": 10.0, "max_output_bytes": 65536, "no_content": True},
+                msg="Diagnose defaults are explicit and match the public signature")
     check.equal(data["operations"]["find_turns"]["required"], ["path"], msg="Turn discovery requires only the recording path when run_id defaults to latest")
     check.equal(data["operations"]["explain"]["required"], ["path"], msg="Explain requires only the recording path when run_id and turn_id default to latest")
     check.equal(data["operations"]["payload"]["required"], ["path", "artifact_id"], msg="Payload still requires an explicit artifact ID")
     check.equal(data["operations"]["slice"]["required"], ["path", "request_event_id"], msg="Slice still requires an explicit request event ID")
     check.equal(data["operations"]["payload"]["optional_defaults"], {"run_id": None, "offset": 0, "max_bytes": 4096, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Payload defaults are explicit and match the public signature")
-    check.equal(data["operations"]["find_turns"]["optional_defaults"], {"run_id": None, "filters": None, "limit": 50, "cursor": None, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Turn pagination defaults agree with the public API")
+    check.equal(data["operations"]["find_turns"]["optional_defaults"], {"run_id": None, "filters": None, "limit": 50, "cursor": None, "last": False, "max_output_bytes": 65536, "no_content": False, "timeout": 10.0}, msg="Turn pagination defaults agree with the public API including last")
     check.equal(data["limits"]["max_output_bytes"], {"default": 65536, "min": 1024, "max": 1048576}, msg="Encoded output limits include exact minimum/default/maximum")
+    check.equal(data["limits"]["diagnose_events"], {"default": 50, "min": 1, "max": 200}, msg="Diagnostic event limits are discoverable")
     check.equal(data["limits"]["payload_bytes"], {"default": 4096, "min": 4, "max": 65536}, msg="Content budgets are separate from display-string limits")
     check.equal(data["limits"]["display_string_bytes"], 512, msg="Metadata strings expose the pinned UTF-8 display cap")
     check.equal(data["limits"]["query_value_bytes"], 8388608, msg="Arbitrary SQL exposes its fixed native value and encoded-row limit")
@@ -132,6 +141,11 @@ def test_schema_exact_discovery_contract():
     check.equal(data["limits"]["explain_calls"], 50, msg="Overview call cap is discoverable")
     check.equal(data["limits"]["explain_detail_records"], 200, msg="Selected detail cap counts all array records")
     check.equal(data["check_statuses"], {"values": ["pass", "fail", "unknown", "not_applicable"], "reserved": ["warn"], "exits": {"pass": 0, "not_applicable": 0, "unknown": 4, "fail": 2}}, msg="Check discovery reports completion exits and keeps reserved warn distinct from emitted statuses")
+    check.equal(data["gate_statuses"]["values"], ["pass", "fail", "unknown"], msg="Gate statuses retain pass/fail/unknown values")
+    check.equal(data["gate_statuses"]["exits"], {"pass": 0, "fail": 2, "unknown": 4}, msg="Gate statuses retain pinned exit codes")
+    check.equal(data["gate_statuses"]["activity_counts"], ["turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences"], msg="Gate statuses preserve the six activity count keys")
+    check.is_true(data["gate_statuses"]["auto_profile"], msg="Gate discovery advertises auto-profile inference")
+    check.is_true({"model_and_host", "mcp_only", "host_only"} <= set(data["gate_statuses"]["default_profiles"]), msg="Gate discovery lists the three inferred default profiles")
     check.equal(data["expect_boundaries"], ["model", "host", "mcp"], msg="Only actual capture boundaries are accepted expectations")
     check.equal(data["content_policy"]["no_content_disables"], ["payload", "query"], msg="No-content rejects only the explicit content operations")
     check.equal(data["errors"]["incompatible_schema"], 3, msg="Schema incompatibility has the pinned storage-class CLI exit")

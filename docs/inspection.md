@@ -3,7 +3,9 @@
 Read-only readers for Evidattice recordings with application ID 0 and schema version 6, as a Python module and as the `evidattice` CLI (formats `mfr.inspect/1` and `mfr.diagnose/1`). They report what was recorded and what is unknown. They do not score answers, repair recordings or infer links.
 
 ```sh
+evidattice runs FILE --text                           # list runs and environment tags
 evidattice gate FILE --text                           # the verdict
+evidattice check FILE --text                          # integrity and coverage check
 evidattice doctor FILE                                # recorded gaps as text
 evidattice doctor FILE --json                         # diagnostics for automation
 evidattice turns FILE --last --text                   # turns with their flags
@@ -33,7 +35,7 @@ inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)
 inspect.schema()
 ```
 
-Every function returns a plain dict, including for expected errors. `path` is a local file. Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` when the recording has no runs). Omitting `turn_id` in `inspect.explain` selects the latest recorded turn in that run. `inspect.payload` and `inspect.slice` still require `artifact_id` and `request_event_id`, returning `invalid_request` when omitted. Invalid argument values return `invalid_request`. For `inspect.gate`, supply both `expect` (including `model` and `host`) and `min_activity` explicitly. Leaving either at `None` is invalid.
+Every function returns a plain dict, including for expected errors. `path` is a local file. Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` when the recording has no runs). Omitting `turn_id` in `inspect.explain` selects the latest recorded turn in that run. `inspect.payload` and `inspect.slice` still require `artifact_id` and `request_event_id`, returning `invalid_request` when omitted. Invalid argument values return `invalid_request`. For `inspect.gate`, omitting `expect` and `min_activity` infers the boundary profile and default minimum activity from the recording's producers (`model+host[+mcp]`: `{"answer_occurrences": 1}`; `mcp`-only proxy: `{"tool_calls": 1}`; `host`-only behavior/pytest: `{"turns": 1}`).
 
 ## Limits
 
@@ -98,7 +100,7 @@ Exit 0 is success. `check` and `gate` exit 2 on a failed requirement, otherwise 
 | Member | Columns of `request_members` |
 | Answer | `run_id, request_event_id, turn_id, model_call_id, request_sequence, message_index, message_artifact_id, link_id, source_event_id, binding_witness_event_id, binding_request_event_id, target_pointer, association_state, result_event_id, text_equal, comparison_reason, origin, origin_reason, origin_status, dispatch_event_id` |
 
-- `text_equal` compares the MCP result text with the text submitted to the model. `forwarded_changed` compares the arguments the model chose with the arguments the host dispatched. Both use only explicit links, and are `null` when the comparison is unavailable.
+- `text_equal` compares the recorded result text (from MCP or a text-returning local `attempt.call` / `attempt.acall`) with the text submitted to the model. `forwarded_changed` compares the arguments the model chose with the arguments the host dispatched. Both use only explicit links, and are `null` when the comparison is unavailable.
 - Answer `origin` is `mcp`, `local` or `unavailable`.
 - `no_content=True` returns metadata only: `conditions` is `null`, and `payload` and `query` are refused. Metadata can still be sensitive.
 
@@ -166,12 +168,12 @@ result = inspect.gate(
 print(result["data"]["status"] if result["ok"] else result["error"])
 ```
 
-- The CLI, MCP `gate` tool and `assert_evidence` default to `model,host,mcp` and `{"answer_occurrences": 1}`. Read the applied policy in `data.expectations`.
-- Custom `expect` must include `model` and `host`. You can omit `mcp`. Custom minima replace the default and must require positive activity beyond `turns`. A turn can be empty, so `--min-turns 1` alone is invalid. Use `--min-turns 1 --min-answer-occurrences 1` to require a turn and a submitted answer.
+- The CLI, MCP `gate` tool, Python `inspect.gate` and `assert_evidence` all infer `expect` and `min_activity` from the recording's producers when omitted: `model+host[+mcp]` requires `{"answer_occurrences": 1}`, `mcp`-only proxy requires `{"tool_calls": 1}`, and `host`-only (`BehaviorRecorder` / pytest) requires `{"turns": 1}` (evaluating turn outcomes, `host.operation` and `host.check` events). Read the applied policy in `data.expectations`.
+- Custom `expect` accepts any valid boundary profile (`model+host+mcp`, `model+host`, `mcp` or `host`). Custom `min_activity` replaces the default and must require at least one positive count; policies that include `model` require at least one positive count beyond `turns` (for example `--min-turns 1 --min-answer-occurrences 1`).
 - Set the policy with `--expect`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls` and `--min-answer-occurrences`.
-- Passing requires the expected coverage, clean capture health, complete turns, and for every submitted answer a valid link to its decision and result, with matching text or a fully validated declared preparation. Every `tools/call` must be attributed to a model decision or a declared host operation.
+- Passing requires the expected coverage, clean capture health, complete turns, and for every submitted answer a valid link to its decision and result, with matching text or a fully validated declared preparation. Every `tools/call` must be attributed to a model decision or a declared host operation (when model/host coverage is in scope).
 - A tool error that was recorded completely is not a failure.
-- `answers="mcp"` (`--answers mcp`) excludes the text comparison of validated local answers only. It then needs at least one MCP answer, and excluded answers are reported in `excluded_count`; their forwarding is not verified.
+- Local text tool answers produced via `AgentRecorder`'s `attempt.call(...)` or `attempt.acall(...)` compare their text directly; non-comparable local dispatches stay unknown unless `answers="mcp"` (`--answers mcp`) is set. `answers="mcp"` excludes the text comparison of validated local answers only, requires at least one MCP answer, and reports excluded answers in `excluded_count`.
 - The whole run is evaluated in one transaction, beyond any page or sample limit. A timeout is an error, never a partial pass.
 - `gate --text` prints `VERDICT:`, the scope, `Expected:` and `Actual:` lines and the witnesses.
 - The gate checks recorded evidence. It does not judge answer quality and cannot show that no unobserved call happened.
@@ -200,7 +202,7 @@ evidattice doctor "$DEMO"
 evidattice doctor "$DEMO" --json
 ```
 
-Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by default. For automation, `evidattice doctor FILE --json` emits one `mfr.diagnose/1` object. Only `gate`, `turns` and `explain` take `--text`. They default to JSON.
+Expect `VERDICT: PASS`. The first `doctor` command prints diagnostics as text by default. For automation, `evidattice doctor FILE --json` emits one `mfr.diagnose/1` object. All six inspection commands (`runs`, `check`, `turns`, `explain`, `gate` and `doctor`) accept mutually-exclusive `--json` and `--text` flags (`doctor` defaults to text; the other five default to JSON).
 
 ### Files and directories
 
@@ -216,19 +218,20 @@ All `DB` commands take `--timeout` in seconds per read (default 10, greater than
 
 | Command | Output | Options besides `--timeout` |
 |---|---|---|
-| `runs DB` | JSON | `--limit`, `--cursor`, `--max-output-bytes`, `--no-content` |
-| `turns DB` | JSON or `--text` | `--run`, `--limit`, `--cursor`, `--last`, `--condition-key`, `--host-outcome`, `--capture-state`, `--tool-error`, `--text-mismatch`, `--unattributed-operation`, `--forwarded-change`, `--max-output-bytes`, `--no-content` |
-| `explain DB` | JSON or `--text` | `--run`, required `--turn ID` or `--last`, `--model-call ID`, `--max-output-bytes`, `--no-content` |
-| `doctor DB` | Text or `--json` | `--run`, `--turn ID` or `--last`, `--limit`, `--max-output-bytes`, `--no-content` |
-| `check DB` | JSON | `--run`, `--expect`, `--max-output-bytes`, `--no-content` |
-| `gate DB` | JSON or `--text` | `--run`, `--expect`, `--answers`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`, `--max-output-bytes` |
+| `runs DB` | JSON or `--text` | `--limit`, `--cursor`, `--json`, `--text`, `--max-output-bytes`, `--no-content` |
+| `turns DB` | JSON or `--text` | `--run`, `--limit`, `--cursor`, `--json`, `--text`, `--last`, `--condition-key`, `--host-outcome`, `--capture-state`, `--tool-error`, `--text-mismatch`, `--unattributed-operation`, `--forwarded-change`, `--max-output-bytes`, `--no-content` |
+| `explain DB` | JSON or `--text` | `--run`, required `--turn ID` or `--last`, `--model-call ID`, `--json`, `--text`, `--max-output-bytes`, `--no-content` |
+| `doctor DB` | Text or `--json` | `--run`, `--turn ID` or `--last`, `--limit`, `--json`, `--text`, `--max-output-bytes`, `--no-content` |
+| `check DB` | JSON or `--text` | `--run`, `--expect`, `--json`, `--text`, `--max-output-bytes`, `--no-content` |
+| `gate DB` | JSON or `--text` | `--run`, `--expect`, `--answers`, `--json`, `--text`, `--min-turns`, `--min-model-requests`, `--min-model-responses`, `--min-decisions`, `--min-tool-calls`, `--min-answer-occurrences`, `--max-output-bytes` |
 | `slice DB REQUEST_EVENT_ID` | JSON | `--run`, `--limit`, `--max-depth`, `--max-output-bytes`, `--no-content` |
 | `payload DB ARTIFACT_ID` | JSON | `--run`, `--offset`, `--max-bytes`, `--max-output-bytes`, `--no-content` (refuses the read) |
 | `sql DB SQL` | JSON | `--params JSON`, `--limit`, `--max-output-bytes`, `--no-content` (refuses the read) |
 | `snapshot DB OUT` | JSON | `--overwrite` (atomically replace an existing closed Evidattice schema 6 file) |
 
+- `runs --text` displays `demo_case` and bounded environment tags unless `--no-content` is passed. `check --text` renders the run header, check status, stats, items and bounded witnesses. Passing both `--json` and `--text` returns an `invalid_cli` JSON error with exit 1.
 - `turns` takes `true` or `false` for the four issue flags. `--last` selects the latest turn by start time and excludes `--cursor`. On a recording with no turns, `turns --text` lists MCP operations.
-- `schema` prints a fixed JSON contract without reading a recording. It omits `diagnose` and the `last` option of `find_turns`. Use `evidattice COMMAND --help` for CLI options (including `doctor` and `turns --last`) and MCP `tools/list` for the available tools and arguments.
+- `schema` prints the complete fixed JSON contract without reading a recording, covering all 11 installed Python readers (including `diagnose`/`doctor`, `find_turns` `last`, `snapshot` `overwrite` and optional `run_id` defaults), limits (including `diagnose_events`), exit codes and auto-profile gate metadata. Use `evidattice COMMAND --help` for CLI options and MCP `tools/list` for tool arguments.
 - `demo` writes four tagged runs into one portable file, prints text and accepts `--output` or `--output-dir`.
 - [MCP inspection](mcp-inspection.md) accepts `--allow-content`. The [proxy](proxy.md) accepts `--record`, `--require-recording` and `--capture` before `--` and the child command. Both reserve stdout for protocol traffic. Proxy help goes to stderr.
 - Reader usage errors return `invalid_request` / `invalid_cli` on stdout with exit 1. The proxy and demo use exit 2 for usage errors. Run `evidattice COMMAND --help` for examples and exits. `python -m evidattice` invokes the same CLI.
@@ -255,7 +258,7 @@ evidattice doctor "$DEMO" --run "$MUTATED"   # exit 0
 No diagnostic items in this bounded view; this does not establish complete capture.
 ```
 
-A host whose tools are all local cannot reach a pass. With the default scope, a local answer makes the gate unknown. `--answers mcp` excludes validated local answers and requires at least one MCP answer.
+In the demo's `mixed` run, the synthetic local answer has no comparable result payload linked, so the default gate returns UNKNOWN. `--answers mcp` excludes validated local answers and requires at least one MCP answer. (Hosts using `AgentRecorder`'s `attempt.call`/`attempt.acall` with text results compare local answers directly and pass the default gate.)
 
 ```sh
 evidattice gate "$DEMO" --run "$MIXED"   # exit 4

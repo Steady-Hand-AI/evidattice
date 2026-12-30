@@ -8,19 +8,19 @@ Check out tag `0.5.28` or unpack `evidattice-0.5.28.tar.gz`. Start in the direct
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install '.[openai-chat,mcp]' 'httpx2>=2.15.1' 'mcp-types>=2.3.0'
+python -m pip install '.[openai-chat,mcp]'
 python examples/tool_roundtrip.py --output run.sqlite
 ```
 
-Use a new file for each recording you create.
+Existing verified Evidattice recordings append a new run by default; use a fresh file when you want to isolate one run.
 
 | File | Needs | Shows |
 |---|---|---|
 | `quickstart.py FILE` | nothing | One explicit host observation with the core `Recorder` |
-| `agent_recorder.py --output FILE` | nothing | `AgentRecorder` host with a local tool and replay; `--disabled` runs without recording |
+| `agent_recorder.py --output FILE` | nothing | `AgentRecorder` defaults (`capture="content"`, `all_model_calls_recorded=True`) with a text-comparable local tool that passes `evidattice gate`; `--disabled` runs without recording |
 | `regression/test_host.py` | nothing | `assert_evidence` next to independent application assertions in a `unittest` suite |
 | `tool_roundtrip.py --output FILE` | openai, mcp, httpx2 | Core `Recorder` and adapters: two model calls, one MCP tool call, a prepared answer; `--no-capture` runs the same host without recording |
-| `openai_mcp.py --case NAME --output FILE` | openai, mcp, httpx2 | The same flow on `AgentRecorder`, with the six cases below; peers are in `openai_mcp_peers.py` |
+| `openai_mcp.py --case NAME --output FILE` | openai, mcp, httpx2 | The same flow on `AgentRecorder` using default settings and 1-argument `call.choice(selected)`, with the six cases below; peers are in `openai_mcp_peers.py` |
 | `inspect_recording.py FILE` | mcp | Launches `evidattice mcp` on an existing recording. `--allow-content` reads one payload |
 | `proxy_server.py` | mcp | A stdio MCP server (`answer({})` returns `42`) for the [recording proxy](proxy.md) |
 | `pydantic_openai.py FILE` | pydantic-ai, openai, httpx2 | A Pydantic AI run with a mocked OpenAI response |

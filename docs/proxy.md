@@ -8,7 +8,7 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 
 - One client, one child server. Both byte streams are forwarded unchanged; a separate bounded observer records what it can.
 - Give the child as an argument vector after `--`, not as a shell string. It inherits the working directory and environment.
-- Stdout carries protocol bytes only. Proxy diagnostics and the child's stderr go to stderr.
+- Stdout carries protocol bytes only. Parent stdio stays blocking, and proxy diagnostics go to stderr with the `evidattice proxy:` prefix alongside the child's stderr.
 - Needs POSIX pipes. Windows is not tested.
 - Uses the standard-library core; the MCP SDK is not required.
 
@@ -19,8 +19,8 @@ evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUME
 | `--record DIR/` | An existing directory, or a path ending in `/`, resolves to `<dir>/evidattice.sqlite` and appends a new run on each launch. A missing last directory is created if its parent exists. |
 | `--record FILE` | Creates a new Evidattice schema 6 recording or appends a new run to an existing verified one. Non-Evidattice files, symlinks, and orphan SQLite sidecars are preserved untouched and report `recording_unavailable` on stderr. |
 | no `--record` | Forward only. |
-| `--capture metadata` | Default. Bodies are omitted. Names and IDs can still be sensitive. |
-| `--capture content` | Retains tool arguments and results. |
+| `--capture content` | Default. Retains tool arguments and results. |
+| `--capture metadata` | Omits bodies. Names and IDs can still be sensitive. |
 | `--require-recording` | Requires `--record`. Wait for the recorder to initialize. On failure (for example, a non-Evidattice file, symlink, or orphan sidecar), exit 1 without starting the child. Later capture loss is still only reported. |
 
 Without `--require-recording`, an unavailable or non-Evidattice destination starts the child and forwards traffic without capture. A successful start prints the recording path on stderr after the recorder initializes.
@@ -35,14 +35,15 @@ Without `--require-recording`, an unavailable or non-Evidattice destination star
 ## Inspect
 
 ```sh
-evidattice check FILE --expect mcp     # boundary evidence; a proxy recording cannot pass gate
+evidattice gate FILE --text            # infers MCP-only profile (min 1 tool call)
+evidattice check FILE --expect mcp     # MCP boundary and integrity check
 evidattice turns FILE --text           # lists the operations when there are no turns
 evidattice doctor FILE
 evidattice sql FILE "SELECT o.operation_id, o.name, o.status, e.payload_ref FROM operations AS o LEFT JOIN events AS e ON e.run_id=o.run_id AND e.event_id=o.end_event_id WHERE o.run_id=? AND o.method='tools/call'" --params '["RUN_ID"]' --limit 20
 evidattice payload FILE ARTIFACT_ID --run RUN_ID --max-bytes 128
 ```
 
-`payload` returns text only for `--capture content` recordings. `check --expect mcp` checks the evidence that was captured, not that every frame was captured: keep the proxy's stderr, because observer loss can happen before the recorder sees anything. The [MCP inspection server](mcp-inspection.md) reads proxy recordings too.
+`payload` returns text by default (`--capture content`); recordings made with `--capture metadata` omit bodies. `evidattice gate FILE` automatically infers the MCP-only profile (`expect=["mcp"]`, `min_activity={"tool_calls": 1}`) and passes when all captured MCP operations are intact; pass `--expect model,host,mcp` when you want to require host and model coverage too. `check --expect mcp` checks the evidence that was captured, not that every frame was captured: keep the proxy's stderr, because observer loss can happen before the recorder sees anything. The [MCP inspection server](mcp-inspection.md) reads proxy recordings too.
 
 `examples/proxy_server.py` is a deterministic server (`answer({})` returns `42`) to try this with.
 
@@ -74,4 +75,4 @@ After EOF, interruption or child exit, the proxy waits up to 2 s for the child, 
 | Observer limit or ambiguous correlation on stderr | Evidence is incomplete from that point. Nothing is retried or invented. |
 | Broken pipe or child failure | A transport problem; the proxy does not repair it. Read the child's status and stderr. |
 | Recording not portable | Keep the files; run `evidattice snapshot SOURCE COPY`. |
-| No turns, no model explanation, gate fails | Expected for MCP-only capture. Use [Easy integration](easy-integration.md) to record the host too. |
+| No turns, no model explanation, or `--expect model,host,mcp` gate fails | Expected for MCP-only capture. Default `evidattice gate FILE` uses the MCP-only profile; use [Easy integration](easy-integration.md) to record the host and model too. |

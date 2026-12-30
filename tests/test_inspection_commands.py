@@ -133,6 +133,19 @@ def test_directory_and_readers_inspect_behavior_recording_directly(tmp_path):
     assert snap.returncode == 0 and snap.stderr == selected
     assert inspect.runs(copy)["data"] == inspect.runs(behavior)["data"]
 
+    for cmd, extra in (("runs", []), ("check", []), ("doctor", []),
+                       ("turns", []), ("explain", ["--last"]), ("gate", [])):
+        text_out = _installed(cwd, cmd, behavior, *extra, "--text")
+        json_out = _installed(cwd, cmd, behavior, *extra, "--json")
+        assert text_out.returncode == 0 and json_out.returncode == 0, (cmd, text_out, json_out)
+        assert json.loads(json_out.stdout)["ok"] is True
+        if cmd == "runs":
+            assert "Run null" not in text_out.stdout and runs_data["data"]["items"][0]["run_id"] in text_out.stdout
+        elif cmd == "check":
+            assert "CHECK STATUS: PASS" in text_out.stdout
+        elif cmd == "gate":
+            assert text_out.stdout.startswith("VERDICT: PASS")
+
 
 def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpretation(tmp_path):
     path = tmp_path / "proxy.sqlite"
@@ -338,7 +351,7 @@ def test_installed_help_and_version_remain_human_text(tmp_path, entry, options, 
 
 CLI_ERRORS = [
     (["unassigned-command"], "schema"), (["--no-content", "runs", "DB"], "schema"),
-    (["runs"], "runs"), (["runs", "DB", "--text"], "runs"), (["check", "DB", "--acceptance"], "check"),
+    (["runs"], "runs"), (["runs", "DB", "--json", "--text"], "runs"), (["check", "DB", "--acceptance"], "check"),
     (["sql", "DB", "SELECT 1", "--params", "{"], "query"),
     (["sql", "DB", "SELECT 1", "--params", "null"], "query"),
     (["sql", "DB", "SELECT 1", "--params", "[NaN]"], "query"),
@@ -362,7 +375,7 @@ CLI_ERRORS = [
     (["snapshot", "DB", "OUT", "--max-output-bytes", "1024"], "snapshot"),
     (["schema", "--no-content"], "schema"), (["sql", "DB", "SELECT 1", "--run", "r"], "query"),
 ]
-CLI_ERROR_IDS = ["unknown-command", "options-before-command", "missing-database", "removed-text",
+CLI_ERROR_IDS = ["unknown-command", "options-before-command", "missing-database", "conflicting-runs-format",
                  "removed-acceptance", "malformed-json", "null-json-params", "nonfinite-json-params", "nested-json-params",
                  "oversized-json-integer", "boolean-integer-spelling", "zero-limit", "invalid-boolean-filter",
                  "invalid-capture-filter", "empty-outcome-filter", "empty-condition-filter", "small-output-budget",

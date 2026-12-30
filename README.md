@@ -52,13 +52,13 @@ with AgentRecorder("recordings/", strict=True) as rec:
     print(rec.path)
 ```
 
-Use `strict=True` during integration so wiring mistakes raise. It does not guarantee complete capture. Metadata capture omits bodies by default. Verified Evidattice files append by default (`mode="exclusive"` raises `FileExistsError`; non-Evidattice files are refused).
+Use `strict=True` during integration so wiring mistakes raise. It does not guarantee complete capture. `AgentRecorder()` defaults to `path="evidattice.sqlite"`, `capture="content"` (pass `capture="metadata"` or a `retention_policy` callback to omit or redact bodies) and `all_model_calls_recorded=True`. Passing `AgentRecorder(None)` or `enabled=False` disables recording without creating files. Verified Evidattice files append by default (`mode="exclusive"` raises `FileExistsError`; `mode="overwrite"` resets a verified recording in place; non-Evidattice files and symlinks are refused untouched).
 
 Follow [model calls and MCP tools](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#model-calls-and-mcp-tools) through the second model call. Appending a tool answer only updates local history. Submit that history to the model. Omitting submission can give FAIL.
 
-Model coverage is unknown by default. Set `all_model_calls_recorded=True` only when you captured every model call, including retries. For an otherwise complete, faithful MCP exchange, the default gate returns UNKNOWN without that declaration and PASS with it. The [complete SDK-free example](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#complete-sdk-free-host-example) uses a local tool and gives UNKNOWN after submitting its answer.
+Set `all_model_calls_recorded=False` if your host only captures part of its model traffic (leaving model coverage unknown in `gate`). Tool messages carrying `tool_call_id` auto-correlate across shallow copies (such as `dict(msg)`) after `attempt.answer(...)`. The [complete SDK-free example](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#complete-sdk-free-host-example) uses a text-returning local tool via `attempt.call(...)` and passes `evidattice gate`.
 
-For [async OpenAI Chat Completions](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#native-openai-chat), run `python -m pip install 'evidattice[openai-chat,mcp]==0.5.28'`. See [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/integrations.md) for lower-level adapters.
+For [sync or async OpenAI Chat Completions](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/easy-integration.md#native-openai-chat) (including 1-argument `call.choice(sdk_tool_call)` and `any-llm` with Ollama), run `python -m pip install 'evidattice[openai-chat,mcp]==0.5.28'`. See [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/integrations.md) for lower-level adapters.
 
 ## Record an MCP server without code changes
 
@@ -68,10 +68,10 @@ Set this launch command in your host configuration.
 evidattice proxy --record /absolute/path/to/recordings/ -- SERVER_COMMAND ARGUMENT...
 ```
 
-- Records the MCP boundary only (`tools/list`, `tools/call`). Check it with `evidattice check FILE --expect mcp`; it cannot pass `gate`, which needs model and host evidence.
+- Records the MCP boundary (`tools/list`, `tools/call`). `evidattice gate FILE` automatically infers the MCP-only profile (requiring at least one tool call); pass `--expect model,host,mcp` when you want to require host and model coverage too.
 - A directory appends launches into `evidattice.sqlite`, and reusing a verified Evidattice file appends to it. Non-Evidattice files are preserved untouched; with `--require-recording` a refused path exits 1 before starting the child, otherwise forwarding continues without capture.
-- `--capture content` retains bodies.
-- Needs POSIX pipes. Diagnostics go to stderr.
+- Retains tool arguments and results by default (`--capture content`); pass `--capture metadata` to omit bodies.
+- Needs POSIX pipes. Parent stdio stays blocking, and proxy diagnostics go to stderr with the `evidattice proxy:` prefix.
 
 Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/proxy.md).
 
@@ -80,7 +80,9 @@ Details: [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.5
 Replace `FILE` with a schema 6 file such as `evidattice-demo.sqlite`.
 
 ```sh
+evidattice runs FILE --text
 evidattice gate FILE --text
+evidattice check FILE --text
 evidattice turns FILE --last --text
 evidattice explain FILE --last --text
 evidattice doctor FILE
@@ -88,10 +90,10 @@ evidattice doctor FILE --json
 ```
 
 - Only `gate` gives a verdict: exit 0 pass, 2 fail, 4 unknown. `check` and `doctor` can exit 0 on a recording that fails the gate.
-- The CLI and MCP `gate` default to `--expect model,host,mcp --min-answer-occurrences 1`. This requires model, host and MCP evidence and at least one submitted tool answer. Custom `--min-*` settings need at least one positive minimum beyond turns.
-- A submitted local tool answer has no MCP response to compare.
+- `evidattice gate`, MCP `gate`, Python `inspect.gate` and `assert_evidence` automatically infer `expect` and `min_activity` from the recording's producers when omitted (host+model: 1 submitted answer occurrence; MCP-only proxy: 1 tool call; host-only `BehaviorRecorder`/pytest: 1 turn). Custom `--min-*` settings need at least one positive count (beyond turns when `model` is expected).
+- Local text tools invoked through `attempt.call(...)` or `attempt.acall(...)` compare their text directly in `gate`; non-comparable local dispatches stay unknown by default (or use `--answers mcp` alongside MCP answers).
 - The gate checks evidence, not answer quality, and cannot prove that no unobserved call happened.
-- `gate`, `turns` and `explain` default to JSON and accept `--text`. `doctor` defaults to text. Use `evidattice doctor FILE --json` for automation.
+- `runs`, `check`, `turns`, `explain`, `gate` and `doctor` all accept mutually-exclusive `--json` and `--text` flags (`doctor` defaults to text; the other five default to JSON). `runs --text` shows `demo_case` and environment tags unless `--no-content` is set.
 - **Automate with an explicit schema 6 file.** When passing a directory, check the path after `Selected recording:` on stderr. `--timeout` applies per read. See [CLI flags and directory selection](https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/inspection.md#cli).
 
 In tests:
@@ -99,10 +101,10 @@ In tests:
 ```python
 from evidattice.testing import assert_evidence
 
-assert_evidence("fresh-test-recording.sqlite")  # AssertionError on FAIL or UNKNOWN
+assert_evidence()  # defaults to "evidattice.sqlite"; AssertionError on FAIL or UNKNOWN
 ```
 
-For MCP inspection, run `python -m pip install 'evidattice[mcp]==0.5.28'` in the active environment. Use the absolute path from `command -v evidattice` in your client with arguments `mcp` and the absolute file path. It serves one closed recording read-only. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. For a recording that is still open, run `evidattice snapshot SOURCE COPY` first.
+For MCP inspection, run `python -m pip install 'evidattice[mcp]==0.5.28'` in the active environment. Use the absolute path from `command -v evidattice` in your client with arguments `mcp` and the absolute file path. It serves one schema 6 recording (closed or live WAL) read-only and sees new appended runs immediately. Its `gate` tool returns the verdict; `--allow-content` adds payload reads. Use `evidattice snapshot SOURCE COPY` (with optional `--overwrite`) when you want a frozen portable copy.
 
 ## Logging
 

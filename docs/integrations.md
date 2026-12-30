@@ -5,10 +5,10 @@ Adapters for the core [`Recorder`](capture.md). Each one wraps a callable or ses
 | Module in `evidattice.integrations` | Entry point | Extra |
 |---|---|---|
 | `openai_chat` | `wrap_model(recorder, native_create, *, instance_id, retention_policy=None, record_usage=False)` | `openai-chat` (`openai>=3.35.1`) |
-| `anyllm_ollama` | `wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=None)` | `anyllm-ollama` (`any-llm-sdk[ollama]>=1.29.0`, `ollama>=0.6.3`) |
-| `mcp_client` | `wrap_mcp(recorder, native_client, *, client_id, server_key=None, retention_policy=None)` | `mcp` (`mcp>=2.3.0`) |
-| `mcp_session` | `wrap_session(recorder, native_session, *, client_id, server_key=None, retention_policy=None)` | `mcp-session` (`mcp>=2.3.0`) |
-| `mcp_session_legacy` | `wrap_session(...)`, same arguments | `mcp-session-legacy` (`mcp>=1.23.1,<2`) |
+| `anyllm_ollama` | `wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=None)` | `anyllm-ollama` (`any-llm-sdk[ollama]>=1.29.0`, `ollama>=0.6.3`, `openai>=1.75.0`) |
+| `mcp_client` | `wrap_mcp(recorder, native_client, *, client_id, server_key=None, retention_policy=None)` | `mcp` (`mcp>=2.3.0`, `mcp-types>=2.3.0`, `httpx2>=2.15.1`, `anyio>=4.0`) |
+| `mcp_session` | `wrap_session(recorder, native_session, *, client_id, server_key=None, retention_policy=None)` | `mcp-session` (`mcp>=2.3.0`, `mcp-types>=2.3.0`, `httpx2>=2.15.1`, `anyio>=4.0`) |
+| `mcp_session_legacy` | `wrap_session(...)`, same arguments | `mcp-session-legacy` (`mcp>=1.23.1,<2`, `httpx>=0.27`, `anyio>=4.0`) |
 
 MCP 1.x and MCP 2.x cannot share an environment.
 

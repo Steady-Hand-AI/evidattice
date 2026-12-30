@@ -1,7 +1,11 @@
 """Small text views of existing bounded inspection results, with IDs intact."""
 import json
+import re
 
 from ._inspect_records import is_proxy_coverage
+
+
+_SIMPLE_TAG_KEY = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 def _label(value):
@@ -33,8 +37,50 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
         lines.append(error["message"])
     else:
         data = result["data"]
-        lines.append("Run " + _label(result["scope"].get("run_id")))
-        if result["operation"] == "gate":
+        if result["operation"] != "runs":
+            lines.append("Run " + _label(result["scope"].get("run_id")))
+        if result["operation"] == "runs":
+            run_tags = data.get("run_tags") or {}
+            for item in data["items"]:
+                run_id = item["run_id"]
+                header = (
+                    "Run " + _label(run_id)
+                    + "  started=" + _label(item["started_at"])
+                    + "  ended=" + _label(item["ended_at"])
+                    + "  close=" + _label(item["close_state"])
+                )
+                if item["dropped_events"] or item["writer_errors"]:
+                    header += ("  dropped=" + str(item["dropped_events"])
+                               + "  writer_errors=" + str(item["writer_errors"]))
+                lines.append(header)
+                tags = run_tags.get(run_id)
+                if tags:
+                    parts = [
+                        (key if _SIMPLE_TAG_KEY.match(key) else _label(key)) + "=" + _label(value)
+                        for key, value in tags.items()
+                    ]
+                    lines.append("  Tags: " + " ".join(parts))
+            if not data["items"]:
+                lines.append("No recorded runs.")
+            if data["has_more"]:
+                lines.append("CUTOFF: more runs exist; continue with --cursor " + _label(data["next_cursor"]))
+        elif result["operation"] == "check":
+            lines.append("CHECK STATUS: " + data["status"].upper())
+            lines.append("Integrity and availability check — not a verdict on answers.")
+            lines.append("Stats: " + _activity(data["stats"]))
+            for item in data["items"]:
+                lines.append(
+                    item["status"].upper() + ": " + item["id"]
+                    + " applicable=" + str(item["applicable"])
+                    + " observed=" + str(item["observed"])
+                    + " failed=" + str(item["failed"])
+                    + " unknown=" + str(item["unknown"])
+                )
+                for witness in item["witnesses"]:
+                    lines.append("  " + witness["reason"] + " " + _label(witness["ids"]))
+            if any(item["failed"] + item["unknown"] > len(item["witnesses"]) for item in data["items"]):
+                lines.append("CUTOFF: witness detail omitted; full counts and status retained.")
+        elif result["operation"] == "gate":
             passed = {item["id"] for item in data["items"] if item["status"] == "pass"}
             if {"model", "host"} <= set(data["expectations"]["boundaries"]) and not {"coverage.model", "coverage.host"} <= passed:
                 # Shown when the policy expects model and host coverage unless both are known to pass.

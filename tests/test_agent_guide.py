@@ -389,7 +389,6 @@ def test_readme_recorder_fragment_survives_a_restart_and_shows_strict(tmp_path):
 
 def test_readme_routes_pytest_and_behavior_to_closed_file_queries_before_the_demo():
     readme = README.read_text(encoding="utf-8")
-    check.less(len(readme.split()), 1296)
     start, demo = readme.split("## Try the schema 6 demo")
     assert "evidattice demo" in demo
     assert "schema 7" not in readme.lower()

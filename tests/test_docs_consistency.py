@@ -188,13 +188,23 @@ def test_inspection_signatures_are_qualified_reference_text():
     assert shown == expected
 
 
-def test_inspection_points_to_options_missing_from_schema():
-    document = INSPECTION.read_text(encoding="utf-8")
-    operations = inspect.schema()["data"]["operations"]
-    assert "diagnose" not in operations
-    assert "last" not in operations["find_turns"]["optional_defaults"]
-    terms = ("`schema`", "`diagnose`", "`last`", "`find_turns`", "--help", "tools/list")
-    assert any(all(term in paragraph for term in terms) for paragraph in document.split("\n\n"))
+def test_schema_covers_all_public_inspection_operations():
+    contract = inspect.schema()["data"]
+    operations = contract["operations"]
+    assert set(operations) == set(inspect.__all__)
+    for name in inspect.__all__:
+        sig = signature(getattr(inspect, name))
+        public = [p for p in sig.parameters.values() if not p.name.startswith("_")]
+        entry = operations[name]
+        assert set(entry["required"]) | set(entry["optional_defaults"]) == {p.name for p in public}, name
+        for param_name, default in entry["optional_defaults"].items():
+            assert sig.parameters[param_name].default == default, (name, param_name)
+    assert operations["diagnose"]["cli"] == "doctor"
+    assert operations["find_turns"]["optional_defaults"]["last"] is False
+    assert operations["snapshot"]["optional_defaults"]["overwrite"] is False
+    assert contract["limits"]["diagnose_events"] == {"default": 50, "min": 1, "max": 200}
+    assert contract["gate_statuses"]["auto_profile"] is True
+    assert {"model_and_host", "mcp_only", "host_only"} <= set(contract["gate_statuses"]["default_profiles"])
 
 
 def test_map_is_linked_and_described_as_one_page():

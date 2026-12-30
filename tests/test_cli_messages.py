@@ -344,14 +344,15 @@ def test_behavior_and_pytest_routes_precede_the_demo(arguments, tmp_path):
 
 def test_schema_and_gate_help_explain_discovery_and_policy(tmp_path):
     schema = command_help("schema", tmp_path)
-    for word in ("diagnose", "find_turns", "last", "--help", "tools/list"):
+    for word in ("readers", "profiles", "--help", "tools/list"):
         assert word in schema
+    assert "omits" not in schema.lower()
     gate = command_help("gate", tmp_path)
     for word in ("inspect.gate", "expect", "min_activity", "positive", "turns"):
         assert word in gate
 
 
-@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
+@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor", "runs", "check"])
 @pytest.mark.parametrize("limit", [-1, 0, 1, 64, 1023, 1048577])
 def test_rejected_byte_limit_cannot_hide_its_own_error(command, limit, demo, tmp_path):
     recording, _ = demo
@@ -375,7 +376,7 @@ def test_invalid_text_limit_is_readable_even_when_directory_selection_fails(tmp_
     assert valid.returncode == 3 and "no_recordings" in valid.stdout
 
 
-@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor"])
+@pytest.mark.parametrize("command", ["gate", "turns", "explain", "doctor", "runs", "check"])
 def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
     recording, _ = demo
     args = [command, recording]
@@ -400,6 +401,89 @@ def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
         else:
             assert output.returncode == 0
             assert output.stdout.startswith("VERDICT: PASS" if command == "gate" else "Run ")
+
+
+def test_json_and_text_parity_and_mutual_exclusion_across_six_commands(demo, tmp_path):
+    """All six inspection commands support --json and --text uniformly while preserving defaults."""
+    recording, runs_by_case = demo
+    for command in ("runs", "check", "doctor", "turns", "explain", "gate"):
+        base = [command, recording] + (["--last"] if command == "explain" else [])
+        default_res = cli(base, tmp_path)
+        json_res = cli([*base, "--json"], tmp_path)
+        text_res = cli([*base, "--text"], tmp_path)
+        check.equal(default_res.returncode, 0, msg=f"{command}: default exits 0 on demo.")
+        check.equal(json_res.returncode, 0, msg=f"{command}: --json exits 0 on demo.")
+        check.equal(text_res.returncode, 0, msg=f"{command}: --text exits 0 on demo.")
+        check.equal((default_res.stderr, json_res.stderr, text_res.stderr), ("", "", ""),
+                    msg=f"{command}: explicit file produces no stderr.")
+        envelope = json.loads(json_res.stdout)
+        check.equal(set(envelope), ENVELOPE_KEYS, msg=f"{command}: --json returns a valid envelope.")
+        if command == "doctor":
+            check.equal(default_res.stdout, text_res.stdout, msg="doctor defaults to text.")
+            check.equal(envelope["format"], "mfr.diagnose/1", msg="doctor --json emits mfr.diagnose/1.")
+        else:
+            check.equal(default_res.stdout, json_res.stdout, msg=f"{command}: default matches explicit --json.")
+            check.is_false(text_res.stdout.lstrip().startswith("{"), msg=f"{command}: --text renders readable text.")
+
+        conflict = usage_error([*base, "--json", "--text"], tmp_path)
+        if command == "gate":
+            check.is_true("evidattice gate FILE" in conflict, msg="gate preserves its usage message on conflict.")
+        else:
+            check.is_true("--json" in conflict and "--text" in conflict,
+                          msg=f"{command}: mutual exclusion names both flags.")
+
+    # runs --text renders demo_case tags without 'Run null', honors --no-content, pagination, and empty runs.
+    runs_text = cli(["runs", recording, "--text"], tmp_path).stdout
+    check.is_false("Run null" in runs_text, msg="runs --text never prints Run null.")
+    for case, run_id in runs_by_case.items():
+        check.is_in(run_id, runs_text, msg=f"runs --text includes {case} run_id.")
+        check.is_in(f'demo_case="{case}"', runs_text, msg=f"runs --text includes demo_case={case}.")
+    no_content = cli(["runs", recording, "--text", "--no-content"], tmp_path)
+    check.equal(no_content.returncode, 0, msg="runs --text --no-content succeeds.")
+    check.is_false("demo_case" in no_content.stdout, msg="runs --text --no-content omits environment tags.")
+    paged = cli(["runs", recording, "--text", "--limit", "1"], tmp_path)
+    check.equal(paged.returncode, 0, msg="paged runs --text succeeds.")
+    check.is_in("CUTOFF: more runs exist", paged.stdout, msg="paged runs --text reports continuation cursor.")
+
+    empty_copy = tmp_path / "empty-runs.sqlite"
+    empty_copy.write_bytes(recording.read_bytes())
+    with closing(sqlite3.connect(empty_copy)) as db:
+        for table in ("links", "operations", "findings", "events", "turns", "artifacts", "runs"):
+            db.execute("DELETE FROM " + table)
+        db.commit()
+    empty_text = cli(["runs", empty_copy, "--text"], tmp_path)
+    check.equal(empty_text.returncode, 0, msg="empty runs --text succeeds.")
+    check.is_false("Run null" in empty_text.stdout, msg="empty runs --text never prints Run null.")
+    check.is_in("No recorded runs.", empty_text.stdout, msg="empty runs --text reports no recorded runs.")
+
+    # check --text renders header, status, stats, items and exit codes cleanly.
+    check_pass = cli(["check", recording, "--run", runs_by_case["faithful"], "--expect", "model,host,mcp", "--text"], tmp_path)
+    check.equal(check_pass.returncode, 0, msg="check --text exits 0 on pass.")
+    check.is_true(check_pass.stdout.startswith(f'Run "{runs_by_case["faithful"]}"\n'), msg="check --text starts with Run header.")
+    check.is_in("CHECK STATUS: PASS", check_pass.stdout, msg="check --text reports PASS status.")
+    check.is_in("Stats:", check_pass.stdout, msg="check --text prints summary stats.")
+    check.is_in("PASS: coverage.model", check_pass.stdout, msg="check --text lists check items.")
+
+    proxy_dir = tmp_path / "proxy-check"
+    proxy_dir.mkdir()
+    launched = cli(["proxy", "--record", str(proxy_dir) + "/", "--require-recording", "--",
+                    sys.executable, "-I", "-c", "pass"], tmp_path)
+    assert launched.returncode == 0, launched.stderr
+    proxy_db = next(proxy_dir.glob("*.sqlite"))
+    check_fail = cli(["check", proxy_db, "--expect", "model", "--text"], tmp_path)
+    check.equal(check_fail.returncode, 2, msg="check --text preserves exit 2 on failed boundary expectation.")
+    check.is_in("CHECK STATUS: FAIL", check_fail.stdout, msg="check --text reports FAIL status.")
+    check.is_in("expected_producer_unavailable", check_fail.stdout, msg="check --text prints failure witness.")
+
+    # gate --json and --text preserve 0/2/4 verdict exits.
+    for case, expected_code in (("faithful", 0), ("mutated", 2), ("incomplete", 4)):
+        for flag in ("--json", "--text"):
+            res = cli(["gate", recording, "--run", runs_by_case[case], flag], tmp_path)
+            check.equal(res.returncode, expected_code, msg=f"gate {case} {flag} exits {expected_code}.")
+
+    # JSON-only commands still reject --text and --json cleanly.
+    for args in (["schema", "--text"], ["schema", "--json"], ["sql", recording, "SELECT 1", "--text"]):
+        usage_error(args, tmp_path)
 
 
 def test_usage_error_is_json_even_where_the_command_prints_text(demo, tmp_path):

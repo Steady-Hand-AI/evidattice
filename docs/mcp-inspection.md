@@ -30,7 +30,7 @@ For a host that reads `mcpServers`, replace `command` with the absolute path pri
 
 Start the inspector from your host. Call `gate` with `{}`. Parse the JSON in the returned text block and read `data.status`. Expect `pass` for the default latest (`faithful`) run in `evidattice-demo.sqlite`.
 
-The inspector refuses directories and schema 7 recordings at startup (exit 3). It serves metadata by default. Append `--allow-content` to `args` only to enable explicit `read_payload` calls.
+The inspector refuses directories, symlinks and non-schema-6 files at startup (exit 3). It serves metadata by default. Append `--allow-content` to `args` only to enable explicit `read_payload` calls.
 
 ## Record a server with the proxy
 
@@ -50,14 +50,14 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 
 - Keep the trailing `/` to store launches in `recordings/evidattice.sqlite`, appending a new run on each host start.
 - Reusing a verified Evidattice file appends to it; non-Evidattice files or symlinks are preserved untouched (exiting 1 with `--require-recording`, or forwarding without capture otherwise).
-- The proxy records MCP metadata by default. Add `--capture content` to retain arguments and results. Run `evidattice check FILE --expect mcp` to check a proxy recording. It lacks the boundaries required for a passing `gate`.
+- The proxy retains tool arguments and results by default (`--capture content`; add `--capture metadata` to omit bodies). Run `evidattice gate FILE` to evaluate a proxy recording under the inferred MCP-only profile, or `evidattice check FILE --expect mcp` for boundary integrity.
 - The proxy needs POSIX pipes. Its recordings hold operations, displayed by `evidattice turns FILE --text`. See [proxy behavior and troubleshooting](proxy.md) for more.
 
 ## Serve a recording
 
 - Launch it from the client; stdout is protocol only, startup errors go to stderr.
 - The operator chooses the file at startup. No tool can select another file, run SQL, write, snapshot or record.
-- Both closed rollback-journal and live WAL schema 6 recordings are accepted read-only. If the recording receives new appended runs on the same file, subsequent calls see them immediately. Symlinks, directories, non-SQLite files, unsupported SQLite formats and schema 7 recordings are refused.
+- Both closed rollback-journal and live WAL schema 6 recordings are accepted read-only. If the recording receives new appended runs on the same file, subsequent calls see them immediately. Symlinks, directories, non-SQLite files, unsupported SQLite formats and incompatible schema versions are refused.
 - Each call checks that the file still has the same filesystem identity (device and inode) and fails with `recording_changed` if the file was replaced.
 - Use `evidattice snapshot SOURCE COPY` (or `inspect.snapshot(source, new_output, timeout=10.0)`) when you want a standalone frozen copy; never delete WAL or SHM files by hand.
 - An unfinished run is served as is; its `close_state` still says the run was open.
@@ -77,13 +77,13 @@ Use this separate entry to capture a server’s MCP traffic. Set `command` to th
 - Every tool also takes `timeout=10.0` (at most 30 s) and `max_output_bytes=65536` (1,024 to 1,048,576).
 - A result is one text block holding the reader's JSON object. There is no structured copy. Check `has_more`, `unknowns` and `cutoffs` before treating a page as complete.
 - All tools are annotated read-only.
-- The `mfr://schema/inspection` resource and `evidattice schema` omit `diagnose` (served as `summarize_problems`) and the `last` option of `find_turns`. Use MCP `tools/list` for available tool arguments and `evidattice COMMAND --help` for CLI options.
+- The `mfr://schema/inspection` resource and `evidattice schema` describe all 11 installed readers (including `diagnose`/`summarize_problems`, `find_turns` `last`, `snapshot` `overwrite` and optional `run_id` defaults), limits, exit codes and auto-profile gate metadata. Use MCP `tools/list` for available tool schemas and `evidattice COMMAND --help` for CLI options.
 
 ## Investigate over MCP
 
 Each argument names the tool that supplies its identifier. Leave out `run_id` to inspect the latest recorded run; pass a `run_id` from `list_runs` to inspect an earlier run.
 
-1. `gate` gives the verdict in `data.status`. With no arguments it requires model, host and MCP evidence and at least one submitted tool answer. A custom `expect` must include `model` and `host`. A custom `min_activity` needs a positive minimum for at least one activity besides `turns`. See `data.expectations` for the policy applied.
+1. `gate` gives the verdict in `data.status`. With no arguments it infers the boundary profile and minimum activity from the recording's producers (host+model: at least one submitted tool answer; MCP-only proxy: at least one tool call; host-only `BehaviorRecorder`/pytest: at least one turn). A custom `expect` accepts `model+host[+mcp]`, `mcp` or `host`, and a custom `min_activity` needs a positive minimum (beyond `turns` when `model` is expected). See `data.expectations` for the policy applied.
 2. `find_turns` shows `flags` and `turn.turn_id`. Use `filters` to narrow the list, for example `{"text_mismatch": true}`. `last: true` returns the newest turn.
 3. `explain_turn` takes `turn_id` and returns `data.calls[].model_call_id` and `data.calls[].request_event_ids`. Call it again with `model_call_id` for details.
 4. `trace_back` takes `request_event_id` and returns the events, artifacts and links behind one model request.
@@ -98,7 +98,7 @@ Without `--allow-content` there is no `read_payload` and other tools return no b
 ## Errors
 
 - Tool errors (bad arguments, unknown ID, no recorded runs, expired cursor, content not enabled) are ordinary MCP tool errors; fix the call and continue the session. An argument error names the missing argument or lists the accepted ones, without echoing caller input.
-- Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a symbolic link, a file that is not SQLite, an unsupported SQLite format, or an incompatible recording profile. For a behavior recording, choose a legacy schema-6 file instead.
+- Startup refusals exit 3 with one line on stderr. Common causes are a missing file, a directory, a symbolic link, a file that is not SQLite, an unsupported SQLite format, or an incompatible recording schema.
 - Without the MCP SDK the command exits 1 and names the extra to install.
 
 The [example client](examples.md) `examples/inspect_recording.py` launches the server and expects the two model calls and raw text mismatch from `tool_roundtrip.py`. It does not call `gate`.

@@ -176,23 +176,23 @@ The proxy normally returns the child’s exit status. See `evidattice proxy --he
 
 ## Check evidence in a test
 
-Set `path` to a closed schema-6 recording before using this fragment.
+Set `path` to a closed schema-6 recording (or omit it to use `"evidattice.sqlite"`).
 
 ```python
 from evidattice.testing import EvidenceReadError, assert_evidence
 
-assert_evidence(path, run=None, expect=("model", "host", "mcp"), min_activity=None, allow_local_tools=False)
+assert_evidence(path="evidattice.sqlite", run=None, expect=None, min_activity=None, allow_local_tools=False)
 ```
 
 - PASS returns the gate result. FAIL or UNKNOWN raises `AssertionError` with the gate text.
 - A read, configuration or timeout error raises `EvidenceReadError`. Its `.reason` is the reader's reason.
-- `min_activity=None` means `{"answer_occurrences": 1}`. `allow_local_tools=True` is `--answers mcp`.
+- When `expect` and `min_activity` are `None`, `gate` infers the profile from the recording's producers (`model+host[+mcp]`: `{"answer_occurrences": 1}`; `mcp`-only: `{"tool_calls": 1}`; `host`-only: `{"turns": 1}`). `allow_local_tools=True` is `--answers mcp`.
 - Keep a separate assertion on your application's result. Faithful capture can record a wrong answer. [Regression example](../examples/regression/)
 
 ## Glossary
 
 - **Boundary** — a recording point (`model`, `host` or `mcp`) selected by `--expect`.
-- **Producer** — a boundary’s recorder. `gate` requires model and host producers.
+- **Producer** — a boundary’s recorder. `gate` infers expected boundaries from the recorded producers unless `--expect` is supplied.
 - **Binding** — a tool-result message linked to the selected call and result.
 - **Occurrence** — one appearance of a bound answer in a model request. Replays count again.
 - **Portable** — readable without accompanying WAL or SHM files.

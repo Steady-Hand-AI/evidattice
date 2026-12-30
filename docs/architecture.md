@@ -82,7 +82,7 @@ Python modules are under `src/evidattice/`.
 - Every reader call is one bounded, read-only transaction with one deadline.
 - Missing, cut-off or timed-out evidence is reported as unknown or as an error, never as success.
 - The gate evaluates its whole run in one transaction; page and sample limits affect display only.
-- Snapshot builds in a private staging directory and publishes the verified file once, without overwriting.
+- Snapshot builds in a private staging directory and publishes the verified file once (without overwriting by default, or replacing an existing closed schema 6 file atomically with `--overwrite`).
 - Recorded content is untrusted data.
 
 **Proxy**

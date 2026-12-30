@@ -12,12 +12,11 @@ from evidattice.easy import AgentRecorder
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True, help='New recording path (parent must exist)')
+    parser.add_argument('--output', type=Path, required=True, help='Recording path (parent must exist)')
     parser.add_argument('--disabled', action='store_true', help='Run the same host without a recording')
     args = parser.parse_args()
     messages = [{'role': 'user', 'content': 'Echo alpha'}]
-    with AgentRecorder(None if args.disabled else args.output, capture='content',
-                       all_model_calls_recorded=True) as recorder:
+    with AgentRecorder(None if args.disabled else args.output) as recorder:
         conversation = recorder.conversation('example')
         with conversation.turn('Echo alpha'):
             with conversation.model_call({'messages': messages}) as call:

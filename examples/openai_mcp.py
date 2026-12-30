@@ -75,8 +75,7 @@ async def run_host(recorder, provider, native_mcp, *, transform=None, join_undec
                 selected_choice = first.choices[0]
                 selected = selected_choice.message.tool_calls[0]
                 arguments = json.loads(selected.function.arguments)
-                choice = call.choice(selected.function.name, arguments,
-                                     choice_index=selected_choice.index, tool_index=0)
+                choice = call.choice(selected)
                 with choice.run() as attempt:
                     result = await tools.call_tool(selected.function.name, arguments)
             # Finish the MCP task group before invoking application formatting callbacks.
@@ -100,7 +99,7 @@ async def run_example(output, *, case="single", transform=None, peers=None):
     peers = ExamplePeers(case) if peers is None else peers
     if case == "prepared" and transform is None:
         transform = prepare_answer
-    recorder = AgentRecorder(output, capture="content", all_model_calls_recorded=True).start()
+    recorder = AgentRecorder(output).start()
     try:
         async with local_clients(peers) as (provider, native):
             answer = await run_host(recorder, provider, native, transform=transform,
@@ -135,7 +134,7 @@ def assert_application(observed, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="New recording file; its parent must exist")
+    parser.add_argument("--output", type=Path, required=True, help="Recording file path; its parent must exist")
     parser.add_argument("--case", choices=CASES, default="single")
     args = parser.parse_args()
     peers = ExamplePeers(args.case)
