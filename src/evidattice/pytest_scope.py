@@ -159,8 +159,10 @@ class _ControllerRecorder:
                 continue
             for entry in value:
                 if isinstance(entry, dict):
-                    payload = entry.get("payload", MISSING) if entry.get("has_payload") else MISSING
-                    self._recorder.observe(entry.get("kind"), scope=scope, payload=payload, facts=entry.get("facts"))
+                    kind = entry.get("kind")
+                    if kind == "host.operation" or kind == "host.measurement" or kind == "host.check":
+                        payload = entry.get("payload", MISSING) if entry.get("has_payload") else MISSING
+                        self._recorder.observe(kind, scope=scope, payload=payload, facts=entry.get("facts"))
 
     def _record_phase(self, attempt: _Attempt, report: pytest.TestReport) -> None:
         outcome = report.outcome

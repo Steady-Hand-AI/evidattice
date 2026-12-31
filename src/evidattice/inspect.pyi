@@ -242,17 +242,58 @@ class _Snapshot(TypedDict):
     verified: Literal[True]
     source_run_states: list[_RunState]
 
+class _OperationSchema(TypedDict):
+    python: str
+    cli: str
+    required: list[str]
+    optional_defaults: _Record
+    designation: str
+
+class _CheckStatuses(TypedDict):
+    values: list[_Verdict | Literal["not_applicable"]]
+    reserved: list[str]
+    exits: dict[str, int]
+
+class _GateProfile(TypedDict):
+    boundaries: list[_Boundary]
+    min_activity: _MinimumActivity
+
+class _GateModelHostProfile(_GateProfile):
+    boundaries_without_mcp: list[_Boundary]
+    min_activity_without_decisions: _MinimumActivity
+
+class _GateDefaultProfiles(TypedDict):
+    model_and_host: _GateModelHostProfile
+    mcp_only: _GateProfile
+    host_only: _GateProfile
+
+class _GateStatuses(TypedDict):
+    values: list[_Verdict]
+    exits: dict[str, int]
+    auto_profile: Literal[True]
+    default_profiles: _GateDefaultProfiles
+    activity_counts: list[Literal[
+        "turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences"
+    ]]
+
+class _ContentPolicy(TypedDict):
+    default: Literal["metadata"]
+    explicit_content: list[str]
+    no_content_disables: list[str]
+    conditions_max_bytes: int
+    untrusted_content: Literal[True]
+
 class _Schema(TypedDict):
     api_format: Literal["mfr.inspect/1"]
     database_schema_version: int
     package_version: str
-    operations: dict[str, _Record]
+    operations: dict[str, _OperationSchema]
     limits: _Record
     errors: dict[str, int]
-    check_statuses: _Record
-    gate_statuses: _Record
+    check_statuses: _CheckStatuses
+    gate_statuses: _GateStatuses
     expect_boundaries: list[_Boundary]
-    content_policy: _Record
+    content_policy: _ContentPolicy
 
 def runs(
     path: _Path, *, limit: int = 50, cursor: str | None = None,

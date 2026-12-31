@@ -100,11 +100,23 @@ def test_real_read_and_configuration_errors_keep_gate_reason(tmp_path, options, 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_directory_does_not_select_an_existing_recording(tmp_path):
-    path, _, _ = record(tmp_path)
-    assert assert_evidence(path)["data"]["status"] == "pass"
-    with pytest.raises(EvidenceReadError):
-        assert_evidence(tmp_path)
+def test_directory_selects_newest_recording_and_empty_directory_fails(tmp_path):
+    import os
+
+    path, run_id, _ = record(tmp_path)
+    direct = assert_evidence(path)
+    by_dir = assert_evidence(tmp_path)
+    by_slash = assert_evidence(str(tmp_path) + os.sep)
+    assert direct["data"]["status"] == "pass"
+    assert by_dir == direct
+    assert by_slash == direct
+    assert by_dir["scope"]["run_id"] == run_id
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(EvidenceReadError) as caught:
+        assert_evidence(empty)
+    assert caught.value.reason == "no_recordings"
 
 
 @pytest.mark.parametrize(("code", "reason"), [
@@ -285,3 +297,174 @@ def test_assert_evidence_zero_tool_qa_dropped_decision_and_open_wal(tmp_path):
         assert 'close="open"' in str(caught.value)
     finally:
         rec_open.close()
+
+
+def test_recorder_bound_assert_evidence_multi_run_and_disabled(tmp_path, monkeypatch):
+    from evidattice import AgentRecorder, BehaviorRecorder, Recorder
+
+    monkeypatch.chdir(tmp_path)
+    shared = tmp_path / "evidattice.sqlite"
+
+    # Run 1: passing run appended into default evidattice.sqlite.
+    with AgentRecorder(shared) as rec1:
+        assert isinstance(rec1.run_id, str) and rec1.run_id
+        conv = rec1.conversation("run1")
+        with conv.turn("hello"):
+            with conv.model_call({"messages": [{"role": "user", "content": "hello"}]}) as call:
+                call.done({"content": "world"})
+    run1_id = rec1.run_id
+    assert isinstance(run1_id, str) and run1_id
+
+    # Run 2: failing run (dropped tool decision) appended to the same file.
+    with AgentRecorder(shared) as rec2:
+        conv2 = rec2.conversation("run2")
+        with conv2.turn("drop"):
+            with conv2.model_call({"messages": [{"role": "user", "content": "go"}]}) as call2:
+                call2.done({"content": "call"})
+                call2.choice("unanswered", {})
+    run2_id = rec2.run_id
+    assert isinstance(run2_id, str) and run2_id != run1_id
+
+    # Run 3 / 4 / 5: disabled (enabled=False, path=None) and never-started recorders.
+    with AgentRecorder(shared, enabled=False) as rec3:
+        assert rec3.run_id is None
+    assert rec3.run_id is None
+
+    with AgentRecorder(None) as rec4:
+        assert rec4.run_id is None
+    assert rec4.run_id is None
+
+    rec5 = AgentRecorder(shared)
+    assert rec5.run_id is None
+
+    # Verify in both orders: rec1->PASS, rec2->FAIL, rec3/4/5->recording_disabled.
+    for order in (("forward", (rec1, rec2, rec3, rec4, rec5)),
+                  ("reverse", (rec5, rec4, rec3, rec2, rec1))):
+        _, recorders = order
+        for rec in recorders:
+            if rec is rec1:
+                passed = assert_evidence(rec)
+                assert passed["data"]["status"] == "pass"
+                assert passed["scope"]["run_id"] == run1_id
+            elif rec is rec2:
+                with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+                    assert_evidence(rec)
+            else:
+                with pytest.raises(EvidenceReadError) as caught:
+                    assert_evidence(rec)
+                assert caught.value.reason == "recording_disabled"
+
+    # Matching explicit run= succeeds; conflicting explicit run= raises ValueError.
+    assert assert_evidence(rec1, run=run1_id)["scope"]["run_id"] == run1_id
+    for bad_run in (run2_id, "r_other", 7):
+        with pytest.raises(ValueError):
+            assert_evidence(rec1, run=bad_run)
+
+    # Core Recorder and BehaviorRecorder instances bind to (rec.path, rec.run_id).
+    beh_path = tmp_path / "beh.sqlite"
+    with BehaviorRecorder(beh_path) as beh_ok:
+        with beh_ok.scenario("ok") as sc:
+            sc.check("healthy", "pass")
+    with BehaviorRecorder(beh_path) as beh_fail:
+        with beh_fail.scenario("bad") as sc:
+            sc.check("healthy", "fail")
+    assert beh_ok.run_id != beh_fail.run_id
+    assert assert_evidence(beh_ok)["scope"]["run_id"] == beh_ok.run_id
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(beh_fail)
+    with pytest.raises(ValueError):
+        assert_evidence(beh_ok, run=beh_fail.run_id)
+
+    core_path = tmp_path / "core.sqlite"
+    core_rec = Recorder(core_path, capture="content",
+                        coverage={"producers": {"model": None, "host": "h", "mcp": None}})
+    with core_rec.turn("ok") as t:
+        assert core_rec.observe("host.check", scope=t.scope, facts={"name": "c", "state": "pass"}).status == "accepted"
+    assert core_rec.close().portable
+    assert assert_evidence(core_rec)["scope"]["run_id"] == core_rec.run_id
+    with pytest.raises(ValueError):
+        assert_evidence(core_rec, run="r_wrong")
+
+
+def test_run_bound_assert_and_directory_resolution_interaction(tmp_path):
+    import os
+    from evidattice import AgentRecorder, Recorder, demo
+
+    rec_dir = tmp_path / "recordings"
+    dir_arg = str(rec_dir) + os.sep
+
+    core_rec = Recorder(dir_arg, capture="content",
+                        coverage={"producers": {"model": None, "host": "core.host", "mcp": None}})
+    assert core_rec.path == (rec_dir / "evidattice.sqlite").resolve()
+    with core_rec.turn("core-turn") as t:
+        assert core_rec.observe("host.check", scope=t.scope, facts={"name": "ok", "state": "pass"}).status == "accepted"
+    assert core_rec.close().portable
+
+    with AgentRecorder(dir_arg) as agent_rec:
+        conv = agent_rec.conversation("qa")
+        with conv.turn("hello"):
+            with conv.model_call({"messages": [{"role": "user", "content": "hello"}]}) as call:
+                call.done({"content": "hi"})
+    assert agent_rec.path == rec_dir / "evidattice.sqlite"
+
+    # Both directory paths and run-bound recorders work cleanly.
+    assert assert_evidence(core_rec)["scope"]["run_id"] == core_rec.run_id
+    assert assert_evidence(agent_rec)["scope"]["run_id"] == agent_rec.run_id
+    assert assert_evidence(dir_arg)["scope"]["run_id"] == agent_rec.run_id
+    assert inspect.gate(dir_arg)["data"]["status"] == "pass"
+    assert len(inspect.runs(dir_arg)["data"]["items"]) == 2
+    assert inspect.check(dir_arg)["ok"]
+    assert inspect.find_turns(dir_arg)["ok"]
+    assert inspect.explain(dir_arg)["ok"]
+    assert inspect.diagnose(dir_arg)["ok"]
+    assert inspect.query(dir_arg, "SELECT count(*) FROM runs")["data"]["rows"] == [[2]]
+
+    snap_out = tmp_path / "snap.sqlite"
+    assert inspect.snapshot(dir_arg, snap_out)["ok"]
+    assert not inspect.snapshot(dir_arg, rec_dir)["ok"]
+
+    # Adding a newer failing DB in rec_dir switches directory selection, while assert_evidence(agent_rec) stays pinned.
+    newer_fail = rec_dir / "z_newer_fail.sqlite"
+    with AgentRecorder(newer_fail) as bad_rec:
+        pass
+    os.utime(rec_dir / "evidattice.sqlite", (100, 100))
+    os.utime(newer_fail, (500, 500))
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(dir_arg)
+    assert assert_evidence(agent_rec)["scope"]["run_id"] == agent_rec.run_id
+    assert assert_evidence(core_rec)["scope"]["run_id"] == core_rec.run_id
+    assert bad_rec.run_id is not None
+
+    # demo --output accepts both nonexistent trailing-slash and existing directories.
+    demo_new = tmp_path / "demo_new"
+    assert demo.main(["--output", str(demo_new) + os.sep]) == 0
+    assert (demo_new / "evidattice-demo.sqlite").is_file()
+    assert assert_evidence(demo_new)["data"]["status"] == "pass"
+    demo_existing = tmp_path / "demo_existing"
+    demo_existing.mkdir()
+    assert demo.main(["--output", str(demo_existing)]) == 0
+    assert (demo_existing / "evidattice-demo.sqlite").is_file()
+    assert assert_evidence(demo_existing)["data"]["status"] == "pass"
+
+
+def test_assert_evidence_preserves_path_parameter_name_and_keyword_calls(tmp_path):
+    import inspect as py_inspect
+    from evidattice import AgentRecorder
+
+    sig = py_inspect.signature(assert_evidence)
+    assert "path" in sig.parameters
+    assert sig.parameters["path"].default == "evidattice.sqlite"
+
+    recording = tmp_path / "kw.sqlite"
+    with AgentRecorder(recording) as rec:
+        conv = rec.conversation("kw")
+        with conv.turn("hello"):
+            with conv.model_call({"messages": [{"role": "user", "content": "hello"}]}) as call:
+                call.done({"content": "world"})
+
+    by_path_kw = assert_evidence(path=recording)
+    by_rec_kw = assert_evidence(path=rec)
+    by_rec_pos = assert_evidence(rec)
+    assert by_path_kw["data"]["status"] == "pass"
+    assert by_rec_kw["scope"]["run_id"] == rec.run_id
+    assert by_rec_pos["scope"]["run_id"] == rec.run_id

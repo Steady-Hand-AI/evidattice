@@ -598,3 +598,37 @@ def test_foreign_targets_refused_byte_identically_in_both_orders(tmp_path):
     with closing(sqlite3.connect(db_b.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT count(*) FROM runs').fetchone() == (1,)
     assert_refused()
+
+
+def test_recorder_exposes_path_run_id_and_resolves_directories(tmp_path):
+    import os
+
+    dir_path = tmp_path / 'recordings'
+    rec1 = Recorder(str(dir_path) + os.sep, capture='content', coverage=COVERAGE)
+    expected = (dir_path / 'evidattice.sqlite').absolute()
+    assert rec1.path == expected
+    assert isinstance(rec1.run_id, str) and rec1.run_id == rec1.capture_scope().run_id
+    assert dir_path.is_dir() and dir_path.stat().st_mode & 0o777 == 0o700
+    assert rec1.close().portable
+    # Post-close run_id remains accessible and unchanged.
+    assert rec1.run_id == rec1.capture_scope().run_id
+
+    # Existing directory without trailing separator appends into <dir>/evidattice.sqlite.
+    rec2 = Recorder(dir_path, capture='content', coverage=COVERAGE)
+    assert rec2.path == expected
+    assert rec2.run_id != rec1.run_id
+    assert rec2.close().portable
+    assert list(dir_path.iterdir()) == [dir_path / 'evidattice.sqlite']
+    with closing(sqlite3.connect(expected.as_uri() + '?mode=ro', uri=True)) as db:
+        assert {r[0] for r in db.execute('SELECT run_id FROM runs').fetchall()} == {rec1.run_id, rec2.run_id}
+
+    # Symlink directory and missing ancestor leaf are refused cleanly.
+    link_dir = tmp_path / 'link_dir'
+    link_dir.symlink_to(dir_path)
+    for bad in (link_dir, str(link_dir) + os.sep):
+        with pytest.raises(FileExistsError):
+            Recorder(bad, capture='content', coverage=COVERAGE)
+    missing_leaf = tmp_path / 'missing_parent' / 'leaf'
+    with pytest.raises(FileNotFoundError):
+        Recorder(str(missing_leaf) + os.sep, capture='content', coverage=COVERAGE)
+    assert not (tmp_path / 'missing_parent').exists()

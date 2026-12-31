@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import time
 
@@ -93,6 +94,50 @@ def validate_path(path):
             return candidate.resolve(strict=False)
     except (OSError, RuntimeError, UnicodeEncodeError):
         invalid("invalid_path", "The recording path cannot be resolved.")
+
+
+def select_recording(path):
+    """Choose the newest direct regular .sqlite recording from a directory, or return None."""
+    try:
+        raw = os.fspath(path)
+        if type(raw) is not str:
+            return None
+        candidate = Path(raw)
+        if not candidate.is_dir():
+            return None
+    except (OSError, TypeError, ValueError):
+        # Explicit-file validation and error envelopes stay with the reader.
+        return None
+    directory = validate_path(path)
+    ranked = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".sqlite"):
+                    continue
+                try:
+                    db = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(db.st_mode):
+                    continue
+                modified = db.st_mtime_ns
+                try:
+                    wal = os.lstat(entry.path + "-wal")
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISREG(wal.st_mode):
+                        modified = max(modified, wal.st_mtime_ns)
+                ranked.append((modified, entry.name))
+    except OSError as error:
+        raise InspectionError("recording_unreadable", "directory_unreadable",
+                              "The recording directory could not be read.") from error
+    if not ranked:
+        raise InspectionError("recording_unreadable", "no_recordings",
+                              "The directory has no direct regular .sqlite recordings.")
+    _, name = max(ranked)
+    return directory / name
 
 
 def json_value(text):
@@ -407,6 +452,9 @@ def run_read(operation, path, scope, work, *, max_output_bytes,
             validate()
         if content and no_content:
             raise InspectionError("content_disabled", "no_content", "Explicit content access is disabled by this output policy.")
+        selected = select_recording(resolved)
+        if selected is not None:
+            resolved = selected
         ctx = Context(operation, dict(scope), max_output_bytes, no_content, timeout)
         ctx.path = resolved
         open_read(ctx, resolved)
@@ -437,8 +485,8 @@ def run_read(operation, path, scope, work, *, max_output_bytes,
     if result["ok"]:
         emit(_logger, logging.DEBUG, "inspection_completed operation=%s", operation)
     else:
-        error = result["error"]
-        level = logging.WARNING if error["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
+        failure = result["error"]
+        level = logging.WARNING if failure["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
         emit(_logger, level, "inspection_failed operation=%s code=%s reason=%s",
-             operation, error["code"], error["reason"])
+             operation, failure["code"], failure["reason"])
     return result

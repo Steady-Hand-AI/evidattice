@@ -23,13 +23,15 @@ _OVERWRITE_DELETE_ORDER = (
 )
 
 
-def resolve_recording_path(destination):
-    """Resolve an existing directory or trailing-separator leaf to <dir>/evidattice.sqlite.
+def resolve_recording_path(destination, default_name="evidattice.sqlite"):
+    """Resolve an existing directory or trailing-separator leaf to <dir>/<default_name>.
 
     Explicit file paths are returned unchanged, preserving caller type and value.
     """
     try:
         raw = os.fspath(destination)
+        if type(raw) is not str:
+            raise TypeError("path must be a string path")
         path = Path(raw).absolute()
     except (TypeError, ValueError) as error:
         raise ValueError("path must name a new local recording") from error
@@ -38,7 +40,7 @@ def resolve_recording_path(destination):
         if path.is_symlink():
             raise FileExistsError("The recording destination cannot be a symbolic link")
         path.mkdir(mode=0o700, exist_ok=True)
-        return path / "evidattice.sqlite"
+        return path / default_name
     return destination
 
 

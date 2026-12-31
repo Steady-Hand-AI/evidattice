@@ -1272,3 +1272,38 @@ def test_sync_anyllm_omits_transport_options_without_openai_module(tmp_path, mon
     template = json.loads(artifacts[manifest['template_ref']]['body_text'])
     assert template['model'] == 'ollama:qwen' and template['temperature'] == 0
     assert 'timeout' not in template and 'session_label' not in template
+
+
+def test_agent_recorder_run_id_lifecycle(tmp_path):
+    path = tmp_path / 'lifecycle.sqlite'
+    rec = AgentRecorder(path)
+    assert rec.run_id is None
+    with rec:
+        first_id = rec.run_id
+        assert isinstance(first_id, str) and first_id == rec._recorder.run_id
+    # Preserved after close()/__exit__().
+    assert rec.run_id == first_id
+
+    # Replaced on a new start(), preserved after close(), cleared on start(None).
+    rec.start()
+    second_id = rec.run_id
+    assert isinstance(second_id, str) and second_id != first_id
+    rec.close()
+    assert rec.run_id == second_id
+
+    rec.start(None)
+    assert rec.run_id is None and rec.path is None
+    rec.close()
+    assert rec.run_id is None
+
+    disabled = AgentRecorder(path, enabled=False)
+    assert disabled.run_id is None
+    with disabled:
+        assert disabled.run_id is None
+    assert disabled.run_id is None
+
+    null_rec = AgentRecorder(None)
+    assert null_rec.run_id is None
+    with null_rec:
+        assert null_rec.run_id is None
+    assert null_rec.run_id is None

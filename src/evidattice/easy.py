@@ -356,6 +356,11 @@ class AgentRecorder:
         self._notes = {}
 
     @property
+    def run_id(self):
+        """Return the active or most recently closed run ID, or ``None`` if disabled or unstarted."""
+        return None if self._recorder is None else self._recorder.run_id
+
+    @property
     def diagnostics(self):
         """Return local integration notes with their reason, hint, and count."""
         return tuple(dict(reason=reason, **entry) for reason, entry in self._notes.items())

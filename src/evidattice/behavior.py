@@ -49,7 +49,7 @@ class BehaviorRecorder:
             coverage={"producers": {"model": None, "host": "evidattice.behavior", "mcp": None}},
             environment=environment, mode=mode,
         )
-        self._path = self._recorder._path
+        self._path = self._recorder.path
         self._pid = os.getpid()
         self._lock = Lock()
         self._active_scenarios = 0
@@ -65,7 +65,7 @@ class BehaviorRecorder:
 
     @property
     def run_id(self) -> str:
-        return self._recorder._run_id
+        return self._recorder.run_id
 
     def health(self) -> Health:
         self._require_owner()

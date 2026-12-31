@@ -1,15 +1,12 @@
 """Installed JSON command line for the shared, read-only inspection functions."""
 import argparse
 import json
-import os
-from pathlib import Path
-import stat
 import sys
 
 from . import __version__
 from . import inspect
 from ._inspect_common import (DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, RECORDING_ERROR_CODES,
-                              InspectionError, encode, error_envelope,
+                              InspectionError, encode, error_envelope, select_recording,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
 from ._inspect_text import render
@@ -374,43 +371,7 @@ def _scoped(args, run_id):
 
 def _select_recording(database):
     """Choose one direct regular database from a CLI directory argument."""
-    candidate = Path(database)
-    try:
-        if not candidate.is_dir():
-            return None
-    except (OSError, ValueError):
-        # Explicit-file validation and error envelopes stay with the reader.
-        return None
-    directory = validate_path(database)
-    ranked = []
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".sqlite"):
-                    continue
-                try:
-                    db = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(db.st_mode):
-                    continue
-                modified = db.st_mtime_ns
-                try:
-                    wal = os.lstat(entry.path + "-wal")
-                except FileNotFoundError:
-                    pass
-                else:
-                    if stat.S_ISREG(wal.st_mode):
-                        modified = max(modified, wal.st_mtime_ns)
-                ranked.append((modified, entry.name))
-    except OSError as error:
-        raise InspectionError("recording_unreadable", "directory_unreadable",
-                              "The recording directory could not be read.") from error
-    if not ranked:
-        raise InspectionError("recording_unreadable", "no_recordings",
-                              "The directory has no direct regular .sqlite recordings.")
-    _, name = max(ranked)
-    return directory / name
+    return select_recording(database)
 
 
 def _dispatch(args):
@@ -468,9 +429,9 @@ def _call_numbers(args, result):
             raise
         return None
     if not overview["ok"]:
-        error = overview["error"]
-        if error["code"] == "incompatible_schema":
-            raise InspectionError(error["code"], error["reason"], error["message"])
+        failure = overview["error"]
+        if failure["code"] == "incompatible_schema":
+            raise InspectionError(failure["code"], failure["reason"], failure["message"])
         return None
     return {call["model_call_id"]: index for index, call in enumerate(overview["data"]["calls"], 1)}
 

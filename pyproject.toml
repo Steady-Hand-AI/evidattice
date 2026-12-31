@@ -40,4 +40,24 @@ evidattice = ["py.typed", "*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[[tool.mypy.overrides]]
+module = [
+    "any_llm",
+    "any_llm.*",
+    "anyio",
+    "anyio.*",
+    "httpx",
+    "httpx.*",
+    "httpx2",
+    "httpx2.*",
+    "mcp",
+    "mcp.*",
+    "mcp_types",
+    "mcp_types.*",
+    "openai",
+    "openai.*",
+]
+ignore_missing_imports = true
 

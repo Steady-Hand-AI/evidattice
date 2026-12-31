@@ -10,8 +10,8 @@ import sqlite3
 import time
 
 from ._inspect_common import (RECORDING_ERROR_CODES, Context, InspectionError, error_envelope, finish_envelope,
-                              open_read, storage_error, validate_bool, validate_path, validate_timeout,
-                              verify_schema)
+                              open_read, select_recording, storage_error, validate_bool, validate_path,
+                              validate_timeout, verify_schema)
 from ._logging import emit
 from ._storage import _is_canonical_v6
 
@@ -242,6 +242,9 @@ def snapshot(path, output, *, timeout=10.0, overwrite=False):
         timeout = validate_timeout(timeout)
         validate_bool(overwrite, "overwrite")
         source, destination = validate_path(path), validate_path(output)
+        selected = select_recording(source)
+        if selected is not None:
+            source = selected
         if source == destination or (
             os.path.exists(source) and os.path.exists(destination) and os.path.samefile(source, destination)
         ):
@@ -312,7 +315,7 @@ def snapshot(path, output, *, timeout=10.0, overwrite=False):
         if result["ok"]:
             emit(_logger, logging.INFO, "snapshot_completed")
         else:
-            error = result["error"]
-            level = logging.WARNING if error["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
-            emit(_logger, level, "snapshot_failed code=%s reason=%s", error["code"], error["reason"])
+            failure = result["error"]
+            level = logging.WARNING if failure["code"] in (*RECORDING_ERROR_CODES, "query_timeout") else logging.DEBUG
+            emit(_logger, level, "snapshot_failed code=%s reason=%s", failure["code"], failure["reason"])
     return result

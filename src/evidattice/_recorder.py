@@ -27,7 +27,8 @@ from ._logging import emit
 from ._types import (
     Capacity, CaptureRejected, CaptureResult, CaptureScope, CloseResult, Health,
     RecorderError, Ticket, _CacheServedFacts, _CaptureMode, _CoverageInput,
-    _JSONObject, _JSONValue, _ModelResponseFacts, _ModelToolCallFacts,
+    _HostCheckFacts, _HostMeasurementFacts, _HostOperationFacts, _JSONObject,
+    _JSONValue, _ModelResponseFacts, _ModelToolCallFacts,
     _ObservationFactsInput, _OperationRetentionInput, _OptionalObservationFacts,
     _TerminalErrorInput,
 )
@@ -160,7 +161,7 @@ class _ScopeContext:
             return False
         try:
             if self.kind == "turn":
-                if self.receipt.status == "accepted":
+                if self.receipt is not None and self.receipt.status == "accepted":
                     outcome = "returned" if error_type is None else "error"
                     if error_type is not None and issubclass(error_type, asyncio.CancelledError):
                         outcome = "cancelled"
@@ -168,7 +169,8 @@ class _ScopeContext:
                 else:
                     self.exit_receipt = CaptureResult("rejected", "invalid_scope")
             else:
-                self.exit_receipt = CaptureResult("accepted", turn_id=self.scope.turn_id)
+                turn_id = None if self.scope is None else self.scope.turn_id
+                self.exit_receipt = CaptureResult("accepted", turn_id=turn_id)
         finally:
             try:
                 rec._scope.reset(self._token)
@@ -186,6 +188,12 @@ class Recorder:
     None for each boundary. Call close when recording is finished. Receipts
     report queue admission, and the close result reports file portability.
     """
+    _path: Path
+    _run_id: str
+    _condition: threading.Condition
+    _state: Literal["accepting", "stopped", "failed"]
+    _ticket_owner: object
+
     def __init__(self, path: str | os.PathLike[str], *, capture: _CaptureMode,
                  coverage: _CoverageInput, comparisons: bool = True,
                  environment: _JSONValue = None, limits: Mapping[str, int] | None = None,
@@ -197,7 +205,8 @@ class Recorder:
         self._coverage, self._environment, self._limits = constructor_config(
             capture, coverage, comparisons, environment, limits)
         try:
-            self._path = Path(path).absolute()
+            resolved = _storage.resolve_recording_path(path, default_name="evidattice.sqlite")
+            self._path = Path(resolved).absolute()
         except (TypeError, ValueError) as error:
             raise ValueError("path must name a new local recording") from error
         if not self._path.parent.is_dir():
@@ -248,6 +257,16 @@ class Recorder:
             raise RecorderError("Unable to initialize the recording; " + detail) from self._init_error
         emit(_logger, logging.INFO, "recorder_started run_id=%s capture=%s comparisons=%s",
              self._run_id, capture, comparisons)
+
+    @property
+    def path(self) -> Path:
+        """Return the resolved recording file path."""
+        return self._path
+
+    @property
+    def run_id(self) -> str:
+        """Return the unique run identifier created by this recorder."""
+        return self._run_id
 
     @staticmethod
     def _new_id(prefix):
@@ -337,7 +356,7 @@ class Recorder:
                 facts: _JSONObject | None = None) -> CaptureResult: ...
 
     @overload
-    def observe(self, kind: Literal["model.request", "model.response", "host.tool_result"], *,
+    def observe(self, kind: Literal["model.request", "host.tool_result"], *,
                 scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
                 facts: _OptionalObservationFacts) -> CaptureResult: ...
@@ -351,6 +370,26 @@ class Recorder:
     def observe(self, kind: Literal["model.response"], *, scope: CaptureScope,
                 payload: _JSONValue | _Missing = MISSING,
                 facts: _ModelResponseFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["model.response"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _OptionalObservationFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["host.operation"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _HostOperationFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["host.measurement"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _HostMeasurementFacts) -> CaptureResult: ...
+
+    @overload
+    def observe(self, kind: Literal["host.check"], *, scope: CaptureScope,
+                payload: _JSONValue | _Missing = MISSING,
+                facts: _HostCheckFacts) -> CaptureResult: ...
 
     @overload
     def observe(self, kind: Literal["cache.served"], *, scope: CaptureScope,

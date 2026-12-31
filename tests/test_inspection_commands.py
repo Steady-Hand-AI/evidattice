@@ -95,11 +95,62 @@ def test_directory_errors_do_not_fall_back_or_select_mcp_and_snapshot_output(com
     assert result.returncode == 3 and not json.loads(result.stdout)["ok"]
     assert str(invalid.resolve()) in result.stderr
     mcp = _installed(cwd, "mcp", folder)
-    assert mcp.returncode != 0 and not mcp.stdout
+    assert mcp.returncode == 3 and not mcp.stdout
     assert "Selected recording" not in mcp.stderr
     refused = _installed(cwd, "snapshot", path, folder)
     assert not json.loads(refused.stdout)["ok"] and refused.stderr == ""
     assert {p.name for p in folder.iterdir()} == {"usable.sqlite", "broken.sqlite"}
+
+
+def test_python_readers_and_demo_output_directory_parity(command_recording):
+    path, symbols, cwd = command_recording
+    folder = cwd / "py_recordings"
+    folder.mkdir()
+    older = folder / "older.sqlite"
+    newer = folder / "newer.sqlite"
+    shutil.copyfile(path, older)
+    shutil.copyfile(path, newer)
+    os.utime(older, (100, 100))
+    os.utime(newer, (200, 200))
+    (folder / "z_symlink.sqlite").symlink_to(path)
+    (folder / "sub.sqlite").mkdir()
+
+    with closing(sqlite3.connect(newer.as_uri() + "?mode=ro", uri=True)) as db:
+        artifact = db.execute("SELECT prompt_ref FROM turns WHERE turn_id=?", (symbols["T1"],)).fetchone()[0]
+
+    folder_slash = str(folder) + os.sep
+    assert inspect.runs(folder) == inspect.runs(newer)
+    assert inspect.runs(folder_slash) == inspect.runs(newer)
+    assert inspect.check(folder) == inspect.check(newer)
+    assert inspect.find_turns(folder) == inspect.find_turns(newer)
+    assert inspect.explain(folder, symbols["R"], symbols["T1"]) == inspect.explain(newer, symbols["R"], symbols["T1"])
+    assert inspect.diagnose(folder) == inspect.diagnose(newer)
+    assert inspect.payload(folder, symbols["R"], artifact) == inspect.payload(newer, symbols["R"], artifact)
+    assert inspect.slice(folder, symbols["R"], symbols["R0"]) == inspect.slice(newer, symbols["R"], symbols["R0"])
+    assert inspect.query(folder, "SELECT count(*) FROM events") == inspect.query(newer, "SELECT count(*) FROM events")
+    assert inspect.gate(folder) == inspect.gate(newer)
+
+    snap_copy = cwd / "py-dir-copy.sqlite"
+    snap = inspect.snapshot(folder, snap_copy)
+    assert snap["ok"] and snap["data"]["output_path"] == str(snap_copy.resolve())
+    assert not inspect.snapshot(newer, folder)["ok"]
+
+    empty = cwd / "empty_dir"
+    empty.mkdir()
+    empty_runs = inspect.runs(empty)
+    assert not empty_runs["ok"] and empty_runs["error"]["reason"] == "no_recordings"
+
+    # CLI demo --output supports nonexistent trailing-slash and existing directories.
+    cli = Path(sys.executable).with_name("evidattice")
+    demo_dir = cwd / "demo_out"
+    res = subprocess.run([str(cli), "demo", "--output", str(demo_dir) + os.sep],
+                         cwd=cwd, capture_output=True, text=True, timeout=20, check=True)
+    demo_db = demo_dir / "evidattice-demo.sqlite"
+    assert demo_db.is_file() and str(demo_db.resolve()) in res.stdout
+    assert inspect.gate(demo_dir)["data"]["status"] == "pass"
+
+    mcp = _installed(cwd, "mcp", str(demo_dir) + os.sep)
+    assert mcp.returncode == 3 and not mcp.stdout and "Selected recording" not in mcp.stderr
 
 
 def test_directory_and_readers_inspect_behavior_recording_directly(tmp_path):

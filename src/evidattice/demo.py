@@ -1,11 +1,13 @@
 """Generate four credential-free demo runs in one portable SQLite recording."""
 
 import argparse
+import os
 from pathlib import Path
 import shlex
 import sys
 
 from . import Recorder, __version__
+from ._storage import resolve_recording_path
 
 
 _COVERAGE = {
@@ -81,18 +83,29 @@ def _record(path, case, *, mode):
 
 def _resolve_target(parser, args):
     if args.output is not None:
-        raw = str(args.output)
-        if _has_control(raw):
-            parser.error("Choose an --output file path without control characters.")
+        raw = os.fspath(args.output)
+        if not raw or _has_control(raw):
+            parser.error("Choose an --output file or directory path without control characters.")
         try:
-            if args.output.exists() and args.output.is_dir():
-                parser.error("--output must name a file path, not a directory.")
-            parent = args.output.parent.resolve(strict=True)
-            if not parent.is_dir() or _has_control(str(parent)) or not args.output.name:
+            candidate = Path(raw)
+            separators = (os.sep,) if os.altsep is None else (os.sep, os.altsep)
+            is_dir_form = (not candidate.is_symlink() and candidate.is_dir()) or raw.endswith(separators)
+            if is_dir_form:
+                if candidate.is_symlink():
+                    raise FileExistsError("The recording destination cannot be a symbolic link")
+                ancestor = candidate.resolve(strict=True) if candidate.is_dir() else candidate.parent.resolve(strict=True)
+                if not ancestor.is_dir() or _has_control(str(ancestor)):
+                    parser.error("Choose an --output directory in an existing parent without control characters.")
+                resolved = resolve_recording_path(raw, default_name="evidattice-demo.sqlite")
+                return resolved.parent.resolve(strict=True) / resolved.name
+            parent = candidate.parent.resolve(strict=True)
+            if not parent.is_dir() or _has_control(str(parent)) or not candidate.name:
                 parser.error("The parent directory for --output must already exist without control characters.")
-            return parent / args.output.name
-        except (OSError, RuntimeError):
-            parser.error("Choose an --output file in an existing directory without control characters.")
+            return parent / candidate.name
+        except FileExistsError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            parser.error("Choose an --output file or directory in an existing parent without control characters.")
     if args.output_dir is not None:
         if _has_control(str(args.output_dir)):
             parser.error("Choose an existing output directory without control characters in its path.")
@@ -119,12 +132,16 @@ def main(argv=None, prog=None):
                "Example: evidattice demo --output-dir .",
     )
     destination = parser.add_mutually_exclusive_group()
-    destination.add_argument("--output", type=Path,
-                             help="Path for the single portable demo recording file.")
+    destination.add_argument("--output",
+                             help="File or directory path for the single portable demo recording.")
     destination.add_argument("--output-dir", type=Path,
                              help="Existing directory for evidattice-demo.sqlite.")
     args = parser.parse_args(argv)
-    target = _resolve_target(parser, args)
+    try:
+        target = _resolve_target(parser, args)
+    except FileExistsError as error:
+        sys.stderr.write(f"evidattice demo: could not write recording: {error}\n")
+        return 1
 
     record_order = ("mutated", "incomplete", "mixed", "faithful")
     run_ids = {}

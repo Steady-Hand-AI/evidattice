@@ -81,6 +81,16 @@ if TYPE_CHECKING:
     class _CacheServedFacts(TypedDict):
         owner: ReadOnly[str]
 
+    class _HostOperationFacts(TypedDict):
+        name: ReadOnly[str]
+
+    class _HostMeasurementFacts(TypedDict):
+        name: ReadOnly[str]
+
+    class _HostCheckFacts(TypedDict):
+        name: ReadOnly[str]
+        state: ReadOnly[str]
+
     # Give dict literals a context for the one fact allowed to contain
     # arbitrary provider objects. The recorder normalizes it before freezing.
     class _ModelResponseFacts(TypedDict, total=False):
@@ -91,7 +101,16 @@ if TYPE_CHECKING:
         state: ReadOnly[str]
         usage: ReadOnly[object]
 
-    _ObservationFactsInput: TypeAlias = _JSONObject | _OptionalObservationFacts
+    _ObservationFactsInput: TypeAlias = (
+        _JSONObject
+        | _OptionalObservationFacts
+        | _ModelToolCallFacts
+        | _ModelResponseFacts
+        | _HostOperationFacts
+        | _HostMeasurementFacts
+        | _HostCheckFacts
+        | _CacheServedFacts
+    )
 else:
     _CoverageInput: TypeAlias = _JSONObject
     _TerminalErrorInput: TypeAlias = _JSONObject
@@ -99,6 +118,9 @@ else:
     _OptionalObservationFacts: TypeAlias = _JSONObject
     _ModelToolCallFacts: TypeAlias = _JSONObject
     _ModelResponseFacts: TypeAlias = _JSONObject
+    _HostOperationFacts: TypeAlias = _JSONObject
+    _HostMeasurementFacts: TypeAlias = _JSONObject
+    _HostCheckFacts: TypeAlias = _JSONObject
     _CacheServedFacts: TypeAlias = _JSONObject
     _ObservationFactsInput: TypeAlias = _JSONObject
 

@@ -109,6 +109,7 @@ cd "$work"
 
 cd "$source_dir"
 if [[ "$profile" == core ]]; then
+    "$test_python" -I -B -m mypy --cache-dir "$work/mypy-cache" "$source_dir/src/evidattice"
     tests=(
         tests/test_admission.py tests/test_async_shutdown.py tests/test_behavior.py
         tests/test_bindings.py
