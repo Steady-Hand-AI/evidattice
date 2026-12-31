@@ -17,7 +17,13 @@ from .._types import _RetentionPolicy
 try:
     # Require the named optional SDK at this integration boundary only.
     import any_llm as _any_llm
-    from ._model_capture import ModelCall, ModelDecision, ModelEvidence
+    from ._model_capture import (
+        ANYLLM_NON_BODY as _NON_BODY,
+        ModelCall,
+        ModelDecision,
+        ModelEvidence,
+        submitted_anyllm_body as _submitted_sync_body,
+    )
 except ImportError as error:
     raise ImportError("AnyLLM/Ollama observation requires evidattice[anyllm-ollama]") from error
 
@@ -36,7 +42,6 @@ _OLLAMA_OPTIONS = frozenset((
     "repeat_last_n", "temperature", "repeat_penalty", "presence_penalty",
     "frequency_penalty", "stop", "num_ctx", "num_batch",
 ))
-_NON_BODY = frozenset(("timeout", "session_label"))
 _TOOL_TERMINAL_REASONS = frozenset(("stop", "tool_calls"))
 
 _Chunk = TypeVar("_Chunk")
@@ -57,9 +62,12 @@ def _supplied_body(bound):
     for name, value in bound.arguments.items():
         parameter = bound.signature.parameters[name]
         if parameter.kind is inspect.Parameter.VAR_KEYWORD:
-            if any(key not in _OLLAMA_OPTIONS for key in value):
-                raise ValueError("Unknown Ollama provider options cannot be captured")
-            body.update(value)
+            for key, item in value.items():
+                if key in _NON_BODY:
+                    continue
+                if key not in _OLLAMA_OPTIONS:
+                    raise ValueError("Unknown Ollama provider options cannot be captured")
+                body[key] = item
         elif name not in _NON_BODY:
             body[name] = value
     body = copy_json(body)

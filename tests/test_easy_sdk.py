@@ -23,6 +23,10 @@ def tool(label):
 
 
 ASSISTANT = {"role": "assistant", "content": None, "tool_calls": [tool("alpha"), tool("beta")]}
+SINGLE_COMPLETION = {"id": "completion-single", "object": "chat.completion", "created": 0,
+                     "model": "fixture-model", "choices": [
+                         {"index": 0, "message": {"role": "assistant", "content": None,
+                          "tool_calls": [tool("alpha")]}, "finish_reason": "tool_calls"}]}
 COMPLETION = {"id": "completion", "object": "chat.completion", "created": 0,
               "model": "fixture-model", "choices": [
                   {"index": 0, "message": ASSISTANT, "finish_reason": "tool_calls"},
@@ -913,7 +917,7 @@ def test_sync_openai_create_nonstreaming_streaming_error_and_single_arg_choice(t
                        {"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
 
     def run_sync_roundtrip(path, *, mutate=False, enabled=True):
-        scripted = [COMPLETION, final_reply]
+        scripted = [SINGLE_COMPLETION, final_reply]
         observed_bodies = []
 
         def provider(request):
@@ -1028,7 +1032,7 @@ def test_async_openai_mcp_and_anyllm_create_single_arg_choice_and_strict_exit(
     # 1. Async OpenAI + MCP + 1-arg choice(tc) + dict(tool_msg) copy + deferred await under strict=True.
     async def run_async_mcp(path, *, mutate=False):
         observed = []
-        scripted = [COMPLETION, final_reply]
+        scripted = [SINGLE_COMPLETION, final_reply]
 
         async def provider(request):
             return httpx2.Response(200, json=scripted.pop(0))
@@ -1193,3 +1197,562 @@ def test_single_arg_choice_ambiguous_missing_dict_and_invalid_id(tmp_path, run_s
         assert any(note["reason"] == "choice_unavailable" for note in diag)
     disabled_diag = run_sdk_async(exercise(None, True))
     assert any(note["reason"] == "choice_unavailable" for note in disabled_diag)
+
+
+def _tool_stream_chunks(calls, *, finish="tool_calls", model="fixture-model"):
+    """Build realistic multi-chunk OpenAI streaming tool-call SSE payloads."""
+    chunks = []
+    for idx, (tc_id, name, args_obj) in enumerate(calls):
+        raw = json.dumps(args_obj)
+        mid = max(1, len(raw) // 2)
+        chunks.append({
+            "id": "stream-tc", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": {
+                "role": "assistant" if idx == 0 else None,
+                "tool_calls": [{"index": idx, "id": tc_id, "type": "function",
+                                "function": {"name": name, "arguments": ""}}],
+            }, "finish_reason": None}],
+        })
+        chunks.append({
+            "id": "stream-tc", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"index": idx, "function": {"arguments": raw[:mid]}}],
+            }, "finish_reason": None}],
+        })
+        chunks.append({
+            "id": "stream-tc", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": {
+                "tool_calls": [{"index": idx, "function": {"arguments": raw[mid:]}}],
+            }, "finish_reason": None}],
+        })
+    chunks.append({
+        "id": "stream-tc", "object": "chat.completion.chunk", "created": 0, "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+    })
+    return chunks
+
+
+class AsyncChunkFrames(httpx2.AsyncByteStream):
+    def __init__(self, chunks):
+        self.reads = self.closes = 0
+        self.frames = [("data: " + json.dumps(c) + "\n\n").encode() for c in chunks]
+        self.frames.append(b"data: [DONE]\n\n")
+
+    async def __aiter__(self):
+        while self.frames:
+            self.reads += 1
+            yield self.frames.pop(0)
+
+    async def aclose(self):
+        self.closes += 1
+
+
+class SyncChunkFrames(httpx2.SyncByteStream):
+    def __init__(self, chunks):
+        self.reads = self.closes = 0
+        self.frames = [("data: " + json.dumps(c) + "\n\n").encode() for c in chunks]
+        self.frames.append(b"data: [DONE]\n\n")
+
+    def __iter__(self):
+        while self.frames:
+            self.reads += 1
+            yield self.frames.pop(0)
+
+    def close(self):
+        self.closes += 1
+
+
+@pytest.mark.parametrize("mode", ["tool_calls", "delta_backfill", "two_arg_id", "drop_second"])
+def test_async_streaming_tool_calls_modes_backfill_hint_and_decision_gate(tmp_path, run_sdk_async, mode):
+    from evidattice import AgentRecorder as TopAgentRecorder, assert_evidence, inspect as ev_inspect
+
+    stream_specs = [("call_alpha", "echo", {"text": "alpha"}), ("call_beta", "echo", {"text": "beta"})]
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "all done"}, "finish_reason": "stop"}]}
+
+    async def run(path):
+        frames = AsyncChunkFrames(_tool_stream_chunks(stream_specs))
+        call_num = 0
+        observed = []
+
+        async def provider(request):
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+            return httpx2.Response(200, json=final_reply)
+
+        with TopAgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("stream-tools")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                async with Client(echo_server(observed)) as native:
+                    tools = rec.mcp(native)
+                    with conv.turn("Stream two tool calls"):
+                        await tools.list_tools()
+                        messages = [{"role": "user", "content": "Stream two tool calls"}]
+                        with conv.model_call({"model": "fixture-model", "messages": messages, "stream": True},
+                                             create=model.chat.completions.create) as call:
+                            stream = await call.create()
+                            assert frames.reads == 0, "Streaming must remain lazy with zero prefetching."
+                            assert call.tool_calls == ()
+                            deltas = {}
+                            async for chunk in stream:
+                                for tc in (chunk.choices[0].delta.tool_calls or ()):
+                                    if tc.id:
+                                        deltas[tc.index] = tc
+                                if frames.reads == 1 and mode == "delta_backfill":
+                                    # Invoking call.choice before the finishing chunk emits a stream-consumption hint.
+                                    early_choice = call.choice(deltas[0])
+                                    assert early_choice.receipt is None
+                                    assert any("stream" in note["hint"].lower() for note in rec.diagnostics)
+                                    assert frames.reads == 1
+
+                        assert len(call.tool_calls) == 2
+                        assert [(tc.id, tc.name, tc.arguments, tc.arguments_raw) for tc in call.tool_calls] == [
+                            ("call_alpha", "echo", {"text": "alpha"}, '{"text": "alpha"}'),
+                            ("call_beta", "echo", {"text": "beta"}, '{"text": "beta"}'),
+                        ]
+                        assistant_msg = {
+                            "role": "assistant", "content": None,
+                            "tool_calls": [
+                                {"id": tc.id, "type": "function",
+                                 "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                                for tc in call.tool_calls
+                            ],
+                        }
+                        messages.append(assistant_msg)
+                        selected_indices = [0] if mode == "drop_second" else [0, 1]
+                        for idx in selected_indices:
+                            tc = call.tool_calls[idx]
+                            if mode == "tool_calls" or mode == "drop_second":
+                                chosen = call.choice(tc)
+                            elif mode == "delta_backfill":
+                                delta = deltas[idx]
+                                assert delta.function.arguments == ""
+                                chosen = call.choice(delta)
+                            else:
+                                chosen = call.choice(tc.name, tc.arguments, tool_call_id=tc.id)
+                            assert chosen.name == "echo"
+                            assert chosen.arguments == tc.arguments
+                            with chosen.run() as attempt:
+                                res = await tools.call_tool(chosen.name, chosen.arguments)
+                            messages.append(attempt.answer_mcp(res))
+                        with conv.model_call({"model": "fixture-model", "messages": messages},
+                                             create=model.chat.completions.create) as followup:
+                            assert (await followup.create()).id == "final"
+
+    path = tmp_path / f"stream-{mode}.sqlite"
+    run_sdk_async(run(path))
+    explained = ev_inspect.explain(path)
+    assert explained["ok"] and explained["data"]["flags"]["forwarded_change"] is False
+    if mode == "drop_second":
+        with pytest.raises(AssertionError, match="decision_accountability"):
+            assert_evidence(path)
+    else:
+        gate = assert_evidence(path)
+        assert gate["data"]["status"] == "pass"
+
+
+def test_sync_streaming_openai_and_async_sync_anyllm_tool_calls(tmp_path, run_sdk_async, monkeypatch):
+    import importlib.util
+    import sys
+    import types as py_types
+    import openai as openai_mod
+    from openai import OpenAI
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+    from evidattice import AgentRecorder as TopAgentRecorder, assert_evidence, inspect as ev_inspect
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+
+    # 1. Sync OpenAI streaming tool call via call.tool_calls, delta backfill, and 2-arg tool_call_id=.
+    for mode in ("tool_calls", "delta_backfill", "two_arg_id"):
+        frames = SyncChunkFrames(_tool_stream_chunks([("call_sync", "echo", {"text": "sync-ok"})]))
+        req_count = 0
+
+        def provider(request):
+            nonlocal req_count
+            req_count += 1
+            if req_count == 1:
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+            return httpx2.Response(200, json=final_reply)
+
+        sync_path = tmp_path / f"sync-stream-{mode}.sqlite"
+        with TopAgentRecorder(sync_path, strict=True) as rec:
+            conv = rec.conversation("sync-stream-tc")
+            with OpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                        http_client=httpx2.Client(transport=httpx2.MockTransport(provider), trust_env=False)) as client:
+                with conv.turn("Sync stream tool call"):
+                    messages = [{"role": "user", "content": "Sync stream tool call"}]
+                    with conv.model_call({"model": "fixture-model", "messages": messages, "stream": True},
+                                         create=client.chat.completions.create) as call:
+                        stream = call.create()
+                        assert frames.reads == 0
+                        first_delta = None
+                        for chunk in stream:
+                            if chunk.choices[0].delta.tool_calls and first_delta is None:
+                                first_delta = chunk.choices[0].delta.tool_calls[0]
+                    tc, = call.tool_calls
+                    assert (tc.id, tc.name, tc.arguments) == ("call_sync", "echo", {"text": "sync-ok"})
+                    if mode == "tool_calls":
+                        chosen = call.choice(tc)
+                    elif mode == "delta_backfill":
+                        # Also verify missing name backfill on delta dict with partial args.
+                        chosen = call.choice({"id": "call_sync", "function": {"name": "", "arguments": '{"text":'}})
+                    else:
+                        chosen = call.choice("echo", {"text": "sync-ok"}, tool_call_id="call_sync")
+                    assert chosen.name == "echo" and chosen.arguments == {"text": "sync-ok"}
+                    with chosen.run(local=True) as attempt:
+                        out = attempt.call(lambda: "sync-ok")
+                    msg = attempt.answer({"role": "tool", "tool_call_id": tc.id, "content": out})
+                    messages += [
+                        {"role": "assistant", "content": None, "tool_calls": [
+                            {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                        ]},
+                        dict(msg),
+                    ]
+                    with conv.model_call({"model": "fixture-model", "messages": messages},
+                                         create=client.chat.completions.create) as followup:
+                        assert followup.create().id == "final"
+        assert ev_inspect.explain(sync_path)["data"]["flags"]["forwarded_change"] is False
+        assert assert_evidence(sync_path)["data"]["status"] == "pass"
+
+    # 2. Async and sync AnyLLM streaming tool calls (Ollama finish_reason='stop'), sync without openai.Stream.
+    stubbed = "any_llm" not in sys.modules and importlib.util.find_spec("any_llm") is None
+    if stubbed:
+        monkeypatch.setitem(sys.modules, "any_llm", py_types.ModuleType("any_llm"))
+    try:
+        raw_chunks = _tool_stream_chunks([("call_oll", "echo", {"text": "oll"})], finish="stop", model="ollama-model")
+        chunk_models = [ChatCompletionChunk.model_validate(c) for c in raw_chunks]
+        done_model = ChatCompletion.model_validate(final_reply)
+
+        class _AsyncIter:
+            def __init__(self, items):
+                self._items = list(items)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if not self._items:
+                    raise StopAsyncIteration
+                return self._items.pop(0)
+            async def aclose(self):
+                self._items.clear()
+
+        async def acompletion(model, messages, *, stream=None, **kwargs):
+            return _AsyncIter(chunk_models) if stream else done_model
+        acompletion.__module__ = "any_llm.api"
+
+        async def run_async_anyllm(path):
+            with TopAgentRecorder(path, strict=True) as rec:
+                conv = rec.conversation("async-anyllm-stream")
+                with conv.turn("Stream ollama async"):
+                    messages = [{"role": "user", "content": "Stream ollama async"}]
+                    with conv.model_call({"model": "ollama-model", "messages": messages, "stream": True},
+                                         create=acompletion) as call:
+                        stream = await call.create()
+                        async for _ in stream:
+                            pass
+                    tc, = call.tool_calls
+                    assert (tc.id, tc.name, tc.arguments) == ("call_oll", "echo", {"text": "oll"})
+                    chosen = call.choice(tc)
+                    with chosen.run(local=True) as attempt:
+                        out = attempt.call(lambda: "oll")
+                    msg = attempt.answer({"role": "tool", "tool_call_id": tc.id, "content": out})
+                    messages += [
+                        {"role": "assistant", "content": None, "tool_calls": [
+                            {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                        ]},
+                        dict(msg),
+                    ]
+                    with conv.model_call({"model": "ollama-model", "messages": messages, "stream": False},
+                                         create=acompletion) as followup:
+                        assert (await followup.create()) is done_model
+
+        async_oll_path = tmp_path / "async-anyllm-stream.sqlite"
+        run_sdk_async(run_async_anyllm(async_oll_path))
+        assert ev_inspect.explain(async_oll_path)["data"]["flags"]["forwarded_change"] is False
+        assert assert_evidence(async_oll_path)["data"]["status"] == "pass"
+
+        # Sync AnyLLM streaming + non-streaming with openai.Stream deleted & session_label/timeout passed.
+        monkeypatch.delattr(openai_mod, "Stream", raising=False)
+        seen_sync = []
+
+        def sync_completion(model, messages, *, stream=None, timeout=None, session_label=None, **kwargs):
+            seen_sync.append({"stream": stream, "timeout": timeout, "session_label": session_label})
+            if stream:
+                return iter(chunk_models)
+            return done_model
+        sync_completion.__module__ = "any_llm.api"
+
+        sync_oll_path = tmp_path / "sync-anyllm-stream.sqlite"
+        with TopAgentRecorder(sync_oll_path, strict=True) as rec:
+            conv = rec.conversation("sync-anyllm-stream")
+            with conv.turn("Stream ollama sync", conditions={"variant": "sync-oll"}):
+                messages = [{"role": "user", "content": "Stream ollama sync"}]
+                with conv.model_call(
+                    {"model": "ollama-model", "messages": messages, "stream": True,
+                     "timeout": 9.5, "session_label": "hidden-label"},
+                    create=sync_completion,
+                ) as call:
+                    stream = call.create()
+                    for _ in stream:
+                        pass
+                assert call.evidence.losses == ()
+                tc, = call.tool_calls
+                assert (tc.id, tc.name, tc.arguments) == ("call_oll", "echo", {"text": "oll"})
+                chosen = call.choice("echo", {"text": "oll"}, tool_call_id="call_oll")
+                with chosen.run(local=True) as attempt:
+                    out = attempt.call(lambda: "oll")
+                msg = attempt.answer({"role": "tool", "tool_call_id": tc.id, "content": out})
+                messages += [
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                    ]},
+                    dict(msg),
+                ]
+                with conv.model_call(
+                    {"model": "ollama-model", "messages": messages, "stream": False,
+                     "timeout": 9.5, "session_label": "hidden-label"},
+                    create=sync_completion,
+                ) as followup:
+                    assert followup.create() is done_model
+                    assert followup.evidence.losses == ()
+        assert seen_sync == [
+            {"stream": True, "timeout": 9.5, "session_label": "hidden-label"},
+            {"stream": False, "timeout": 9.5, "session_label": "hidden-label"},
+        ]
+        assert ev_inspect.explain(sync_oll_path)["data"]["flags"]["forwarded_change"] is False
+        assert assert_evidence(sync_oll_path)["data"]["status"] == "pass"
+        with closing(sqlite3.connect(sync_oll_path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            artifacts = {r["artifact_id"]: r["body_text"] for r in db.execute("SELECT artifact_id, body_text FROM artifacts")}
+            reqs = db.execute("SELECT payload_ref FROM events WHERE kind='model.request'").fetchall()
+            for req in reqs:
+                manifest = json.loads(artifacts[req["payload_ref"]])
+                template = json.loads(artifacts[manifest["template_ref"]])
+                assert "session_label" not in template and "timeout" not in template
+    finally:
+        if stubbed:
+            sys.modules.pop("evidattice.integrations.anyllm_ollama", None)
+
+
+@pytest.mark.parametrize("order", ["anyllm_first", "openai_first"])
+def test_mixed_sync_anyllm_and_streaming_openai_conditioned_turns_both_orders(tmp_path, run_sdk_async, monkeypatch, order):
+    import hashlib
+    from openai.types.chat import ChatCompletion
+    from evidattice import AgentRecorder as TopAgentRecorder, assert_evidence, inspect as ev_inspect
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+
+    def sync_anyllm(model, messages, *, timeout=None, session_label=None, **kwargs):
+        return ChatCompletion.model_validate(final_reply)
+    sync_anyllm.__module__ = "any_llm.api"
+
+    async def run(path):
+        frames = AsyncChunkFrames(_tool_stream_chunks([("call_s", "echo", {"text": "streamed"})]))
+        req_num = 0
+
+        async def provider(request):
+            nonlocal req_num
+            req_num += 1
+            if req_num == 1:
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+            return httpx2.Response(200, json=final_reply)
+
+        with TopAgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("mixed-cond")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                def do_anyllm():
+                    with conv.turn("Direct AnyLLM", conditions={"variant": "A"}):
+                        with conv.model_call(
+                            {"model": "ollama-model", "messages": [{"role": "user", "content": "hi"}],
+                             "timeout": 5, "session_label": "lbl-a"},
+                            create=sync_anyllm,
+                        ) as call:
+                            call.create()
+
+                async def do_openai():
+                    with conv.turn("Streamed OpenAI", conditions={"variant": "B"}):
+                        messages = [{"role": "user", "content": "run tool"}]
+                        with conv.model_call(
+                            {"model": "fixture-model", "messages": messages, "stream": True},
+                            create=model.chat.completions.create,
+                        ) as call:
+                            stream = await call.create()
+                            async for _ in stream:
+                                pass
+                        tc, = call.tool_calls
+                        chosen = call.choice(tc)
+                        with chosen.run(local=True) as att:
+                            out = att.call(lambda: "streamed")
+                        msg = att.answer({"role": "tool", "tool_call_id": tc.id, "content": out})
+                        messages += [
+                            {"role": "assistant", "content": None, "tool_calls": [
+                                {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                            ]},
+                            dict(msg),
+                        ]
+                        with conv.model_call({"model": "fixture-model", "messages": messages},
+                                             create=model.chat.completions.create) as follow:
+                            await follow.create()
+
+                if order == "anyllm_first":
+                    do_anyllm()
+                    await do_openai()
+                else:
+                    await do_openai()
+                    do_anyllm()
+
+    path = tmp_path / f"mixed-{order}.sqlite"
+    run_sdk_async(run(path))
+    assert assert_evidence(path)["data"]["status"] == "pass"
+    key_a = hashlib.sha256(b'{"variant":"A"}').hexdigest()
+    key_b = hashlib.sha256(b'{"variant":"B"}').hexdigest()
+    turns_a = ev_inspect.find_turns(path, filters={"condition_key": key_a})["data"]["items"]
+    turns_b = ev_inspect.find_turns(path, filters={"condition_key": key_b})["data"]["items"]
+    assert len(turns_a) == 1 and turns_a[0]["turn"]["conditions"] == {"variant": "A"}
+    assert len(turns_b) == 1 and turns_b[0]["turn"]["conditions"] == {"variant": "B"}
+    assert turns_b[0]["flags"]["forwarded_change"] is False
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        artifacts = {r["artifact_id"]: r["body_text"] for r in db.execute("SELECT artifact_id, body_text FROM artifacts")}
+        for row in db.execute("SELECT payload_ref FROM events WHERE kind='model.request'"):
+            manifest = json.loads(artifacts[row["payload_ref"]])
+            template = json.loads(artifacts[manifest["template_ref"]])
+            assert "session_label" not in template and "timeout" not in template
+
+
+def test_top_level_exports_choice_to_answer_mcp_pipeline(tmp_path, run_sdk_async):
+    from evidattice import AgentRecorder as TopAgentRecorder, assert_evidence
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+
+    async def exercise(case):
+        async def listing(context, params):
+            return mcp_types.ListToolsResult(tools=[mcp_types.Tool(
+                name="echo", input_schema={"type": "object", "properties": {"text": {"type": "string"}}}
+            )])
+
+        async def calling(context, params):
+            if case == "single":
+                blocks = [mcp_types.TextContent(type="text", text="only")]
+            else:
+                blocks = [mcp_types.TextContent(type="text", text="part1"),
+                          mcp_types.TextContent(type="text", text="part2")]
+            return mcp_types.CallToolResult(content=blocks, is_error=False)
+
+        frames = AsyncChunkFrames(_tool_stream_chunks([("call_pipe", "echo", {"text": case})]))
+        req_count = 0
+        sent = []
+
+        async def provider(request):
+            nonlocal req_count
+            req_count += 1
+            sent.append(json.loads(request.content))
+            if req_count == 1:
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+            return httpx2.Response(200, json=final_reply)
+
+        path = tmp_path / f"pipe-{case}.sqlite"
+        server = Server("pipe-mcp", on_list_tools=listing, on_call_tool=calling)
+        with TopAgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("pipe")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                async with Client(server) as native:
+                    tools = rec.mcp(native)
+                    with conv.turn(f"case-{case}"):
+                        await tools.list_tools()
+                        messages = [{"role": "user", "content": f"case-{case}"}]
+                        with conv.model_call({"model": "fixture-model", "messages": messages, "stream": True},
+                                             create=model.chat.completions.create) as call:
+                            stream = await call.create()
+                            async for _ in stream:
+                                pass
+                        tc, = call.tool_calls
+                        chosen = call.choice(tc)
+                        with chosen.run() as attempt:
+                            result = await tools.call_tool(tc.name, tc.arguments)
+                        if case == "transformed":
+                            msg = chosen.answer_mcp(result, transform=lambda xs: "+".join(xs))
+                        else:
+                            msg = attempt.answer_mcp(result)
+                        messages += [
+                            {"role": "assistant", "content": None, "tool_calls": [
+                                {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                            ]},
+                            dict(msg),
+                        ]
+                        with conv.model_call({"model": "fixture-model", "messages": messages},
+                                             create=model.chat.completions.create) as follow:
+                            await follow.create()
+        return path, sent
+
+    for case, expected_content in (
+        ("single", "only"),
+        ("multiple", [{"type": "text", "text": "part1"}, {"type": "text", "text": "part2"}]),
+        ("transformed", "part1+part2"),
+    ):
+        path, sent = run_sdk_async(exercise(case))
+        assert sent[1]["messages"][-1] == {
+            "role": "tool", "tool_call_id": "call_pipe", "content": expected_content,
+        }
+        gate = assert_evidence(path)
+        assert gate["data"]["status"] == "pass"
+        witness, = gate["data"]["answer_witnesses"]
+        assert witness["origin"] == "mcp"
+        assert witness["preparation"] == ("matches" if case == "transformed" else "unknown")
+
+
+def test_two_arg_tool_call_id_ambiguity_and_validation(tmp_path, run_sdk_async):
+    duplicate_completion = {
+        "id": "dup", "object": "chat.completion", "created": 0, "model": "fixture-model",
+        "choices": [{
+            "index": 0, "finish_reason": "tool_calls",
+            "message": {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_dup", "type": "function", "function": {"name": "echo", "arguments": '{"text": "a"}'}},
+                {"id": "call_dup", "type": "function", "function": {"name": "echo", "arguments": '{"text": "b"}'}},
+                {"id": "call_unique", "type": "function", "function": {"name": "echo", "arguments": '{"text": "u"}'}},
+            ]},
+        }],
+    }
+
+    async def exercise():
+        async def provider(request):
+            return httpx2.Response(200, json=duplicate_completion)
+
+        with AgentRecorder(tmp_path / "dup-2arg.sqlite", strict=True) as rec:
+            conv = rec.conversation("dup-2arg")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                with conv.turn("Duplicate IDs"):
+                    with conv.model_call({"model": "fixture-model", "messages": []},
+                                         create=model.chat.completions.create) as call:
+                        await call.create()
+                    # Non-streaming ModelDecision & call.tool_calls expose assembled metadata.
+                    assert [(d.id, d.name, d.arguments_raw, d.arguments) for d in call.tool_calls] == [
+                        ("call_dup", "echo", '{"text": "a"}', {"text": "a"}),
+                        ("call_dup", "echo", '{"text": "b"}', {"text": "b"}),
+                        ("call_unique", "echo", '{"text": "u"}', {"text": "u"}),
+                    ]
+                    assert call.choice(call.tool_calls[0]).receipt is call.tool_calls[0].receipt
+                    assert call.choice(call.tool_calls[1]).receipt is call.tool_calls[1].receipt
+                    # Unique tool_call_id works on 2-arg call.choice.
+                    ok = call.choice("echo", {"text": "u"}, tool_call_id="call_unique")
+                    assert ok.receipt is not None
+                    # Duplicate tool_call_id raises IntegrationError in strict mode.
+                    with pytest.raises(IntegrationError, match="choice_unavailable"):
+                        call.choice("echo", {"text": "a"}, tool_call_id="call_dup")
+                    # Explicit indices disambiguate duplicate tool_call_id cleanly.
+                    disambig = call.choice("echo", {"text": "b"}, choice_index=0, tool_index=1, tool_call_id="call_dup")
+                    assert disambig.receipt is not None
+                    # Invalid empty/non-str tool_call_id fails in strict mode.
+                    for bad in ("", 7, True):
+                        with pytest.raises(IntegrationError, match="choice_unavailable"):
+                            call.choice("echo", {"text": "a"}, tool_call_id=bad)
+
+    run_sdk_async(exercise())

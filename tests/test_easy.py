@@ -1078,3 +1078,197 @@ def test_uncalled_create_strict_and_host_exception_preservation(tmp_path):
                     raise boom
             assert caught.value is boom
         assert rec.diagnostics == ()
+
+
+def test_conversation_turn_forwards_conditions_and_filters_via_find_turns(tmp_path):
+    import hashlib
+    from evidattice import inspect as ev_inspect
+
+    path = tmp_path / 'turn-conditions.sqlite'
+    cond_a = {'variant': 'A', 'temp': 0}
+    cond_b = {'variant': 'B', 'temp': 0.5}
+    with AgentRecorder(path) as agent:
+        with agent.conversation('exp') as conv:
+            with conv.turn('prompt-a', conditions=cond_a, dataset_item_id='q1', repeat_index=0):
+                replay(conv, [])
+            with conv.turn('prompt-b', conditions=cond_b, dataset_item_id='q1', repeat_index=1):
+                replay(conv, [])
+            # Invalid conditions (non-JSON / MISSING) must reject cleanly without harming neighbors.
+            with conv.turn('prompt-bad', conditions=object()):
+                pass
+            with conv.turn('prompt-missing', conditions=MISSING):
+                pass
+    turn_rows = rows(path, 'turns')
+    assert len(turn_rows) == 2
+    assert [json.loads(r['conditions_json']) for r in turn_rows] == [cond_a, cond_b]
+    assert [(r['dataset_item_id'], r['repeat_index']) for r in turn_rows] == [('q1', 0), ('q1', 1)]
+
+    key_a = hashlib.sha256(json.dumps(cond_a, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    key_b = hashlib.sha256(json.dumps(cond_b, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    res_a = ev_inspect.find_turns(path, filters={'condition_key': key_a})
+    res_b = ev_inspect.find_turns(path, filters={'condition_key': key_b})
+    assert res_a['ok'] and len(res_a['data']['items']) == 1
+    assert res_a['data']['items'][0]['turn']['conditions'] == cond_a
+    assert res_b['ok'] and len(res_b['data']['items']) == 1
+    assert res_b['data']['items'][0]['turn']['conditions'] == cond_b
+
+
+def test_top_level_lazy_exports_and_sys_modules_isolation(tmp_path):
+    src_dir = str(Path(__file__).resolve().parents[1] / 'src')
+    env = {**os.environ, 'PYTHONPATH': src_dir, 'PYTHONDONTWRITEBYTECODE': '1'}
+    probe = """
+import sys
+import evidattice
+
+lazy_mods = ('evidattice.easy', 'evidattice.behavior', 'evidattice.testing', 'evidattice.inspect')
+sdk_mods = ('openai', 'mcp', 'mcp_types', 'httpx2')
+assert not any(m in sys.modules for m in lazy_mods), [m for m in lazy_mods if m in sys.modules]
+assert not any(m in sys.modules for m in sdk_mods), [m for m in sdk_mods if m in sys.modules]
+
+expected_all = {
+    'Recorder', 'RecorderError', 'MISSING',
+    'AgentRecorder', 'IntegrationError', 'BehaviorRecorder',
+    'assert_evidence', 'EvidenceReadError', 'inspect',
+}
+assert set(evidattice.__all__) == expected_all
+assert expected_all <= set(dir(evidattice))
+
+# Accessing AgentRecorder loads only evidattice.easy.
+ar = evidattice.AgentRecorder
+assert 'evidattice.easy' in sys.modules
+assert 'evidattice.behavior' not in sys.modules
+assert 'evidattice.testing' not in sys.modules
+assert 'evidattice.inspect' not in sys.modules
+
+from evidattice import (
+    AgentRecorder, IntegrationError, BehaviorRecorder,
+    assert_evidence, EvidenceReadError, inspect,
+)
+import evidattice.easy, evidattice.behavior, evidattice.testing, evidattice.inspect
+assert ar is AgentRecorder is evidattice.easy.AgentRecorder
+assert IntegrationError is evidattice.easy.IntegrationError
+assert BehaviorRecorder is evidattice.behavior.BehaviorRecorder
+assert assert_evidence is evidattice.testing.assert_evidence
+assert EvidenceReadError is evidattice.testing.EvidenceReadError
+assert inspect is evidattice.inspect
+assert not any(m in sys.modules for m in sdk_mods)
+
+try:
+    _ = evidattice.no_such_export
+except AttributeError:
+    pass
+else:
+    raise AssertionError('Expected AttributeError for unknown export')
+"""
+    completed = subprocess.run([sys.executable, '-B', '-c', probe], cwd=tmp_path, env=env,
+                               capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_answer_mcp_duck_typed_zero_sdk_and_choice_helper(tmp_path):
+    from evidattice import assert_evidence
+
+    path = tmp_path / 'answer-mcp.sqlite'
+    with AgentRecorder(path, strict=True) as rec:
+        conv = rec.conversation('mcp-duck')
+        with conv.turn('duck-typed mcp answers'):
+            # 1-block dict result with explicit tool_call_id via attempt.answer_mcp.
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}]}) as c1:
+                c1.done({'tool': 'echo'})
+            ch1 = c1.choice('echo', {'x': 1}, tool_call_id='tc_one')
+            with ch1.run(local=True) as att1:
+                att1.call(lambda: '42')
+            m1 = att1.answer_mcp({'content': [{'type': 'text', 'text': '42'}]})
+            assert m1 == {'role': 'tool', 'tool_call_id': 'tc_one', 'content': '42'}
+
+            # Multi-block SimpleNamespace result via choice.answer_mcp + transform -> prepared=True.
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go2'}]}) as c2:
+                c2.done({'tool': 'echo'})
+            ch2 = c2.choice('echo', {'x': 2}, tool_call_id='tc_two')
+            with ch2.run(local=True) as att2:
+                att2.call(lambda: [{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b'}])
+            m2 = ch2.answer_mcp(
+                SimpleNamespace(
+                    result_type='complete',
+                    structured_content=None,
+                    content=[
+                        SimpleNamespace(type='text', text='a'),
+                        SimpleNamespace(type='text', text='b'),
+                    ],
+                ),
+                transform=lambda parts: ' | '.join(parts),
+            )
+            assert m2 == {'role': 'tool', 'tool_call_id': 'tc_two', 'content': 'a | b'}
+
+            # Multi-block without transform -> list of text blocks, explicit tool_call_id override.
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go3'}]}) as c3:
+                c3.done({'tool': 'echo'})
+            ch3 = c3.choice('echo', {'x': 3}, tool_call_id='tc_three')
+            with ch3.run(local=True) as att3:
+                att3.call(lambda: [{'type': 'text', 'text': 'x'}, {'type': 'text', 'text': 'y'}])
+            m3 = att3.answer_mcp(
+                {'result_type': 'complete', 'content': [{'type': 'text', 'text': 'x'}, {'type': 'text', 'text': 'y'}]},
+                tool_call_id='tc_override',
+            )
+            assert m3 == {
+                'role': 'tool',
+                'tool_call_id': 'tc_override',
+                'content': [{'type': 'text', 'text': 'x'}, {'type': 'text', 'text': 'y'}],
+            }
+
+            # Unsupported shapes raise ValueError; bad transform return raises TypeError; bad tool_call_id raises ValueError.
+            for bad in (
+                None,
+                'raw',
+                {'content': []},
+                {'result_type': 'input_required', 'content': [{'type': 'text', 'text': 'hi'}]},
+                {'content': [{'type': 'text', 'text': 'hi'}], 'structured_content': {'k': 1}},
+                {'content': [{'type': 'text', 'text': 'hi'}], 'structuredContent': {}},
+                {'content': [{'type': 'image', 'data': 'AA=='}]},
+                {'content': [{'type': 'text', 'text': 123}]},
+                SimpleNamespace(result_type='claimed', content=[SimpleNamespace(type='text', text='x')]),
+            ):
+                with pytest.raises(ValueError, match='complete nonempty text-only MCP result'):
+                    att1.answer_mcp(bad)
+            with pytest.raises(TypeError, match='return.*str'):
+                att1.answer_mcp({'content': [{'type': 'text', 'text': 'ok'}]}, transform=lambda parts: 123)
+            for bad_id in ('', 123, True):
+                with pytest.raises(ValueError, match='tool_call_id'):
+                    att1.answer_mcp({'content': [{'type': 'text', 'text': 'ok'}]}, tool_call_id=bad_id)
+
+            replay(conv, [dict(m1), dict(m2), dict(m3)])
+    assert assert_evidence(path)['data']['status'] == 'pass'
+
+
+def test_sync_anyllm_omits_transport_options_without_openai_module(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'openai', None)
+    seen = []
+
+    def sync_completion(model, messages, *, timeout=None, session_label=None, temperature=None, **kwargs):
+        seen.append({'model': model, 'timeout': timeout, 'session_label': session_label, 'temperature': temperature})
+        return {'id': 'dummy'}
+
+    sync_completion.__module__ = 'any_llm.api'
+    path = tmp_path / 'sync-anyllm-no-openai.sqlite'
+    with AgentRecorder(path) as rec:
+        conv = rec.conversation('sync-anyllm-core')
+        with conv.turn('hello', conditions={'provider': 'ollama'}):
+            with conv.model_call(
+                {
+                    'model': 'ollama:qwen',
+                    'messages': [{'role': 'user', 'content': 'hello'}],
+                    'temperature': 0,
+                    'timeout': 15,
+                    'session_label': 'private-session',
+                },
+                create=sync_completion,
+            ) as call:
+                out = call.create()
+                assert out == {'id': 'dummy'}
+    assert seen == [{'model': 'ollama:qwen', 'timeout': 15, 'session_label': 'private-session', 'temperature': 0}]
+    req_event, = [e for e in rows(path) if e['kind'] == 'model.request']
+    artifacts = {a['artifact_id']: a for a in rows(path, 'artifacts')}
+    manifest = json.loads(artifacts[req_event['payload_ref']]['body_text'])
+    template = json.loads(artifacts[manifest['template_ref']]['body_text'])
+    assert template['model'] == 'ollama:qwen' and template['temperature'] == 0
+    assert 'timeout' not in template and 'session_label' not in template

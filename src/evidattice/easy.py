@@ -4,6 +4,7 @@ Only ordinary JSON and the named native SDK adapters are supported. Importing
 this module starts no writer and imports no optional SDK.
 """
 import asyncio
+from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 import functools
@@ -90,30 +91,114 @@ def _is_anyllm_callable(native):
 def _extract_tool_call(tool_call):
     if type(tool_call) is dict:
         tc_id = tool_call.get("id")
+        if tc_id is None:
+            tc_id = tool_call.get("provider_ref")
         fn = tool_call.get("function")
+        if type(fn) is dict:
+            fn_name, raw_args = fn.get("name"), fn.get("arguments")
+        elif fn is not None:
+            fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
+        else:
+            fn_name = tool_call.get("name")
+            raw_args = tool_call.get("arguments", MISSING)
+            if raw_args is MISSING:
+                raw_args = tool_call.get("arguments_raw")
     else:
         tc_id = getattr(tool_call, "id", None)
+        if tc_id is None:
+            tc_id = getattr(tool_call, "provider_ref", None)
         fn = getattr(tool_call, "function", None)
-    if type(fn) is dict:
-        fn_name, raw_args = fn.get("name"), fn.get("arguments")
-    else:
-        fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
+        if type(fn) is dict:
+            fn_name, raw_args = fn.get("name"), fn.get("arguments")
+        elif fn is not None:
+            fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
+        else:
+            fn_name = getattr(tool_call, "name", None)
+            raw_args = getattr(tool_call, "arguments", MISSING)
+            if raw_args is MISSING:
+                raw_args = getattr(tool_call, "arguments_raw", None)
+    if raw_args is None or raw_args is MISSING:
+        return tc_id, fn_name, None, True
     if type(raw_args) is str:
+        if not raw_args:
+            return tc_id, fn_name, {"raw": ""}, True
         try:
-            fn_args = json.loads(raw_args)
+            return tc_id, fn_name, json.loads(raw_args), False
         except (ValueError, TypeError):
-            fn_args = {"raw": raw_args}
+            return tc_id, fn_name, {"raw": raw_args}, True
+    return tc_id, fn_name, raw_args, False
+
+
+def _decision_arguments(decision):
+    if decision.arguments is not None:
+        return copy_json(decision.arguments)
+    if type(decision.arguments_raw) is str:
+        try:
+            return copy_json(json.loads(decision.arguments_raw))
+        except (ValueError, TypeError, RecursionError):
+            return {"raw": decision.arguments_raw}
+    return None
+
+
+def _format_mcp_answer(result, *, tool_call_id=None, transform=None):
+    """Format a complete nonempty text-only MCP result as an OpenAI tool message."""
+    if tool_call_id is not None and (type(tool_call_id) is not str or not tool_call_id):
+        raise ValueError("tool_call_id must be a nonempty string or None")
+    error_message = (
+        "answer_mcp requires a complete nonempty text-only MCP result without structured content"
+    )
+    if result is None:
+        raise ValueError(error_message)
+    if type(result) is dict:
+        result_type = result.get("result_type", result.get("resultType", MISSING))
+        structured = result.get("structured_content")
+        if structured is None:
+            structured = result.get("structuredContent")
+        content_blocks = result.get("content")
     else:
-        fn_args = raw_args
-    return tc_id, fn_name, fn_args
+        result_type = getattr(result, "result_type", MISSING)
+        structured = getattr(result, "structured_content", None)
+        if structured is None:
+            structured = getattr(result, "structuredContent", None)
+        content_blocks = getattr(result, "content", None)
+    if result_type is not MISSING and result_type != "complete":
+        raise ValueError(error_message)
+    if structured is not None:
+        raise ValueError(error_message)
+    if type(content_blocks) not in (list, tuple) or not content_blocks:
+        raise ValueError(error_message)
+    texts = []
+    for block in content_blocks:
+        if type(block) is dict:
+            block_type, block_text = block.get("type"), block.get("text")
+        else:
+            block_type, block_text = getattr(block, "type", None), getattr(block, "text", None)
+        if block_type != "text" or type(block_text) is not str:
+            raise ValueError(error_message)
+        texts.append(block_text)
+    if transform is not None:
+        content = transform(texts)
+        if type(content) is not str:
+            raise TypeError("The answer transform must return str")
+    else:
+        content = texts[0] if len(texts) == 1 else [{"type": "text", "text": text} for text in texts]
+    message = {"role": "tool"}
+    if tool_call_id is not None:
+        message["tool_call_id"] = tool_call_id
+    message["content"] = content
+    return message
 
 
 class _ObservedSyncStream:
     """Delegate synchronous stream reads and cleanup to StreamCapture."""
-    def __init__(self, native, call):
+    def __init__(self, native, call, *, representation="openai_chat_stream/1",
+                 tool_terminal_reasons=frozenset(("tool_calls",))):
         from .integrations._model_stream import StreamCapture
         self._native = native
-        self._capture = StreamCapture(call)
+        self._capture = StreamCapture(
+            call, representation=representation,
+            tool_terminal_reasons=tool_terminal_reasons,
+        )
 
     @property
     def response(self):
@@ -138,8 +223,12 @@ class _ObservedSyncStream:
         return chunk
 
     def close(self):
+        closer = getattr(self._native, "close", None)
+        if not callable(closer):
+            self._capture.finish("partial")
+            return None
         try:
-            result = self._native.close()
+            result = closer()
         except asyncio.CancelledError:
             self._capture.finish("cancelled")
             raise
@@ -150,8 +239,11 @@ class _ObservedSyncStream:
         return result
 
     def __enter__(self):
+        enter = getattr(self._native, "__enter__", None)
+        if not callable(enter):
+            return self
         try:
-            self._native.__enter__()
+            enter()
         except asyncio.CancelledError:
             self._capture.finish("cancelled")
             raise
@@ -162,8 +254,12 @@ class _ObservedSyncStream:
 
     def __exit__(self, exc_type, exc, traceback):
         state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "partial"
+        exit_fn = getattr(self._native, "__exit__", None)
+        if not callable(exit_fn):
+            self.close()
+            return None
         try:
-            result = self._native.__exit__(exc_type, exc, traceback)
+            result = exit_fn(exc_type, exc, traceback)
         except asyncio.CancelledError:
             self._capture.finish("cancelled")
             raise
@@ -447,9 +543,9 @@ class Conversation:
         self.close()
         return False
 
-    def turn(self, prompt, *, dataset_item_id=None, repeat_index=None):
-        """Wrap a host turn with its JSON prompt and optional dataset and repeat metadata."""
-        return _Turn(self, prompt, dataset_item_id, repeat_index)
+    def turn(self, prompt, *, conditions=None, dataset_item_id=None, repeat_index=None):
+        """Wrap a host turn with its JSON prompt and optional conditions, dataset and repeat metadata."""
+        return _Turn(self, prompt, conditions, dataset_item_id, repeat_index)
 
     def model_call(self, payload, *, message_keys=None, create=None, name="model", record_usage=False):
         """Observe submitted arguments and optional stable keys for their messages.
@@ -631,8 +727,9 @@ class Conversation:
 class _Turn:
     """Synchronous context for a host application turn."""
 
-    def __init__(self, conv, prompt, dataset_item_id, repeat_index):
+    def __init__(self, conv, prompt, conditions=None, dataset_item_id=None, repeat_index=None):
         self.conv, self.prompt = conv, prompt
+        self.conditions = conditions
         self.dataset_item_id, self.repeat_index = dataset_item_id, repeat_index
         self.scope = self.context = self.token = None
         self.closed = False
@@ -650,6 +747,7 @@ class _Turn:
         rec = conv.owner._recorder
         if rec is not None:
             self.context = rec.turn(self.prompt, conversation_id=conv.name,
+                                    conditions=self.conditions,
                                     dataset_item_id=self.dataset_item_id, repeat_index=self.repeat_index)
             self.context.__enter__()
             self.scope = rec.capture_scope()
@@ -679,8 +777,14 @@ class _Model:
         self.scope = self.request = self.evidence = None
         self._done = self._entered = self._created = False
         self._closed = False
+        self._streaming = False
         self._turn = None
         self.annotations, self.insertions = None, []
+
+    @property
+    def tool_calls(self):
+        """Return observed native tool calls assembled for this model call."""
+        return () if self.evidence is None else self.evidence.decisions
 
     def __enter__(self):
         self._entered = True
@@ -760,16 +864,40 @@ class _Model:
                     create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
                                         record_usage=self.record_usage,
                                         retention_policy=self.conv.owner._retention_policy)
-                return await create(evidence=self.evidence, annotations=annotations,
-                                    insertions=insertions, **payload)
+                result = await create(evidence=self.evidence, annotations=annotations,
+                                      insertions=insertions, **payload)
+                if hasattr(result, "_capture"):
+                    self._streaming = True
+                return result
             return execute()
         if not self.conv._valid():
             return self.native(**payload)
-        try:
-            from openai import Stream
-        except ImportError as error:
-            raise ImportError("OpenAI observation requires evidattice[openai-chat]") from error
-        from .integrations._model_capture import ModelCall, ModelEvidence
+        stream_type = None
+        if not is_anyllm:
+            try:
+                from openai import Stream as stream_type
+            except ImportError:
+                stream_type = None
+        if is_anyllm:
+            try:
+                from .integrations.anyllm_ollama import (
+                    ModelCall,
+                    ModelEvidence,
+                    _TOOL_TERMINAL_REASONS as tool_terminal_reasons,
+                    _submitted_sync_body as body_builder,
+                )
+            except ImportError:
+                from .integrations._model_capture import (
+                    ModelCall,
+                    ModelEvidence,
+                    submitted_anyllm_body as body_builder,
+                )
+                tool_terminal_reasons = frozenset(("stop", "tool_calls"))
+            stream_repr = "anyllm_ollama_stream/1"
+        else:
+            from .integrations._model_capture import ModelCall, ModelEvidence, submitted_body as body_builder
+            tool_terminal_reasons = frozenset(("tool_calls",))
+            stream_repr = "openai_chat_stream/1"
         inspect.signature(self.native).bind(**payload)
         self.evidence = ModelEvidence()
         self.evidence._claimed = True
@@ -778,7 +906,7 @@ class _Model:
         call = ModelCall(_Scoped(rec, scope), scope, self.name, self.evidence,
                          retention_policy=self.conv.owner._retention_policy,
                          record_usage=self.record_usage)
-        call.request(payload, annotations, insertions)
+        call.request(payload, annotations, insertions, body_builder=body_builder)
         try:
             native = self.native(**payload)
         except asyncio.CancelledError:
@@ -787,13 +915,34 @@ class _Model:
         except BaseException:
             call.terminal(state="error")
             raise
-        if isinstance(native, Stream):
-            return _ObservedSyncStream(native, call)
-        if is_anyllm:
-            call.normal(native, tool_terminal_reasons=frozenset(("stop", "tool_calls")))
-        else:
-            call.normal(native)
+        if ((stream_type is not None and isinstance(native, stream_type))
+                or (is_anyllm and isinstance(native, Iterator))):
+            self._streaming = True
+            return _ObservedSyncStream(
+                native, call,
+                representation=stream_repr,
+                tool_terminal_reasons=tool_terminal_reasons,
+            )
+        call.normal(native, tool_terminal_reasons=tool_terminal_reasons)
         return native
+
+    def _stream_pending(self):
+        return (
+            (self._streaming or (self._created and type(self.payload) is dict and self.payload.get("stream") is True))
+            and (self.evidence is None or self.evidence.response is None)
+        )
+
+    def _note_unavailable_choice(self):
+        if self._stream_pending():
+            self.conv.owner._note(
+                "capture_unavailable",
+                "Stream decisions have not arrived yet; consume the stream through its finishing chunk before calling call.choice().",
+            )
+        else:
+            self.conv.owner._note(
+                "capture_unavailable",
+                "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.",
+            )
 
     def _match_indexed_choice(self, choice_index, tool_index):
         valid_indices = all(type(index) is int and index >= 0
@@ -803,54 +952,78 @@ class _Model:
         matches = [] if self.evidence is None or not valid_indices else [item for item in self.evidence.decisions
             if item.choice_index == choice_index and item.tool_index == tool_index]
         if len(matches) == 1:
-            return matches[0].receipt
+            return matches[0]
         if valid_indices and self.evidence is not None and _accepted(self.evidence.response) and (
                 not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
             # Only a complete observed selection can disprove this position.
             # Disabled, partial or lost capture is not an execution gate.
             self.conv.owner._note("choice_unavailable", "Supply the actual choice_index and tool_index exposed by the native response.", misuse=True)
         elif valid_indices and self.conv.owner._recorder is not None:
-            self.conv.owner._note("capture_unavailable", "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.")
+            self._note_unavailable_choice()
         return None
 
-    def choice(self, name, arguments=MISSING, *, raw=None, choice_index=None, tool_index=None):
-        """Return the host-selected tool choice. Pass an SDK tool call or name, arguments and SDK positions."""
+    def _match_id_choice(self, tc_id, *, invalid_hint):
+        valid_id = type(tc_id) is str and bool(tc_id)
+        if not valid_id:
+            self.conv.owner._note("choice_unavailable", invalid_hint, misuse=True)
+        matches = ([] if self.evidence is None or not valid_id
+                   else [item for item in self.evidence.decisions if item.provider_ref == tc_id])
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            self.conv.owner._note(
+                "choice_unavailable",
+                "Multiple native tool calls share this id; supply choice_index and tool_index to disambiguate.",
+                misuse=True,
+            )
+        elif valid_id and self.evidence is not None and _accepted(self.evidence.response) and (
+                not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
+            self.conv.owner._note(
+                "choice_unavailable",
+                "Supply an actual tool call exposed by the native response.",
+                misuse=True,
+            )
+        elif valid_id and self.conv.owner._recorder is not None:
+            self._note_unavailable_choice()
+        return None
+
+    def choice(self, name, arguments=MISSING, *, raw=None, choice_index=None, tool_index=None,
+               tool_call_id=None):
+        """Return the host-selected tool choice. Pass an SDK/streamed tool call or name and arguments."""
         receipt = None
+        matched = None
+        provider_ref = tool_call_id if type(tool_call_id) is str and tool_call_id else None
         if arguments is MISSING:
-            tc_id, fn_name, fn_args = _extract_tool_call(name)
+            tc_id, fn_name, fn_args, args_need_backfill = _extract_tool_call(name)
+            if provider_ref is None and type(tc_id) is str and tc_id:
+                provider_ref = tc_id
             if self.native is not None:
                 if choice_index is not None or tool_index is not None:
-                    receipt = self._match_indexed_choice(choice_index, tool_index)
+                    matched = self._match_indexed_choice(choice_index, tool_index)
+                elif tool_call_id is not None:
+                    matched = self._match_id_choice(
+                        tool_call_id,
+                        invalid_hint="Supply a nonempty tool_call_id string, or supply choice_index and tool_index.",
+                    )
+                elif self.evidence is not None and any(name is item for item in self.evidence.decisions):
+                    matched = name
                 else:
-                    valid_id = type(tc_id) is str and bool(tc_id)
-                    if not valid_id:
-                        self.conv.owner._note(
-                            "choice_unavailable",
-                            "Pass a native SDK tool call with a valid id, or supply choice_index and tool_index.",
-                            misuse=True,
-                        )
-                    matches = ([] if self.evidence is None or not valid_id
-                               else [item for item in self.evidence.decisions if item.provider_ref == tc_id])
-                    if len(matches) == 1:
-                        receipt = matches[0].receipt
-                    elif len(matches) > 1:
-                        self.conv.owner._note(
-                            "choice_unavailable",
-                            "Multiple native tool calls share this id; supply choice_index and tool_index to disambiguate.",
-                            misuse=True,
-                        )
-                    elif valid_id and self.evidence is not None and _accepted(self.evidence.response) and (
-                            not self.evidence.losses and set(self.evidence.response.losses) <= {"body_omitted"}):
-                        self.conv.owner._note(
-                            "choice_unavailable",
-                            "Supply an actual tool call exposed by the native response.",
-                            misuse=True,
-                        )
-                    elif valid_id and self.conv.owner._recorder is not None:
-                        self.conv.owner._note(
-                            "capture_unavailable",
-                            "Native choice capture is unavailable or incomplete; preserve host selection and inspect capture health.",
-                        )
+                    matched = self._match_id_choice(
+                        tc_id,
+                        invalid_hint="Pass a native SDK tool call with a valid id, or supply choice_index and tool_index.",
+                    )
+                if matched is not None:
+                    receipt = matched.receipt
+                    if matched.provider_ref is not None:
+                        provider_ref = matched.provider_ref
+                    if matched is name:
+                        fn_name = matched.name
+                        fn_args = _decision_arguments(matched)
+                    else:
+                        if not (type(fn_name) is str and fn_name) and matched.name is not None:
+                            fn_name = matched.name
+                        if args_need_backfill and matched.arguments_raw is not None:
+                            fn_args = _decision_arguments(matched)
             else:
                 if type(fn_name) is not str or not fn_name:
                     self.conv.owner._note(
@@ -866,24 +1039,39 @@ class _Model:
                         "model.tool_call", self.scope, payload, name=fn_name,
                         model_call_id=self.request.model_call_id if _accepted(self.request) else None,
                     )
-            return _Choice(self.conv, fn_name, fn_args, receipt, self.scope, turn=self._turn)
+            return _Choice(self.conv, fn_name, fn_args, receipt, self.scope,
+                           turn=self._turn, provider_ref=provider_ref)
         if self.native is not None:
-            receipt = self._match_indexed_choice(choice_index, tool_index)
+            if choice_index is not None or tool_index is not None:
+                matched = self._match_indexed_choice(choice_index, tool_index)
+            elif tool_call_id is not None:
+                matched = self._match_id_choice(
+                    tool_call_id,
+                    invalid_hint="Supply a nonempty tool_call_id string, or supply choice_index and tool_index.",
+                )
+            else:
+                matched = self._match_indexed_choice(choice_index, tool_index)
+            if matched is not None:
+                receipt = matched.receipt
+                if matched.provider_ref is not None:
+                    provider_ref = matched.provider_ref
         else:
             payload = {"arguments": arguments}
             if raw is not None:
                 payload["raw"] = raw
             receipt = self.conv.owner._observe("model.tool_call", self.scope, payload, name=name,
                        model_call_id=self.request.model_call_id if _accepted(self.request) else None)
-        return _Choice(self.conv, name, arguments, receipt, self.scope, turn=self._turn)
+        return _Choice(self.conv, name, arguments, receipt, self.scope,
+                       turn=self._turn, provider_ref=provider_ref)
 
 
 class _Choice:
     """A host-selected tool choice with one attempt context per invocation."""
 
-    def __init__(self, conv, name, arguments, receipt, scope, *, turn=MISSING):
+    def __init__(self, conv, name, arguments, receipt, scope, *, turn=MISSING, provider_ref=None):
         self.conv, self.name, self.arguments, self.receipt, self.scope = conv, name, arguments, receipt, scope
         self.turn = _TURN.get() if turn is MISSING else turn
+        self._provider_ref = provider_ref
         self._count, self._only = 0, None
 
     def run(self, *, local=False):
@@ -900,6 +1088,12 @@ class _Choice:
             return self._only.answer(message, prepared=prepared, key=key)
         unknown = _Attempt(self, False)
         return self.conv._bind(unknown, message, prepared, key)
+
+    def answer_mcp(self, result, *, tool_call_id=None, transform=None, key=MISSING):
+        """Format a text-only MCP tool result into an OpenAI tool message and bind it."""
+        resolved_id = self._provider_ref if tool_call_id is None else tool_call_id
+        message = _format_mcp_answer(result, tool_call_id=resolved_id, transform=transform)
+        return self.answer(message, prepared=transform is not None, key=key)
 
 
 class _Attempt:
@@ -977,6 +1171,12 @@ class _Attempt:
     def answer(self, message, *, prepared=False, key=MISSING):
         """Bind the host's tool message to this invocation and return the same message."""
         return self.choice.conv._bind(self, message, prepared, key)
+
+    def answer_mcp(self, result, *, tool_call_id=None, transform=None, key=MISSING):
+        """Format a text-only MCP tool result into an OpenAI tool message and bind it."""
+        resolved_id = self.choice._provider_ref if tool_call_id is None else tool_call_id
+        message = _format_mcp_answer(result, tool_call_id=resolved_id, transform=transform)
+        return self.answer(message, prepared=transform is not None, key=key)
 
 
 class _Scoped:

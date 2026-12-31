@@ -145,3 +145,19 @@ def test_transform_must_return_string(tmp_path, example, run_sdk_async):
         run_sdk_async(example["run_example"](path, case="multiple", peers=peers, transform=tuple))
     assert observed_requests(peers) == [FIRST_REQUEST]
     assert captured_run(path) == ([FIRST_REQUEST], ("answer", "ok"))
+
+
+@pytest.mark.parametrize(("case", "expected_exit"), [
+    ("single", 0),
+    ("multiple", 0),
+    ("tool-error", 0),
+    ("joined", 2),
+    ("prepared", 0),
+    ("unsupported", 2),
+])
+def test_cli_main_preserves_exit_codes_for_all_six_cases(tmp_path, example, monkeypatch, case, expected_exit):
+    import sys
+
+    path = tmp_path / f"{case}.sqlite"
+    monkeypatch.setattr(sys, "argv", ["openai_mcp.py", "--case", case, "--output", str(path)])
+    assert example["main"]() == expected_exit

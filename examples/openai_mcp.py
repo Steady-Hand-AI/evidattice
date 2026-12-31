@@ -11,10 +11,7 @@ import json
 from pathlib import Path
 import runpy
 
-import mcp_types
-
-from evidattice.easy import AgentRecorder
-from evidattice.testing import EvidenceReadError, assert_evidence
+from evidattice import AgentRecorder, EvidenceReadError, assert_evidence
 
 
 # Load source-owned peers under -I; the library and SDKs remain installed imports.
@@ -24,30 +21,7 @@ MODEL, QUESTION, CASES = _peers["MODEL"], _peers["QUESTION"], _peers["CASES"]
 MIN_ACTIVITY = {"turns": 1, "model_requests": 2, "model_responses": 2,
                 "decisions": 1, "tool_calls": 1, "answer_occurrences": 1}
 
-
-class UnsupportedToolResult(ValueError):
-    """The example's text-only formatter cannot represent the native result."""
-
-
-def answer_openai_tool(attempt, tool_call_id, result, *, transform=None):
-    """Format only a complete, nonempty text-only result from this native attempt.
-
-    An intended transform receives list[str] and must return str. Its exceptions
-    propagate unchanged. Tool-error text follows the same formatting rules.
-    """
-    if (not isinstance(result, mcp_types.CallToolResult) or result.result_type != "complete"
-            or result.structured_content is not None or not result.content
-            or any(not isinstance(block, mcp_types.TextContent) for block in result.content)):
-        raise UnsupportedToolResult("This example requires a complete nonempty text-only MCP result without structured content")
-    texts = [block.text for block in result.content]
-    if transform is not None:
-        content = transform(texts)
-        if not isinstance(content, str):
-            raise TypeError("The answer transform must return str")
-    else:
-        content = texts[0] if len(texts) == 1 else [{"type": "text", "text": text} for text in texts]
-    return attempt.answer({"role": "tool", "tool_call_id": tool_call_id, "content": content},
-                          prepared=transform is not None)
+UnsupportedToolResult = ValueError
 
 
 def prepare_answer(texts):
@@ -79,7 +53,7 @@ async def run_host(recorder, provider, native_mcp, *, transform=None, join_undec
                 with choice.run() as attempt:
                     result = await tools.call_tool(selected.function.name, arguments)
             # Finish the MCP task group before invoking application formatting callbacks.
-            answer = answer_openai_tool(attempt, selected.id, result, transform=transform)
+            answer = attempt.answer_mcp(result, transform=transform)
             if join_undeclared:
                 # Deliberate bug: flattening loses the original text-block boundaries.
                 answer["content"] = "".join(block["text"] for block in answer["content"])

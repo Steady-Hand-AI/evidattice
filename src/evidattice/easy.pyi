@@ -24,6 +24,24 @@ class _Diagnostic(TypedDict):
     hint: str
     count: int
 
+class _ToolCall(Protocol):
+    @property
+    def choice_index(self) -> int: ...
+    @property
+    def tool_index(self) -> int: ...
+    @property
+    def provider_ref(self) -> str | None: ...
+    @property
+    def id(self) -> str | None: ...
+    @property
+    def receipt(self) -> CaptureResult: ...
+    @property
+    def name(self) -> str | None: ...
+    @property
+    def arguments_raw(self) -> str | None: ...
+    @property
+    def arguments(self) -> Any: ...
+
 class _NativeMCP(Protocol[_ListParameters, _ListResult, _CallParameters, _CallResult]):
     def list_tools(
         self, *args: _ListParameters.args, **kwargs: _ListParameters.kwargs,
@@ -182,7 +200,12 @@ class Conversation:
         traceback: TracebackType | None, /,
     ) -> Literal[False]: ...
     def turn(
-        self, prompt: object, *, dataset_item_id: str | None = None, repeat_index: int | None = None,
+        self,
+        prompt: object,
+        *,
+        conditions: object = None,
+        dataset_item_id: str | None = None,
+        repeat_index: int | None = None,
     ) -> _Turn: ...
     @overload
     def model_call(
@@ -277,6 +300,8 @@ class _Turn:
 class _Model(Generic[_ModelResult]):
     scope: CaptureScope | None
     request: CaptureResult | None
+    @property
+    def tool_calls(self) -> tuple[_ToolCall, ...]: ...
     def __enter__(self) -> Self: ...
     def __exit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None,
@@ -293,6 +318,7 @@ class _Model(Generic[_ModelResult]):
         raw: object = None,
         choice_index: int | None = None,
         tool_index: int | None = None,
+        tool_call_id: str | None = None,
     ) -> _Choice: ...
     @overload
     def choice(
@@ -303,6 +329,7 @@ class _Model(Generic[_ModelResult]):
         raw: object = None,
         choice_index: int | None = None,
         tool_index: int | None = None,
+        tool_call_id: str | None = None,
     ) -> _Choice: ...
 
 class _Choice:
@@ -312,6 +339,14 @@ class _Choice:
     def answer(
         self, message: _Value, *, prepared: bool = False, key: str | None | _Missing = MISSING,
     ) -> _Value: ...
+    def answer_mcp(
+        self,
+        result: object,
+        *,
+        tool_call_id: str | None = None,
+        transform: Callable[[list[str]], str] | None = None,
+        key: str | None | _Missing = MISSING,
+    ) -> dict[str, Any]: ...
 
 class _Attempt:
     scope: CaptureScope | None
@@ -330,6 +365,14 @@ class _Attempt:
     def answer(
         self, message: _Value, *, prepared: bool = False, key: str | None | _Missing = MISSING,
     ) -> _Value: ...
+    def answer_mcp(
+        self,
+        result: object,
+        *,
+        tool_call_id: str | None = None,
+        transform: Callable[[list[str]], str] | None = None,
+        key: str | None | _Missing = MISSING,
+    ) -> dict[str, Any]: ...
 
 class _MCP(Generic[_ListParameters, _ListResult, _CallParameters, _CallResult]):
     kind: Literal["client", "session", "session_legacy"]

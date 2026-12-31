@@ -1,8 +1,7 @@
 """Submitted arguments and native Chat Completions observations."""
 from dataclasses import dataclass
-
-from openai import NotGiven, Omit
-from openai.types.chat import ChatCompletion, ChatCompletionChunk
+import json
+import sys
 
 from .. import MISSING
 from .._capture import _normalize_usage
@@ -12,6 +11,7 @@ from ._common import EvidenceBase, capture_call, copy_json, policy_retention
 
 MAX_DECISIONS = 64
 TRANSPORT_OPTIONS = frozenset(("extra_headers", "extra_query", "timeout"))
+ANYLLM_NON_BODY = frozenset(("timeout", "session_label"))
 
 
 class ModelEvidence(EvidenceBase):
@@ -32,6 +32,24 @@ class ModelDecision:
     tool_index: int
     provider_ref: str | None
     receipt: CaptureResult
+    name: str | None = None
+    arguments_raw: str | None = None
+    arguments: object = None
+
+    @property
+    def id(self) -> str | None:
+        """Alias for provider_ref matching native tool-call objects."""
+        return self.provider_ref
+
+
+def _parse_arguments(raw):
+    """Parse raw JSON tool arguments when valid ordinary JSON, else None."""
+    if type(raw) is not str:
+        return None
+    try:
+        return copy_json(json.loads(raw))
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 def usable_string(value):
@@ -48,8 +66,38 @@ def exposed_index(value):
     return type(value) is int and value >= 0
 
 
+def _omitted_types():
+    if sys.modules.get("openai") is None:
+        return ()
+    try:
+        from openai import NotGiven, Omit
+    except ImportError:
+        return ()
+    return (Omit, NotGiven)
+
+
+def _chat_model_type(*, chunk=False):
+    if sys.modules.get("openai") is None:
+        return None
+    try:
+        from openai.types.chat import ChatCompletion, ChatCompletionChunk
+    except ImportError:
+        return None
+    return ChatCompletionChunk if chunk else ChatCompletion
+
+
 def omitted(value):
-    return type(value) in (Omit, NotGiven)
+    return type(value) in _omitted_types()
+
+
+def submitted_anyllm_body(kwargs):
+    """Copy submitted sync AnyLLM body kwargs excluding transport-only options."""
+    body = {key: value for key, value in kwargs.items()
+            if key not in ANYLLM_NON_BODY and not omitted(value)}
+    body = copy_json(body)
+    if type(body.get("messages")) is not list:
+        raise ValueError("messages must expose an ordered ordinary JSON array")
+    return body
 
 
 def submitted_body(kwargs):
@@ -97,8 +145,8 @@ def request_parts(kwargs, annotations, insertions, body_builder):
 
 def project_model(value, *, chunk=False):
     """Invoke only the selected trusted SDK model's documented projection."""
-    expected = ChatCompletionChunk if chunk else ChatCompletion
-    if not isinstance(value, expected):
+    expected = _chat_model_type(chunk=chunk)
+    if expected is None or not isinstance(value, expected):
         raise ValueError("the SDK result is not the selected native model")
     result = copy_json(value.to_dict(mode="json", use_api_names=True, exclude_unset=True))
     if type(result) is not dict:
@@ -150,8 +198,8 @@ class ModelCall:
         if not self.record_usage:
             return
         try:
-            expected = ChatCompletionChunk if chunk else ChatCompletion
-            if not isinstance(native, expected):
+            expected = _chat_model_type(chunk=chunk)
+            if expected is None or not isinstance(native, expected):
                 return
             if chunk:
                 choices = _reported_field(native, "choices")
@@ -211,7 +259,14 @@ class ModelCall:
                                name=name,
                                provider_ref=reference, model_call_id=self.model_call_id,
                                complete=complete)
-        self._entries.append((order, ModelDecision(choice, tool, reference, receipt)))
+        arguments_raw = payload.get("arguments_raw") if type(payload) is dict else None
+        if type(arguments_raw) is not str:
+            arguments_raw = None
+        arguments = _parse_arguments(arguments_raw)
+        self._entries.append((order, ModelDecision(
+            choice, tool, reference, receipt,
+            name=name, arguments_raw=arguments_raw, arguments=arguments,
+        )))
         self._entries.sort(key=lambda item: item[0])
         self.evidence.decisions = tuple(entry for _, entry in self._entries)
 
