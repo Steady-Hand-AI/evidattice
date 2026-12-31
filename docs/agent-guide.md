@@ -8,7 +8,7 @@ Use a POSIX shell and GIL-enabled CPython 3.11+ (`python3`). SQLite 3.35+ must s
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install evidattice==0.5.28
+python -m pip install evidattice==0.6.0
 python -IB -c 'import evidattice; print(evidattice.__file__)'
 ```
 

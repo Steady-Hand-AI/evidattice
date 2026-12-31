@@ -1,6 +1,6 @@
 """Run a no-network Pydantic/OpenAI recording with a fixed mock response.
 
-Usage: `python -I -B examples/pydantic_openai.py NEW.sqlite`.
+Usage: `python -I -B examples/pydantic_openai.py RECORDING.sqlite`.
 Attach the actual client callable; per-run client clones require their own wrap.
 """
 
@@ -41,8 +41,6 @@ def provider_reply(request):
 async def record_example(path):
     """Execute the fixed example; the only returned report is the existing reader envelope."""
     path = Path(path)
-    if path.exists():
-        raise FileExistsError(f"Use a new recording path: {path}")
     recorder = Recorder(path, capture="content", coverage=COVERAGE, environment={
         "recipe": "pydantic_openai", "transport": "in_process_mock_no_network",
         "boundary": "submitted OpenAI arguments and normalized SDK result",
@@ -69,12 +67,12 @@ async def record_example(path):
         raise RuntimeError("The example recording did not finish as a portable SQLite file.")
     if result.output != ANSWER:
         raise RuntimeError("The controlled native host did not return its fixed fixture output.")
-    return inspect.check(path, run_id, expect=("model",))
+    return inspect.check(recorder.path, run_id, expect=("model",))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recording", type=Path, help="A new SQLite recording path")
+    parser.add_argument("recording", type=Path, help="SQLite recording file or directory path")
     args = parser.parse_args()
     envelope = asyncio.run(record_example(args.recording))
     print(json.dumps(envelope, ensure_ascii=False, indent=2))

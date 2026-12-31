@@ -402,7 +402,7 @@ def test_readme_routes_pytest_and_behavior_to_closed_file_queries_before_the_dem
 def test_guide_is_reachable_from_the_readme():
     readme = README.read_text(encoding="utf-8")
     linked = set(LINK.findall(readme))
-    docs = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/docs/"
+    docs = "https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/"
     for target in ("agent-guide.md#record-a-test-with-pytest", "agent-guide.md#record-typed-behavior-facts",
                    "mcp-inspection.md#configure-a-host", "inspection.md#cli",
                    "easy-integration.md#model-calls-and-mcp-tools",
@@ -410,7 +410,7 @@ def test_guide_is_reachable_from_the_readme():
         assert docs + target in linked
     for text in (readme, section(guide_text(), "install")):
         first = fenced(text, "sh")[0].splitlines()
-        assert "python -m pip install evidattice==0.5.28" in first
+        assert "python -m pip install evidattice==0.6.0" in first
 
 
 def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):

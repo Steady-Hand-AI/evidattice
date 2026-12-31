@@ -8,7 +8,7 @@ from evidattice import Recorder
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recording", type=Path, help="New SQLite file (parent directory must exist)")
+    parser.add_argument("recording", type=Path, help="SQLite recording file or directory path (parent directory must exist)")
     path = parser.parse_args().recording
     recorder = Recorder(
         path,

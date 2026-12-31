@@ -141,7 +141,7 @@ Run in a directory where `run.sqlite` does not yet exist (or reuse an existing v
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install evidattice==0.5.28
+python -m pip install evidattice==0.6.0
 python - run.sqlite <<'PYTHON'
 import sys
 from evidattice.easy import AgentRecorder

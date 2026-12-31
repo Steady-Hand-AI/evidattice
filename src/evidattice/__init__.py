@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .easy import AgentRecorder as AgentRecorder, IntegrationError as IntegrationError
     from .testing import EvidenceReadError as EvidenceReadError, assert_evidence as assert_evidence
 
-__version__ = "0.5.28"
+__version__ = "0.6.0"
 __all__ = [
     "Recorder",
     "RecorderError",

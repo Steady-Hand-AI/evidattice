@@ -156,6 +156,8 @@ def main(argv=None, prog=None):
     print("Synthetic controlled observations. No provider or credentials are used.")
     print("Recording: " + shlex.quote(str(target)))
     print("The mutated fixture changes submitted text from 42 to 43. The incomplete fixture disables comparisons.")
+    print("The synthetic mixed fixture leaves its local answer unlinked (UNKNOWN by default, PASS with --answers mcp); "
+          "AgentRecorder attempt.call verifies text-comparable local tool answers automatically (PASS).")
     print(f"Launched with uvx? Put this before each command: uvx --from evidattice=={__version__}")
     for case, status, exit_code in cases:
         command = ["evidattice", "gate", str(target), "--run", run_ids[case], "--text"]

@@ -234,9 +234,40 @@ def test_readme_revision_explains_unified_schema_6():
 
 
 def test_readme_revision_source_links_target_files_in_this_revision():
-    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.5.28/"
+    tagged = "https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/"
     text = README.read_text(encoding="utf-8")
     links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", text)
+    assert links
+    for destination in links:
+        assert destination.startswith(tagged), destination
+        target, _, fragment = destination.removeprefix(tagged).partition("#")
+        path = ROOT / target
+        assert path.is_file() and path.resolve().is_relative_to(ROOT), destination
+        if fragment:
+            headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+            anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
+            assert fragment in anchors, destination
+
+
+def test_release_docs_match_package_version_and_schema_6():
+    version = inspect.schema()["data"]["package_version"]
+    release_notes = (ROOT / "docs" / "release-notes.md").read_text(encoding="utf-8")
+    releasing = (ROOT / "docs" / "releasing.md").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert release_notes.startswith(f"# Evidattice {version}\n")
+    assert f"python -m pip install evidattice=={version}" in release_notes
+    assert f"**Version and tag `{version}` · Python 3.11+ · SQLite schema 6**" in releasing
+    for text in (release_notes, releasing):
+        lowered = text.lower()
+        assert "schema 7" not in lowered
+        assert "schemas 6 and 7" not in lowered
+        assert "q.worker" not in text
+        assert "adapters.py" not in text
+        assert re.search(r"\b0\.5\.\d+\b", text) is None
+    headings = re.findall(r"^## (\d+\.\d+\.\d+)$", changelog, re.MULTILINE)
+    assert headings and headings[0] == version and any(h.startswith("0.5.") for h in headings[1:])
+    tagged = f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/"
+    links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", release_notes)
     assert links
     for destination in links:
         assert destination.startswith(tagged), destination

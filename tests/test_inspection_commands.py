@@ -237,12 +237,13 @@ def test_installed_demo_uses_fresh_paths_and_real_gate_exits(tmp_path):
     cli = Path(sys.executable).with_name("evidattice")
     version = subprocess.run([str(cli), "--version"], cwd=tmp_path, capture_output=True,
                              text=True, timeout=20, check=True)
-    assert version.stdout == "evidattice 0.5.28\n"
+    assert version.stdout == "evidattice 0.6.0\n"
     generated = []
     for command in ([sys.executable, "-I", "-B", "-m", "evidattice.demo"], [str(cli), "demo"]):
         demo = subprocess.run([*command, "--output-dir", str(parent)], cwd=tmp_path,
                               capture_output=True, text=True, timeout=20, check=True)
         assert "Synthetic controlled observations" in demo.stdout
+        assert "attempt.call" in demo.stdout and "--answers mcp" in demo.stdout
         commands = [shlex.split(line) for line in demo.stdout.splitlines() if line.startswith("evidattice gate ")]
         assert len(commands) == 5
         target = Path(commands[0][2])
@@ -391,7 +392,7 @@ def test_installed_entrypoint_errors_match_public_python(command_recording, entr
 
 @pytest.mark.parametrize("entry", ["evidattice", "module"])
 @pytest.mark.parametrize("options,needle", [(["--help"], "snapshot"), (["sql", "--help"], "--params"),
-                                             (["--version"], "0.5.28")], ids=["help", "command-help", "version"])
+                                             (["--version"], "0.6.0")], ids=["help", "command-help", "version"])
 def test_installed_help_and_version_remain_human_text(tmp_path, entry, options, needle):
     process = subprocess.run(_argv(entry) + options, cwd=tmp_path, capture_output=True, text=True, timeout=10)
     check.equal(process.returncode, 0, msg="Explicit help/version is successful human-facing discovery.")
@@ -653,6 +654,6 @@ print(json.dumps({"prefix":sys.prefix,"package":evidattice.__file__,"cli":evidat
     for name in ("package", "cli", "reader"):
         check.is_true(Path(observed[name]).resolve().is_relative_to(Path(observed["prefix"]).resolve()),
                       msg="The " + name + " module must come from the installed distribution, never the checkout.")
-    check.equal(observed["version"], "0.5.28", msg="The subprocess exercises this release version.")
+    check.equal(observed["version"], "0.6.0", msg="The subprocess exercises this release version.")
     check.equal(importlib.metadata.version("evidattice"), observed["version"],
                 msg="The direct Python test and isolated CLI probe identify the same installed version.")

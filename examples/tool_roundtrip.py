@@ -202,7 +202,8 @@ async def record_roundtrip(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--output", type=Path, help="New recording path; an existing path is refused")
+    mode.add_argument("--output", type=Path,
+                      help="Recording file or directory path (appends to existing verified Evidattice files)")
     mode.add_argument("--no-capture", action="store_true", help="Run the same local host without a recorder")
     args = parser.parse_args()
     summary = asyncio.run(run_host() if args.no_capture else record_roundtrip(args.output))

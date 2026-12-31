@@ -10,7 +10,7 @@ In a POSIX shell with GIL-enabled CPython 3.11+, install the `mcp` extra and cre
 env_dir=$(mktemp -d)
 python3 -m venv "$env_dir"
 . "$env_dir/bin/activate"
-python -m pip install 'evidattice[mcp]==0.5.28'
+python -m pip install 'evidattice[mcp]==0.6.0'
 command -v evidattice
 evidattice demo
 ```
