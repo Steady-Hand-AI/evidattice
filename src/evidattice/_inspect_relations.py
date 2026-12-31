@@ -821,3 +821,97 @@ def dispatch_rows(ctx, run_id, decision_ids=None, dispatch_ids=None):
             ctx.unknown(reason, ids={"decision_event_id": pair[0], "dispatch_event_id": pair[1]}, count=1)
         yield {"decision_event_id": pair[0], "dispatch_event_id": pair[1],
                "forwarded_changed": None if equal is None else not equal, "comparison_reason": reason}
+
+
+def refused_or_deferred_decisions(ctx, run_id):
+    """Return event_ids of authoritative decisions linked to complete refuse/defer dispatches."""
+    result = set()
+    sql = """SELECT l.* FROM links l
+        JOIN observed_events d ON d.run_id=l.run_id AND d.event_id=l.target_event_id
+        WHERE l.run_id=? AND l.relation='dispatch_source'
+          AND d.kind='host.dispatch' AND d.boundary='host'
+          AND d.state IN ('refuse', 'defer')
+        ORDER BY l.link_id"""
+    for link in ctx.connection.execute(sql, (run_id,)):
+        ctx.check_deadline()
+        state, _ = relation_state(ctx, run_id, link)
+        if state != "pass":
+            continue
+        dispatch = event_row(ctx, run_id, link["target_event_id"], observed=True)
+        if dispatch is None or event_complete(dispatch) is not True:
+            continue
+        sources = json_object(dispatch["details_json"]).get("decision_event_ids")
+        if (type(sources) is list and all(type(value) is str and value for value in sources)
+                and link["source_event_id"] in sources):
+            result.add(link["source_event_id"])
+    return result
+
+
+def decision_has_answer(ctx, run_id, decision_event_id):
+    """Return True when at least one valid linked answers occurrence references this decision."""
+    member_selection = (
+        "m.message_artifact_id IN ("
+        "SELECT json_extract(details_json,'$.message_artifact_id') FROM links "
+        "WHERE run_id=?1 AND relation='answers' "
+        "AND json_extract(details_json,'$.binding_format')='message_binding/2' "
+        "AND source_event_id=?2) AND "
+    )
+    sql = (
+        "WITH members AS (" + MEMBERS_SQL + "), "
+        "occurrences AS (" + OCCURRENCES_SQL.format(member_selection=member_selection) + ") "
+        "SELECT link_id, association_state FROM occurrences "
+        "WHERE run_id=?1 AND source_event_id=?2"
+    )
+    seen = {}
+    for row in ctx.connection.execute(sql, (run_id, decision_event_id)):
+        ctx.check_deadline()
+        if row["association_state"] != "linked":
+            continue
+        link_id = row["link_id"]
+        if link_id not in seen:
+            link = ctx.connection.execute(
+                "SELECT * FROM links WHERE run_id=? AND link_id=?",
+                (run_id, link_id),
+            ).fetchone()
+            seen[link_id] = link is not None and relation_state(ctx, run_id, link)[0] != "fail"
+        if seen[link_id]:
+            return True
+    return False
+
+
+def later_conversation_requests(ctx, run_id, decision):
+    """Return later observed model.request rows in the same conversation (or turn if ungrouped)."""
+    turn_id = decision["turn_id"]
+    conv_id = None
+    if turn_id is not None:
+        turn = ctx.connection.execute(
+            "SELECT conversation_id FROM turns WHERE run_id=? AND turn_id=?",
+            (run_id, turn_id),
+        ).fetchone()
+        if turn is not None:
+            conv_id = turn["conversation_id"]
+    if conv_id is not None:
+        sql = """SELECT e.* FROM observed_events e
+            JOIN turns t ON t.run_id=e.run_id AND t.turn_id=e.turn_id
+            WHERE e.run_id=? AND e.kind='model.request'
+              AND t.conversation_id=? AND e.sequence>?
+            ORDER BY e.sequence, e.event_id"""
+        params = (run_id, conv_id, decision["sequence"])
+    elif turn_id is not None:
+        sql = """SELECT * FROM observed_events
+            WHERE run_id=? AND kind='model.request'
+              AND turn_id=? AND sequence>?
+            ORDER BY sequence, event_id"""
+        params = (run_id, turn_id, decision["sequence"])
+    else:
+        sql = """SELECT * FROM observed_events
+            WHERE run_id=? AND kind='model.request'
+              AND turn_id IS NULL AND sequence>?
+            ORDER BY sequence, event_id"""
+        params = (run_id, decision["sequence"])
+    rows = []
+    with closing(ctx.connection.execute(sql, params)) as cursor:
+        for row in cursor:
+            ctx.check_deadline()
+            rows.append(row)
+    return rows

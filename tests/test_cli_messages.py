@@ -459,7 +459,7 @@ def test_json_and_text_parity_and_mutual_exclusion_across_six_commands(demo, tmp
     # check --text renders header, status, stats, items and exit codes cleanly.
     check_pass = cli(["check", recording, "--run", runs_by_case["faithful"], "--expect", "model,host,mcp", "--text"], tmp_path)
     check.equal(check_pass.returncode, 0, msg="check --text exits 0 on pass.")
-    check.is_true(check_pass.stdout.startswith(f'Run "{runs_by_case["faithful"]}"\n'), msg="check --text starts with Run header.")
+    check.is_true(check_pass.stdout.startswith(f'Run "{runs_by_case["faithful"]}"  close="clean"\n'), msg="check --text starts with Run header.")
     check.is_in("CHECK STATUS: PASS", check_pass.stdout, msg="check --text reports PASS status.")
     check.is_in("Stats:", check_pass.stdout, msg="check --text prints summary stats.")
     check.is_in("PASS: coverage.model", check_pass.stdout, msg="check --text lists check items.")
@@ -503,4 +503,45 @@ def test_only_gate_text_collapses_repeated_unknown_lines(demo, tmp_path):
     gate = cli(["gate", recording, "--run", runs["mixed"], "--text"], tmp_path).stdout
     unknown = [line for line in gate.splitlines() if line.startswith("UNKNOWN:")]
     assert len(unknown) == len(set(unknown))
+
+
+def test_cli_help_describes_live_wal_and_gate_text_shows_close_state(demo, tmp_path):
+    import time
+    from evidattice.easy import AgentRecorder
+
+    recording, runs = demo
+    top_help = cli(["--help"], tmp_path).stdout
+    assert "live WAL" in top_help
+    for command in ("runs", "gate", "check", "doctor"):
+        help_text = command_help(command, tmp_path)
+        assert "still-open" not in help_text, command
+    gate_help = command_help("gate", tmp_path)
+    assert "UNKNOWN" in gate_help and "live open" in gate_help.lower()
+
+    faithful_text = cli(["gate", recording, "--run", runs["faithful"], "--text"], tmp_path)
+    assert faithful_text.returncode == 0
+    assert f'Run "{runs["faithful"]}"  close="clean"' in faithful_text.stdout
+
+    live_db = tmp_path / "live-cli.sqlite"
+    with AgentRecorder(live_db) as r1:
+        conv = r1.conversation("c")
+        with conv.turn("q"):
+            with conv.model_call({"messages": [{"role": "user", "content": "q"}]}) as call:
+                call.done({"content": "a"})
+    r2 = AgentRecorder(live_db)
+    r2.start()
+    try:
+        run2_id = r2._recorder.capture_scope().run_id
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(live_db.as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run2_id,)).fetchone():
+                    break
+            time.sleep(0.01)
+        open_gate = cli(["gate", live_db, "--text"], tmp_path)
+        assert open_gate.returncode == 4, (open_gate.stdout, open_gate.stderr)
+        assert open_gate.stdout.startswith("VERDICT: UNKNOWN")
+        assert f'Run "{run2_id}"  close="open"' in open_gate.stdout
+    finally:
+        r2.close()
 

@@ -18,7 +18,7 @@ from ._inspect_text import render
 _HELP = "See evidattice --help."
 _INTRO = f"""Evidattice records Python tests, application behavior and MCP host activity in one schema 6 SQLite format.
 
-Read closed recordings with the CLI, Python readers or read-only SQLite:
+Read closed or live WAL recordings with the CLI, Python readers or read-only SQLite:
   pytest
     https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-guide.md#record-a-test-with-pytest
   BehaviorRecorder
@@ -48,9 +48,9 @@ runs, check, turns, explain, gate and doctor accept --json and --text (doctor de
 The MCP server needs one schema 6 file (closed or live WAL).
 Use evidattice COMMAND --help for arguments, exit codes and an example."""
 _GENERIC = "The command or its arguments are invalid; use evidattice --help for the supported syntax."
-_EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or still-open recording."
-_VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or still-open "
-                  "recording; 4 unknown.")
+_EXITS = "Exit codes: 0 success; 1 invalid request; 3 unreadable, incompatible or incomplete-WAL recording."
+_VERDICT_EXITS = ("Exit codes: 0 pass; 1 invalid request; 2 fail; 3 unreadable, incompatible or incomplete-WAL "
+                  "recording; 4 unknown (including live open runs without contradictions).")
 _DATABASE = ("Recording file, or a directory searched newest first. "
              "The selected file is named on stderr.")
 
@@ -237,9 +237,11 @@ def _parser():
     _timeout(copy)
     gate = add("gate", "Give the verdict for a run: PASS, FAIL or UNKNOWN.", _VERDICT_EXITS, "FILE --text")
     gate.description += ("\nCLI, MCP and Python inspect.gate infer expect and min_activity from the\n"
-                         "recording's producers when omitted (host+model: 1 answer occurrence;\n"
+                         "recording's producers when omitted (host+model: 1 model response with\n"
+                         "0 tool decisions or 1 answer occurrence when tool decisions exist;\n"
                          "mcp-only proxy: 1 tool call; host-only behavior/pytest: 1 turn).\n"
-                         "Custom minima need a positive count; model policies require one beyond turns.")
+                         "Custom minima need a positive count; model policies require one beyond turns.\n"
+                         "Live open WAL runs without contradictions return UNKNOWN (exit 4).")
     gate.add_argument("database", help=_DATABASE)
     gate.add_argument("--run", help="Run ID from evidattice runs; defaults to the latest recorded run.")
     gate.add_argument("--answers", choices=("all", "mcp"), default="all", help="Compare all answers by default; mcp excludes only validated local comparisons.")

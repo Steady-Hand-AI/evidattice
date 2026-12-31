@@ -7,8 +7,9 @@ from ._inspect_common import InspectionError, encode, error_envelope, json_objec
 from ._inspect_records import event_complete, run_record
 from ._inspect_relations import (
     _slot_pointer_state, answer_rows, artifact_row,
-    compare_tokens, event_row, pointer_exists,
-    relation_state, request_info, occurrence_uncertainty as _occurrence_uncertainty,
+    compare_tokens, decision_has_answer, event_row, later_conversation_requests, pointer_exists,
+    refused_or_deferred_decisions, relation_state, request_info,
+    occurrence_uncertainty as _occurrence_uncertainty,
 )
 
 
@@ -181,12 +182,23 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
         data["events_remaining"] = len(events) > limit
         if data["events_remaining"]:
             ctx.cutoff("event_limit", "", count=None)
+        refused_decisions = None
         for event in events[:limit]:
             ctx.check_deadline()
             data["evaluated_events"] += 1
             details = json_object(event["details_json"])
             if event_complete(event) is not True:
                 add("observation_incomplete", "This observation is incomplete or has unknown completeness.", "Check native stream consumption/close and capture health; absence cannot identify a unique missing host call.", event)
+            if event["kind"] == "model.tool_call":
+                if refused_decisions is None:
+                    refused_decisions = refused_or_deferred_decisions(ctx, selected_run)
+                if (event["event_id"] not in refused_decisions
+                        and not decision_has_answer(ctx, selected_run, event["event_id"])):
+                    if run["close_state"] != "open" or later_conversation_requests(ctx, selected_run, event):
+                        add("unanswered_decision",
+                            "This model tool call has no recorded answer occurrence or refuse/defer dispatch.",
+                            "Bind the tool answer message before the next model call, or record an explicit refuse/defer host.dispatch.",
+                            event, decision_id=event["decision_id"])
             if event["kind"] == "model.request":
                 info = request_info(ctx, selected_run, event["event_id"])
                 if info["status"] != "pass":

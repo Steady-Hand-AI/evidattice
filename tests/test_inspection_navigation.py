@@ -146,6 +146,8 @@ def test_schema_exact_discovery_contract():
     check.equal(data["gate_statuses"]["activity_counts"], ["turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences"], msg="Gate statuses preserve the six activity count keys")
     check.is_true(data["gate_statuses"]["auto_profile"], msg="Gate discovery advertises auto-profile inference")
     check.is_true({"model_and_host", "mcp_only", "host_only"} <= set(data["gate_statuses"]["default_profiles"]), msg="Gate discovery lists the three inferred default profiles")
+    check.equal(data["gate_statuses"]["default_profiles"]["model_and_host"]["min_activity_without_decisions"], {"model_responses": 1}, msg="Model+host default profile advertises decision-aware zero-decision minimum")
+    check.equal(data["gate_statuses"]["default_profiles"]["model_and_host"]["boundaries_without_mcp"], ["model", "host"], msg="Model+host default profile advertises zero-MCP boundary inference")
     check.equal(data["expect_boundaries"], ["model", "host", "mcp"], msg="Only actual capture boundaries are accepted expectations")
     check.equal(data["content_policy"]["no_content_disables"], ["payload", "query"], msg="No-content rejects only the explicit content operations")
     check.equal(data["errors"]["incompatible_schema"], 3, msg="Schema incompatibility has the pinned storage-class CLI exit")

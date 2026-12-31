@@ -436,3 +436,50 @@ def test_usage_message_failure_falls_back_to_the_generic_message(monkeypatch, ca
     error = json.loads(capsys.readouterr().out)["error"]
     assert (error["code"], error["reason"]) == ("invalid_request", "invalid_cli")
     assert error["message"] == "The command or its arguments are invalid; use evidattice --help for the supported syntax."
+
+
+def test_doctor_reports_unanswered_decision_and_respects_refuse_defer_and_turn_scope(tmp_path):
+    path = tmp_path / "decisions.sqlite"
+    recorder = Recorder(path, capture="content", coverage=COVERAGE)
+    run_id = recorder.capture_scope().run_id
+    try:
+        with recorder.turn("turn1-accounted", conversation_id="conv") as t1:
+            req1 = observe(recorder, "model.request", {"messages": []}, messages=[])
+            d_ans = observe(recorder, "model.tool_call", {}, name="a", model_call_id=req1.model_call_id)
+            d_ref = observe(recorder, "model.tool_call", {}, name="b", model_call_id=req1.model_call_id)
+            d_def = observe(recorder, "model.tool_call", {}, name="c", model_call_id=req1.model_call_id)
+            observe(recorder, "model.response", {}, model_call_id=req1.model_call_id)
+            with recorder.dispatch(action="local", name="a", arguments={}, decision_event_ids=[d_ans.event_id]):
+                res_a = observe(recorder, "host.tool_result", "ok", sources=[], text_paths=[""])
+            with recorder.dispatch(action="refuse", name="b", arguments={}, decision_event_ids=[d_ref.event_id]):
+                pass
+            with recorder.dispatch(action="defer", name="c", arguments={}, decision_event_ids=[d_def.event_id]):
+                pass
+            req2 = observe(recorder, "model.request", {"messages": [{"role": "tool", "content": "ok"}]}, messages=[{"bindings": [
+                {"decision_event_id": d_ans.event_id, "result_event_id": res_a.event_id, "pointer": "/content", "text_paths": [""]},
+            ]}])
+            observe(recorder, "model.response", {}, model_call_id=req2.model_call_id)
+            turn1_id = t1.receipt.turn_id
+        with recorder.turn("turn2-dropped", conversation_id="conv") as t2:
+            req3 = observe(recorder, "model.request", {"messages": []}, messages=[])
+            d_drop = observe(recorder, "model.tool_call", {}, name="dropped", model_call_id=req3.model_call_id)
+            observe(recorder, "model.response", {}, model_call_id=req3.model_call_id)
+            turn2_id = t2.receipt.turn_id
+    finally:
+        assert recorder.close().portable
+
+    full = inspect.diagnose(path, run_id)
+    assert full["ok"]
+    unanswered = [item for item in full["data"]["diagnostics"] if item["code"] == "unanswered_decision"]
+    assert len(unanswered) == 1
+    assert unanswered[0]["location"] == {
+        "run_id": run_id,
+        "turn_id": turn2_id,
+        "event_id": d_drop.event_id,
+        "model_call_id": req3.model_call_id,
+        "decision_id": d_drop.decision_id,
+    }
+    assert not any(item["code"] == "unanswered_decision"
+                   for item in inspect.diagnose(path, run_id, turn_id=turn1_id)["data"]["diagnostics"])
+    t2_diag = inspect.diagnose(path, run_id, turn_id=turn2_id)
+    assert [item["code"] for item in t2_diag["data"]["diagnostics"]] == ["unanswered_decision"]

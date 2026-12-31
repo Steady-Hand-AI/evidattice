@@ -38,7 +38,10 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
     else:
         data = result["data"]
         if result["operation"] != "runs":
-            lines.append("Run " + _label(result["scope"].get("run_id")))
+            header = "Run " + _label(result["scope"].get("run_id"))
+            if result["operation"] in {"gate", "check"} and type(data.get("run")) is dict and "close_state" in data["run"]:
+                header += "  close=" + _label(data["run"]["close_state"])
+            lines.append(header)
         if result["operation"] == "runs":
             run_tags = data.get("run_tags") or {}
             for item in data["items"]:

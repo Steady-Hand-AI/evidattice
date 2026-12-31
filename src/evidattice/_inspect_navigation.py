@@ -564,7 +564,9 @@ def schema():
                               "default_profiles": {
                                   "model_and_host": {
                                       "boundaries": ["model", "host", "mcp"],
+                                      "boundaries_without_mcp": ["model", "host"],
                                       "min_activity": {"answer_occurrences": 1},
+                                      "min_activity_without_decisions": {"model_responses": 1},
                                   },
                                   "mcp_only": {
                                       "boundaries": ["mcp"],

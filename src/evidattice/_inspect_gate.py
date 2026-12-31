@@ -1,9 +1,12 @@
 """One conservative host-evidence policy over a complete owned read snapshot."""
 from ._inspect_common import invalid, json_object, run_read, validate_int
-from ._inspect_checks import _check, _count, _item, _model_complete_required, _status
+from ._inspect_checks import _check, _count, _item, _model_complete_required, _status, request_binding_state
 from ._inspect_diagnostics import _preparation
 from ._inspect_records import event_complete
-from ._inspect_relations import answer_rows, decision_state, event_row, relation_state
+from ._inspect_relations import (
+    answer_rows, decision_state, event_row, later_conversation_requests,
+    refused_or_deferred_decisions, relation_state, request_info,
+)
 
 
 ACTIVITY = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
@@ -21,7 +24,7 @@ _VALID_BOUNDARY_SETS = (
 )
 
 
-def _resolve_policy(run_coverage, expect, minimum):
+def _resolve_policy(run_coverage, expect, minimum, *, has_mcp_activity=True, has_answerable_decisions=True):
     if expect is not None:
         resolved_expect = frozenset(expect)
     else:
@@ -29,6 +32,10 @@ def _resolve_policy(run_coverage, expect, minimum):
         if type(producers) is dict:
             present = frozenset(name for name in ("model", "host", "mcp")
                                 if type(producers.get(name)) is str and producers[name])
+            if "mcp" in present and producers.get("mcp") == "easy.mcp" and not has_mcp_activity:
+                reduced = present - {"mcp"}
+                if reduced in _VALID_BOUNDARY_SETS:
+                    present = reduced
             resolved_expect = present if present in _VALID_BOUNDARY_SETS else frozenset(("model", "host", "mcp"))
         else:
             resolved_expect = frozenset(("model", "host", "mcp"))
@@ -40,8 +47,10 @@ def _resolve_policy(run_coverage, expect, minimum):
         resolved_minimum = {"tool_calls": 1}
     elif resolved_expect == frozenset(("host",)):
         resolved_minimum = {"turns": 1}
-    else:
+    elif has_answerable_decisions:
         resolved_minimum = {"answer_occurrences": 1}
+    else:
+        resolved_minimum = {"model_responses": 1}
     return resolved_expect, resolved_minimum
 
 
@@ -142,14 +151,37 @@ def _gate_relation(ctx, run_id, link):
 
 
 def _gate(ctx, expect, minimum, answers):
-    run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
+    run = ctx.connection.execute("SELECT coverage_json, close_state FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
     run_coverage = json_object(run["coverage_json"])
-    resolved_expect, resolved_minimum = _resolve_policy(run_coverage, expect, minimum)
+    run_close_state = run["close_state"]
+    run_open = run_close_state == "open"
+    has_mcp_activity = (
+        ctx.connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND (boundary='mcp' OR kind IN ('mcp.request','mcp.response')) LIMIT 1",
+            (ctx.run_id,),
+        ).fetchone() is not None
+        or ctx.connection.execute(
+            "SELECT 1 FROM operations WHERE run_id=? LIMIT 1",
+            (ctx.run_id,),
+        ).fetchone() is not None
+    )
+    decisions = ctx.connection.execute(
+        "SELECT * FROM observed_events WHERE run_id=? AND kind='model.tool_call' ORDER BY sequence,event_id",
+        (ctx.run_id,),
+    ).fetchall()
+    refused_decisions = refused_or_deferred_decisions(ctx, ctx.run_id) if decisions else set()
+    has_answerable_decisions = any(decision["event_id"] not in refused_decisions for decision in decisions)
+    resolved_expect, resolved_minimum = _resolve_policy(
+        run_coverage, expect, minimum,
+        has_mcp_activity=has_mcp_activity,
+        has_answerable_decisions=has_answerable_decisions,
+    )
     data, shrink = _check(ctx, resolved_expect, dispatch_comparisons=False, link_validator=_gate_relation)
     items, stats = data["items"], data["stats"]
     extra = {name: _item(name, unit) for name, unit in (
         ("model_coverage", "declaration"), ("complete_turns", "turn"),
         ("authoritative_observations", "event"), ("answer_comparisons", "answer_occurrence"),
+        ("decision_accountability", "model.tool_call"),
         ("tool_attribution", "tools/call"), ("tool_witnesses", "mcp.event"),
         ("host_outcomes", "host_outcome"),
         ("minimum_activity", "expectation"),
@@ -159,17 +191,20 @@ def _gate(ctx, expect, minimum, answers):
     need_model_coverage = "model" in resolved_expect or require_run_model
     host_outcomes_enabled = resolved_expect == frozenset(("host",))
     tool_attribution_enabled = resolved_expect != frozenset(("mcp",))
+    decision_accountability_enabled = "model" in resolved_expect
     if need_model_coverage:
         complete = run_coverage.get("model_complete")
         _count(extra["model_coverage"], "pass" if complete is True else "unknown",
                {"run_id": ctx.run_id}, "model_coverage_unavailable")
     rerun_turns = set()
+    turns_complete = {}
     for turn in ctx.connection.execute("SELECT * FROM turns WHERE run_id=? ORDER BY started_at,turn_id", (ctx.run_id,)):
         ctx.check_deadline()
         turn_coverage = json_object(turn["coverage_json"])
         need_turn_model = need_model_coverage or _model_complete_required(turn_coverage, run_coverage)
         complete = (bool(turn["ended_at"]) and turn["capture_state"] == "complete"
                     and (not need_turn_model or turn_coverage.get("model_complete") is True))
+        turns_complete[turn["turn_id"]] = complete
         _count(extra["complete_turns"], "pass" if complete else "unknown",
                {"turn_id": turn["turn_id"]}, "turn_incomplete")
         if host_outcomes_enabled and turn["ended_at"]:
@@ -216,9 +251,14 @@ def _gate(ctx, expect, minimum, answers):
                {"event_id": event["event_id"]}, reason)
     excluded, answer_witnesses = [], []
     excluded_count = mcp_answer_count = answer_count = 0
+    answered_decisions = set()
+    request_states = {}
     for answer in answer_rows(ctx, ctx.run_id):
         answer_count += 1
         mcp_answer_count += answer["origin"] == "mcp"
+        request_states.setdefault(answer["request_event_id"], set()).add(answer["association_state"])
+        if answer["association_state"] == "linked":
+            answered_decisions.add(answer["source_event_id"])
         ids = {key: answer[key] for key in ("request_event_id", "source_event_id", "result_event_id",
                "dispatch_event_id", "binding_witness_event_id", "link_id", "target_pointer")}
         if answers == "mcp" and answer["origin"] == "local":
@@ -238,6 +278,42 @@ def _gate(ctx, expect, minimum, answers):
         scoped = _item("mcp_answer_scope", "answer_occurrence")
         items.append(scoped)
         _count(scoped, "pass" if mcp_answer_count else "unknown", {}, "no_mcp_answers_in_scope")
+    if decision_accountability_enabled:
+        run_model_complete = run_coverage.get("model_complete") is True
+        for decision in decisions:
+            ctx.check_deadline()
+            decision_event_id = decision["event_id"]
+            ids = {
+                "decision_event_id": decision_event_id,
+                "decision_id": decision["decision_id"],
+                "model_call_id": decision["model_call_id"],
+                "turn_id": decision["turn_id"],
+            }
+            if decision_event_id in answered_decisions or decision_event_id in refused_decisions:
+                _count(extra["decision_accountability"], "pass", ids, None)
+                continue
+            if event_complete(decision) is not True:
+                _count(extra["decision_accountability"], "unknown", ids, "decision_incomplete")
+                continue
+            later = later_conversation_requests(ctx, ctx.run_id, decision)
+            if later:
+                first_later = later[0]
+                later_info = request_info(ctx, ctx.run_id, first_later["event_id"])
+                later_state, _ = request_binding_state(ctx, later_info, request_states.get(first_later["event_id"], ()))
+                if later_state == "pass":
+                    _count(extra["decision_accountability"], "fail", ids, "unanswered_decision")
+                else:
+                    _count(extra["decision_accountability"], "unknown", ids, "answer_bindings_unavailable")
+            elif run_open:
+                _count(extra["decision_accountability"], "unknown", ids, "run_open")
+            elif run_close_state != "clean":
+                _count(extra["decision_accountability"], "unknown", ids, "capture_not_closed_cleanly")
+            elif not run_model_complete:
+                _count(extra["decision_accountability"], "unknown", ids, "model_coverage_unavailable")
+            elif decision["turn_id"] is not None and turns_complete.get(decision["turn_id"]) is False:
+                _count(extra["decision_accountability"], "unknown", ids, "turn_incomplete")
+            else:
+                _count(extra["decision_accountability"], "fail", ids, "unanswered_decision")
     if tool_attribution_enabled:
         for operation in ctx.connection.execute("SELECT * FROM operations WHERE run_id=? AND method='tools/call' ORDER BY started_at,operation_id", (ctx.run_id,)):
             ctx.check_deadline()
@@ -264,8 +340,12 @@ def _gate(ctx, expect, minimum, answers):
     stats["tool_calls"] = ctx.connection.execute("SELECT count(*) FROM observed_events WHERE run_id=? AND kind='mcp.request' AND method='tools/call'", (ctx.run_id,)).fetchone()[0]
     actual = {name: stats[name] for name in ACTIVITY}
     for name, value in resolved_minimum.items():
-        _count(extra["minimum_activity"], "pass" if actual[name] >= value else "fail",
-               {"count": name}, "minimum_not_met")
+        if actual[name] >= value:
+            _count(extra["minimum_activity"], "pass", {"count": name}, None)
+        elif run_open:
+            _count(extra["minimum_activity"], "unknown", {"count": name}, "run_open")
+        else:
+            _count(extra["minimum_activity"], "fail", {"count": name}, "minimum_not_met")
     # Sampling failure witnesses is safe because the intact item counts remain.
     # Any other cutoff could hide evidence and cannot establish a pass. This is
     # recorded before the shared envelope fitter can prune diagnostic samples.

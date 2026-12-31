@@ -224,3 +224,64 @@ def test_default_path_matches_default_agent_recorder(tmp_path, monkeypatch):
     assert (tmp_path / "evidattice.sqlite").is_file()
     result = assert_evidence()
     assert result["data"]["status"] == "pass"
+
+
+def test_assert_evidence_zero_tool_qa_dropped_decision_and_open_wal(tmp_path):
+    import sqlite3
+    import time
+    from contextlib import closing
+    from evidattice.easy import AgentRecorder
+
+    qa_path = tmp_path / "qa.sqlite"
+    with AgentRecorder(qa_path) as rec:
+        conv = rec.conversation("qa")
+        with conv.turn("Explain"):
+            with conv.model_call({"messages": [{"role": "user", "content": "Explain"}]}) as call:
+                call.done({"content": "Answer"})
+    qa_result = assert_evidence(qa_path)
+    assert qa_result["data"]["status"] == "pass"
+    assert qa_result["data"]["expectations"] == {
+        "boundaries": ["host", "model"],
+        "min_activity": {"model_responses": 1},
+        "answers": "all",
+    }
+
+    empty_path = tmp_path / "empty.sqlite"
+    with AgentRecorder(empty_path):
+        pass
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(empty_path)
+
+    dropped_path = tmp_path / "dropped.sqlite"
+    with AgentRecorder(dropped_path) as rec:
+        conv = rec.conversation("drop")
+        with conv.turn("two"):
+            with conv.model_call({"messages": [{"role": "user", "content": "go"}]}) as call:
+                call.done({"content": "calls"})
+                c1 = call.choice("a", {})
+                call.choice("b", {})
+            with c1.run(local=True) as att:
+                assert att.call(lambda: "ok") == "ok"
+            msg = att.answer({"role": "tool", "tool_call_id": "1", "content": "ok"})
+            with conv.model_call({"messages": [{"role": "user", "content": "go"}, msg]}) as call2:
+                call2.done({"content": "done"})
+    with pytest.raises(AssertionError, match="decision_accountability"):
+        assert_evidence(dropped_path)
+
+    # Live open Run 2 appended onto qa_path raises AssertionError with VERDICT: UNKNOWN and close="open".
+    rec_open = AgentRecorder(qa_path)
+    rec_open.start()
+    try:
+        run2_id = rec_open._recorder.capture_scope().run_id
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(qa_path.as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run2_id,)).fetchone():
+                    break
+            time.sleep(0.01)
+        with pytest.raises(AssertionError) as caught:
+            assert_evidence(qa_path)
+        assert "VERDICT: UNKNOWN" in str(caught.value)
+        assert 'close="open"' in str(caught.value)
+    finally:
+        rec_open.close()

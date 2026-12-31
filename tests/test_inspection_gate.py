@@ -448,8 +448,10 @@ def test_known_event_contract_requires_its_declared_boundary(tmp_path, kind):
         recorder = Recorder(path, capture="content", coverage=COVERAGE)
         with recorder.turn("Model-only observation"):
             request = observe(recorder, "model.request", {"messages": []}, messages=[])
-            observe(recorder, "model.tool_call", {}, name="answer", model_call_id=request.model_call_id)
+            decision = observe(recorder, "model.tool_call", {}, name="answer", model_call_id=request.model_call_id)
             observe(recorder, "model.response", {}, model_call_id=request.model_call_id)
+            with recorder.dispatch(action="refuse", name="answer", arguments={}, decision_event_ids=[decision.event_id]):
+                pass
         assert recorder.close().portable
     else:
         path, _, _ = record(tmp_path, prepared=True, discovery=True)
@@ -1009,3 +1011,387 @@ def test_real_local_text_and_text_block_tools_and_demo_mixed_end_to_end(tmp_path
         ).fetchone()[0]
     assert inspect.gate(demo_db, mixed_run)["data"]["status"] == "unknown"
     assert inspect.gate(demo_db, mixed_run, answers="mcp")["data"]["status"] == "pass"
+
+
+def _wait_committed(path, run_id, min_events):
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            run_present = db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            count = db.execute("SELECT count(*) FROM observed_events WHERE run_id=?", (run_id,)).fetchone()[0]
+        if run_present and count >= min_events:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"Expected run {run_id} with at least {min_events} observed events to commit.")
+
+
+def test_decision_aware_default_gate_qa_custom_minima_and_mcp_inference(tmp_path):
+    from evidattice.easy import AgentRecorder
+
+    qa = tmp_path / "qa.sqlite"
+    with AgentRecorder(qa) as rec:
+        conv = rec.conversation("qa")
+        with conv.turn("What is 2+2?"):
+            with conv.model_call({"messages": [{"role": "user", "content": "What is 2+2?"}]}) as call:
+                call.done({"content": "4"})
+
+    qa_res = inspect.gate(qa)
+    assert qa_res["ok"] and qa_res["data"]["status"] == "pass", qa_res
+    assert qa_res["data"]["expectations"] == {
+        "boundaries": ["host", "model"],
+        "min_activity": {"model_responses": 1},
+        "answers": "all",
+    }
+    assert item(qa_res, "decision_accountability")["status"] == "not_applicable"
+
+    # Custom positive non-turn activity minima work; turns-only remains rejected for model+host.
+    for key in ("model_requests", "model_responses"):
+        custom = inspect.gate(qa, min_activity={key: 1})
+        assert custom["ok"] and custom["data"]["status"] == "pass", (key, custom)
+    for key in ("decisions", "tool_calls", "answer_occurrences"):
+        custom_unmet = inspect.gate(qa, min_activity={key: 1})
+        assert custom_unmet["ok"] and custom_unmet["data"]["status"] == "fail", (key, custom_unmet)
+        assert item(custom_unmet, "minimum_activity")["failed"] == 1
+    vacuous = inspect.gate(qa, min_activity={"turns": 1})
+    assert not vacuous["ok"] and vacuous["error"]["reason"] == "invalid_activity"
+
+    # Explicit expect=["model", "host", "mcp"] keeps mcp required even when 0 MCP events exist.
+    explicit_qa = inspect.gate(qa, expect=["model", "host", "mcp"])
+    assert explicit_qa["ok"] and explicit_qa["data"]["status"] == "pass", explicit_qa
+    assert explicit_qa["data"]["expectations"]["boundaries"] == ["host", "mcp", "model"]
+
+    no_mcp_producer = tmp_path / "no-mcp-producer.sqlite"
+    rec_nomcp = Recorder(
+        no_mcp_producer,
+        capture="content",
+        coverage={"producers": {"model": "m", "host": "h", "mcp": None}, "model_complete": True},
+    )
+    with rec_nomcp.turn("qa"):
+        req = observe(rec_nomcp, "model.request", {"messages": []}, messages=[])
+        observe(rec_nomcp, "model.response", {}, model_call_id=req.model_call_id)
+    assert rec_nomcp.close().portable
+    assert inspect.gate(no_mcp_producer)["data"]["status"] == "pass"
+    strict_fail = inspect.gate(no_mcp_producer, expect=["model", "host", "mcp"])
+    assert strict_fail["ok"] and strict_fail["data"]["status"] == "fail"
+    assert item(strict_fail, "coverage.mcp")["status"] == "fail"
+
+    # Empty 0-response model+host runs (0 turns or empty turn) still fail minimum_activity.
+    for with_empty_turn in (False, True):
+        empty = tmp_path / f"empty-{with_empty_turn}.sqlite"
+        with AgentRecorder(empty) as rec:
+            if with_empty_turn:
+                conv = rec.conversation("qa")
+                with conv.turn("empty"):
+                    pass
+        empty_res = inspect.gate(empty)
+        assert empty_res["ok"] and empty_res["data"]["status"] == "fail", empty_res
+        assert empty_res["data"]["expectations"] == {
+            "boundaries": ["host", "model"],
+            "min_activity": {"model_responses": 1},
+            "answers": "all",
+        }
+        assert item(empty_res, "minimum_activity")["failed"] == 1
+
+    # AgentRecorder run with MCP activity retains mcp in inferred boundaries.
+    easy_mcp = tmp_path / "easy-mcp.sqlite"
+    rec_easy_mcp = Recorder(
+        easy_mcp,
+        capture="content",
+        coverage={"producers": {"model": "easy.model", "host": "easy.host", "mcp": "easy.mcp"}, "model_complete": True},
+    )
+    with rec_easy_mcp.turn("mcp"):
+        req = observe(rec_easy_mcp, "model.request", {"messages": []}, messages=[])
+        dec = observe(rec_easy_mcp, "model.tool_call", {}, name="ping", model_call_id=req.model_call_id)
+        observe(rec_easy_mcp, "model.response", {}, model_call_id=req.model_call_id)
+        start = rec_easy_mcp.start_operation(
+            scope=rec_easy_mcp.capture_scope(), client_id="tools", method="tools/call",
+            name="ping", arguments={}, link_basis="propagated", decision_id=dec.decision_id,
+        )
+        assert start.status == "accepted"
+        end = rec_easy_mcp.finish_operation(start.ticket, status="ok", result="pong", text_paths=[""])
+        assert end.status == "accepted"
+        msg = {"role": "tool", "content": "pong"}
+        req2 = observe(rec_easy_mcp, "model.request", {"messages": [msg]}, messages=[{"bindings": [
+            {"decision_event_id": dec.event_id, "result_event_id": end.event_id, "pointer": "/content", "text_paths": [""]},
+        ]}])
+        observe(rec_easy_mcp, "model.response", {}, model_call_id=req2.model_call_id)
+    assert rec_easy_mcp.close().portable
+    mcp_res = inspect.gate(easy_mcp)
+    assert mcp_res["ok"] and mcp_res["data"]["status"] == "pass", mcp_res
+    assert mcp_res["data"]["expectations"] == {
+        "boundaries": ["host", "mcp", "model"],
+        "min_activity": {"answer_occurrences": 1},
+        "answers": "all",
+    }
+
+
+def test_decision_accountability_dropped_refused_deferred_and_multiturn_ordering(tmp_path):
+    from evidattice.behavior import BehaviorRecorder
+
+    def build_two_decisions(name, second_mode):
+        path = tmp_path / f"{name}.sqlite"
+        rec = Recorder(path, capture="content", coverage=COVERAGE)
+        with rec.turn("two-tools"):
+            req1 = observe(rec, "model.request", {"messages": []}, messages=[])
+            d1 = observe(rec, "model.tool_call", {"arguments": {"i": 1}}, name="t1", model_call_id=req1.model_call_id)
+            d2 = observe(rec, "model.tool_call", {"arguments": {"i": 2}}, name="t2", model_call_id=req1.model_call_id)
+            observe(rec, "model.response", {}, model_call_id=req1.model_call_id)
+            with rec.dispatch(action="local", name="t1", arguments={"i": 1}, decision_event_ids=[d1.event_id]):
+                r1 = observe(rec, "host.tool_result", "ok1", sources=[], text_paths=[""])
+            if second_mode in {"refuse", "defer"}:
+                with rec.dispatch(action=second_mode, name="t2", arguments={"i": 2}, decision_event_ids=[d2.event_id]):
+                    pass
+            elif second_mode == "local_dropped":
+                with rec.dispatch(action="local", name="t2", arguments={"i": 2}, decision_event_ids=[d2.event_id]):
+                    observe(rec, "host.tool_result", "ok2", sources=[], text_paths=[""])
+            msg1 = {"role": "tool", "content": "ok1"}
+            req2 = observe(rec, "model.request", {"messages": [msg1]}, messages=[{"bindings": [
+                {"decision_event_id": d1.event_id, "result_event_id": r1.event_id, "pointer": "/content", "text_paths": [""]},
+            ]}])
+            observe(rec, "model.response", {}, model_call_id=req2.model_call_id)
+        assert rec.close().portable
+        return path, d2.event_id
+
+    # 1 answered + 1 silently dropped (and local-executed-but-unanswered) -> FAIL decision_accountability, check stays 9 items PASS.
+    for mode in ("dropped", "local_dropped"):
+        bad_path, dropped_id = build_two_decisions(mode, mode)
+        gate_res = inspect.gate(bad_path)
+        assert gate_res["ok"] and gate_res["data"]["status"] == "fail", gate_res
+        assert gate_res["data"]["required_failures"] == ["decision_accountability"]
+        acct = item(gate_res, "decision_accountability")
+        assert (acct["applicable"], acct["observed"], acct["failed"], acct["unknown"]) == (2, 2, 1, 0)
+        assert acct["witnesses"][0]["reason"] == "unanswered_decision"
+        assert acct["witnesses"][0]["ids"]["decision_event_id"] == dropped_id
+        check_res = inspect.check(bad_path)
+        assert check_res["ok"] and check_res["data"]["status"] == "pass"
+        assert len(check_res["data"]["items"]) == 9
+        doc_res = inspect.diagnose(bad_path)
+        assert doc_res["ok"]
+        unanswered = [entry for entry in doc_res["data"]["diagnostics"] if entry["code"] == "unanswered_decision"]
+        assert len(unanswered) == 1 and unanswered[0]["location"]["event_id"] == dropped_id
+
+    # 1 answered + 1 refuse/defer -> PASS gate, 0 unanswered_decision in doctor.
+    for mode in ("refuse", "defer"):
+        ok_path, _ = build_two_decisions(mode, mode)
+        gate_res = inspect.gate(ok_path)
+        assert gate_res["ok"] and gate_res["data"]["status"] == "pass", gate_res
+        acct = item(gate_res, "decision_accountability")
+        assert (acct["applicable"], acct["observed"], acct["failed"], acct["unknown"]) == (2, 2, 0, 0)
+        assert not any(entry["code"] == "unanswered_decision" for entry in inspect.diagnose(ok_path)["data"]["diagnostics"])
+
+    # All-refused / all-deferred single-decision runs pass without requiring an answer occurrence.
+    for mode in ("refuse", "defer"):
+        only_path = tmp_path / f"only-{mode}.sqlite"
+        rec = Recorder(only_path, capture="content", coverage=COVERAGE)
+        with rec.turn(f"only-{mode}"):
+            req = observe(rec, "model.request", {"messages": []}, messages=[])
+            dec = observe(rec, "model.tool_call", {"arguments": {}}, name="blocked", model_call_id=req.model_call_id)
+            observe(rec, "model.response", {}, model_call_id=req.model_call_id)
+            with rec.dispatch(action=mode, name="blocked", arguments={}, decision_event_ids=[dec.event_id]):
+                pass
+        assert rec.close().portable
+        res = inspect.gate(only_path)
+        assert res["ok"] and res["data"]["status"] == "pass", res
+        assert res["data"]["expectations"]["min_activity"] == {"model_responses": 1}
+        assert item(res, "decision_accountability")["status"] == "pass"
+
+    # Partial model coverage with no later request is UNKNOWN (not FAIL), while a skipping later request is FAIL.
+    partial_path = tmp_path / "partial-model.sqlite"
+    rec = Recorder(partial_path, capture="content",
+                   coverage={"producers": COVERAGE["producers"], "model_complete": False})
+    with rec.turn("partial-no-later"):
+        req = observe(rec, "model.request", {"messages": []}, messages=[])
+        observe(rec, "model.tool_call", {}, name="t", model_call_id=req.model_call_id)
+        observe(rec, "model.response", {}, model_call_id=req.model_call_id)
+    assert rec.close().portable
+    partial_res = inspect.gate(partial_path, min_activity={"model_responses": 1})
+    assert partial_res["ok"] and partial_res["data"]["status"] == "unknown", partial_res
+    assert item(partial_res, "decision_accountability")["witnesses"][0]["reason"] == "model_coverage_unavailable"
+
+    # Multi-turn ordering: (Q&A -> 2-tools 1-dropped) FAILS; (2-tools 1-refused+1-answered -> Q&A) PASSES.
+    order_fail = tmp_path / "order-qa-then-drop.sqlite"
+    rec = Recorder(order_fail, capture="content", coverage=COVERAGE)
+    with rec.turn("turn1-qa", conversation_id="conv"):
+        r0 = observe(rec, "model.request", {"messages": []}, messages=[])
+        observe(rec, "model.response", {}, model_call_id=r0.model_call_id)
+    with rec.turn("turn2-drop", conversation_id="conv"):
+        r1 = observe(rec, "model.request", {"messages": []}, messages=[])
+        d1 = observe(rec, "model.tool_call", {}, name="a", model_call_id=r1.model_call_id)
+        d2 = observe(rec, "model.tool_call", {}, name="b", model_call_id=r1.model_call_id)
+        observe(rec, "model.response", {}, model_call_id=r1.model_call_id)
+        with rec.dispatch(action="local", name="a", arguments={}, decision_event_ids=[d1.event_id]):
+            res1 = observe(rec, "host.tool_result", "1", sources=[], text_paths=[""])
+        r2 = observe(rec, "model.request", {"messages": [{"role": "tool", "content": "1"}]}, messages=[{"bindings": [
+            {"decision_event_id": d1.event_id, "result_event_id": res1.event_id, "pointer": "/content", "text_paths": [""]},
+        ]}])
+        observe(rec, "model.response", {}, model_call_id=r2.model_call_id)
+    assert rec.close().portable
+    order_fail_gate = inspect.gate(order_fail)
+    assert order_fail_gate["data"]["status"] == "fail"
+    assert order_fail_gate["data"]["required_failures"] == ["decision_accountability"]
+    assert item(order_fail_gate, "decision_accountability")["witnesses"][0]["ids"]["decision_event_id"] == d2.event_id
+    assert inspect.check(order_fail)["data"]["status"] == "pass" and len(inspect.check(order_fail)["data"]["items"]) == 9
+    assert any(d["code"] == "unanswered_decision" and d["location"]["event_id"] == d2.event_id
+               for d in inspect.diagnose(order_fail)["data"]["diagnostics"])
+
+    order_pass = tmp_path / "order-refused-then-qa.sqlite"
+    rec = Recorder(order_pass, capture="content", coverage=COVERAGE)
+    with rec.turn("turn1-tools", conversation_id="conv"):
+        r1 = observe(rec, "model.request", {"messages": []}, messages=[])
+        d1 = observe(rec, "model.tool_call", {}, name="a", model_call_id=r1.model_call_id)
+        d2 = observe(rec, "model.tool_call", {}, name="b", model_call_id=r1.model_call_id)
+        observe(rec, "model.response", {}, model_call_id=r1.model_call_id)
+        with rec.dispatch(action="local", name="a", arguments={}, decision_event_ids=[d1.event_id]):
+            res1 = observe(rec, "host.tool_result", "1", sources=[], text_paths=[""])
+        with rec.dispatch(action="refuse", name="b", arguments={}, decision_event_ids=[d2.event_id]):
+            pass
+        r2 = observe(rec, "model.request", {"messages": [{"role": "tool", "content": "1"}]}, messages=[{"bindings": [
+            {"decision_event_id": d1.event_id, "result_event_id": res1.event_id, "pointer": "/content", "text_paths": [""]},
+        ]}])
+        observe(rec, "model.response", {}, model_call_id=r2.model_call_id)
+    with rec.turn("turn2-qa", conversation_id="conv"):
+        r3 = observe(rec, "model.request", {"messages": []}, messages=[])
+        observe(rec, "model.response", {}, model_call_id=r3.model_call_id)
+    assert rec.close().portable
+    order_pass_gate = inspect.gate(order_pass)
+    assert order_pass_gate["data"]["status"] == "pass", order_pass_gate
+    assert item(order_pass_gate, "decision_accountability")["status"] == "pass"
+    assert inspect.check(order_pass)["data"]["status"] == "pass" and len(inspect.check(order_pass)["data"]["items"]) == 9
+    assert not any(d["code"] == "unanswered_decision" for d in inspect.diagnose(order_pass)["data"]["diagnostics"])
+
+    # MCP-only and host-only runs mark decision_accountability not_applicable.
+    beh = tmp_path / "beh-na.sqlite"
+    with BehaviorRecorder(beh) as brec:
+        with brec.scenario("s") as sc:
+            sc.check("ok", "pass")
+    assert item(inspect.gate(beh), "decision_accountability")["status"] == "not_applicable"
+
+    proxy = tmp_path / "proxy-na.sqlite"
+    prec = Recorder(proxy, capture="content",
+                    coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False})
+    st = prec.start_operation(scope=prec.capture_scope(), client_id="proxy", method="tools/call", name="op", arguments={})
+    assert st.status == "accepted"
+    assert prec.finish_operation(st.ticket, status="ok", result="ok").status == "accepted"
+    assert prec.close().portable
+    assert item(inspect.gate(proxy), "decision_accountability")["status"] == "not_applicable"
+
+
+def test_live_open_wal_run_unknown_headers_and_contradiction_fail(tmp_path):
+    from evidattice._inspect_text import render
+    from evidattice.behavior import BehaviorRecorder
+    from evidattice.easy import AgentRecorder
+
+    wal_path = tmp_path / "live-wal.sqlite"
+    # Run 1: clean passing 0-tool Q&A run.
+    with AgentRecorder(wal_path) as rec1:
+        conv1 = rec1.conversation("chat")
+        with conv1.turn("hello"):
+            with conv1.model_call({"messages": [{"role": "user", "content": "hello"}]}) as call:
+                call.done({"content": "hi"})
+    run1_id = inspect.runs(wal_path)["data"]["items"][0]["run_id"]
+    run1_gate = inspect.gate(wal_path, run1_id)
+    assert run1_gate["ok"] and run1_gate["data"]["status"] == "pass"
+    assert f'Run "{run1_id}"  close="clean"' in render(run1_gate)
+
+    # Run 2: live open WAL appended to the same file.
+    rec2 = AgentRecorder(wal_path)
+    rec2.start()
+    try:
+        run2_id = rec2._recorder.capture_scope().run_id
+        _wait_committed(wal_path, run2_id, 0)
+
+        # Stage 1: live open Run 2 at 0 turns -> UNKNOWN (run_open), close="open" in gate/check text.
+        open_zero = inspect.gate(wal_path)
+        assert open_zero["ok"] and open_zero["scope"]["run_id"] == run2_id
+        assert open_zero["data"]["status"] == "unknown", open_zero
+        assert open_zero["data"]["required_failures"] == []
+        assert item(open_zero, "minimum_activity")["status"] == "unknown"
+        assert item(open_zero, "minimum_activity")["witnesses"][0]["reason"] == "run_open"
+        gate_text = render(open_zero)
+        assert "VERDICT: UNKNOWN" in gate_text and f'Run "{run2_id}"  close="open"' in gate_text
+        check_text = render(inspect.check(wal_path))
+        assert f'Run "{run2_id}"  close="open"' in check_text
+        # Run 1 stays PASS when explicitly selected while Run 2 is open.
+        assert inspect.gate(wal_path, run1_id)["data"]["status"] == "pass"
+
+        # Stage 2: mid-tool (2 tool calls emitted, before 2nd model.request) -> UNKNOWN (run_open).
+        conv2 = rec2.conversation("live")
+        with conv2.turn("two-calls"):
+            with conv2.model_call({"messages": [{"role": "user", "content": "two"}]}) as call1:
+                call1.done({"content": "calling"})
+                ch1 = call1.choice("t1", {"x": 1})
+                ch2 = call1.choice("t2", {"x": 2})
+            _wait_committed(wal_path, run2_id, 4)
+            mid_gate = inspect.gate(wal_path)
+            assert mid_gate["ok"] and mid_gate["data"]["status"] == "unknown", mid_gate
+            assert mid_gate["data"]["required_failures"] == []
+            assert item(mid_gate, "decision_accountability")["status"] == "unknown"
+            assert item(mid_gate, "decision_accountability")["witnesses"][0]["reason"] == "run_open"
+            assert item(mid_gate, "minimum_activity")["witnesses"][0]["reason"] == "run_open"
+            assert not any(d["code"] == "unanswered_decision" for d in inspect.diagnose(wal_path)["data"]["diagnostics"])
+
+            # Stage 3: 2nd model.request answers t1 and skips t2 while still open -> FAIL immediately.
+            with ch1.run(local=True) as att1:
+                assert att1.call(lambda: "res1") == "res1"
+            msg1 = att1.answer({"role": "tool", "tool_call_id": "id1", "content": "res1"})
+            with conv2.model_call({"messages": [{"role": "user", "content": "two"}, msg1]}) as call2:
+                call2.done({"content": "done"})
+            _wait_committed(wal_path, run2_id, 8)
+            skipped_gate = inspect.gate(wal_path)
+            assert skipped_gate["ok"] and skipped_gate["data"]["status"] == "fail", skipped_gate
+            assert skipped_gate["data"]["required_failures"] == ["decision_accountability"]
+            assert item(skipped_gate, "decision_accountability")["witnesses"][0]["reason"] == "unanswered_decision"
+            assert any(d["code"] == "unanswered_decision" for d in inspect.diagnose(wal_path)["data"]["diagnostics"])
+    finally:
+        rec2.close()
+
+    # Open WAL run with a real text_mismatch still returns FAIL (exit 2).
+    bad_wal = tmp_path / "open-mismatch.sqlite"
+    rec_bad = AgentRecorder(bad_wal)
+    rec_bad.start()
+    try:
+        bad_run_id = rec_bad._recorder.capture_scope().run_id
+        conv = rec_bad.conversation("bad")
+        with conv.turn("mismatch"):
+            with conv.model_call({"messages": [{"role": "user", "content": "go"}]}) as c1:
+                c1.done({"content": "call"})
+                ch = c1.choice("echo", {})
+            with ch.run(local=True) as att:
+                assert att.call(lambda: "42") == "42"
+            msg = att.answer({"role": "tool", "tool_call_id": "m1", "content": "99"})
+            with conv.model_call({"messages": [{"role": "user", "content": "go"}, msg]}) as c2:
+                c2.done({"content": "done"})
+            _wait_committed(bad_wal, bad_run_id, 7)
+            bad_res = inspect.gate(bad_wal)
+            assert bad_res["ok"] and bad_res["data"]["status"] == "fail", bad_res
+            assert "answer_comparisons" in bad_res["data"]["required_failures"]
+            assert f'Run "{bad_run_id}"  close="open"' in render(bad_res)
+    finally:
+        rec_bad.close()
+
+    # Open BehaviorRecorder run: 0 turns -> UNKNOWN (run_open); failed host.check -> FAIL.
+    beh_wal = tmp_path / "open-beh.sqlite"
+    with BehaviorRecorder(beh_wal) as brec:
+        beh_run_id = brec._recorder.capture_scope().run_id
+        _wait_committed(beh_wal, beh_run_id, 0)
+        open_beh = inspect.gate(beh_wal)
+        assert open_beh["ok"] and open_beh["data"]["status"] == "unknown", open_beh
+        assert item(open_beh, "minimum_activity")["witnesses"][0]["reason"] == "run_open"
+        with brec.scenario("s") as sc:
+            sc.check("broken", "fail", reason="bad")
+            _wait_committed(beh_wal, beh_run_id, 1)
+            fail_beh = inspect.gate(beh_wal)
+            assert fail_beh["ok"] and fail_beh["data"]["status"] == "fail", fail_beh
+            assert "host_outcomes" in fail_beh["data"]["required_failures"]
+
+    # Closed incomplete run with 0 activity still fails minimum_activity (minimum_not_met).
+    inc_empty = tmp_path / "incomplete-empty.sqlite"
+    irec = Recorder(inc_empty, capture="content", coverage=COVERAGE)
+    assert irec.close().portable
+    mutate(inc_empty, "UPDATE runs SET close_state='incomplete'")
+    inc_res = inspect.gate(inc_empty)
+    assert inc_res["ok"] and inc_res["data"]["status"] == "fail", inc_res
+    assert item(inc_res, "minimum_activity")["status"] == "fail"
+    assert item(inc_res, "minimum_activity")["witnesses"][0]["reason"] == "minimum_not_met"
