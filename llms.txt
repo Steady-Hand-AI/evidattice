@@ -1,0 +1,49 @@
+# Evidattice
+
+> Evidattice records what Python applications, AI agent hosts, tests, and MCP servers do into portable schema 6 SQLite files, with read-only CLI, Python, and MCP inspection plus deterministic evidence gating.
+
+Start here for autonomous setup and integration: read [Agent setup](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/agent-setup.md) first, pick the integration lane that fits your project, and verify with `assert_evidence(rec)` or `evidattice gate`.
+
+## AI Coding Agent Onboarding
+
+- [Agent setup](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/agent-setup.md): Autonomous operating rules, 4-lane integration decision router, copy-paste MCP and proxy configs for Claude Code, Codex, Cursor, Windsurf, Cline, VS Code, and CI, 5 pre-tested recipes, and self-verification checklist.
+- [Agent guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/agent-guide.md): Compact install and runnable walkthroughs for pytest, `BehaviorRecorder`, core `Recorder`, failing demo verdicts, and exit codes.
+- [README](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/README.md): Package overview, installation (`evidattice==0.6.0`), quickstarts, demo table, and full documentation index.
+
+## Integration and Capture
+
+- [Easy integration](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/easy-integration.md): `AgentRecorder` guide covering turns with `conditions=`, sync/async OpenAI Chat and AnyLLM `create=`, streaming `call.tool_calls` and `call.choice(tc)`, `attempt.answer_mcp(...)`, local `attempt.call(...)`, `rec.run_id`, and `assert_evidence(rec)`.
+- [Recording proxy](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/proxy.md): Zero-code stdio MCP server recording (`evidattice proxy`), options, observer limits, and troubleshooting.
+- [Capture API](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/capture.md): Core SDK-free `Recorder` API, directory resolution, post-close `rec.run_id`, all 8 observation kinds (`model.*`, `host.*`, `cache.served`), typed `TypedDict` facts, retention, and shutdown.
+- [Integrations](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/integrations.md): Low-level SDK adapters (`openai_chat`, `anyllm_ollama`, `mcp_client`, `mcp_session`, `mcp_session_legacy`), usage token SQL queries, retention callbacks, and host framework hooks.
+
+## Inspection, Gating, and MCP Server
+
+- [Inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/inspection.md): Read-only Python `evidattice.inspect` reference and `evidattice` CLI (`runs`, `turns`, `explain`, `gate`, `check`, `doctor`, `slice`, `payload`, `sql`, `snapshot`, `schema`), decision-aware auto-profile gate, `unanswered_decision`, and open-WAL `UNKNOWN` semantics.
+- [MCP inspection](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/mcp-inspection.md): Read-only `evidattice mcp FILE` server setup, live WAL and append inspection, 6 default tools plus opt-in `--allow-content` `read_payload`, and proxy host config.
+
+## Architecture, Testing, and Releases
+
+- [Architecture](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/architecture.md): Schema 6 modules, 7 SQLite tables, 3 views, link relations, and ownership/capture/reader invariants.
+- [One-page architecture diagram](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/architecture.html): Static offline visual map of Evidattice schema 6 boundaries, capture modules, tables, readers, tools, and verdicts.
+- [Testing](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/testing.md): `assert_evidence(rec)` test assertions, `tools/ci.sh` (`core` with `mypy`, `integration`), compatibility profiles, and `tools/check_package.py`.
+- [Examples guide](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/examples.md): Overview of offline runnable examples and the 6 `openai_mcp.py` verification cases.
+- [Release notes](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/release-notes.md): Highlights for Evidattice 0.6.0.
+- [Releasing](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/docs/releasing.md): Maintainer validation, Trusted Publishing workflow, and local release helper tests.
+- [Changelog](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/CHANGELOG.md): Release history for 0.6.0 and 0.5.x.
+
+## Runnable Examples
+
+- [quickstart.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/quickstart.py): Minimal core `Recorder` script emitting one `host.tool_result` observation.
+- [agent_recorder.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/agent_recorder.py): SDK-free `AgentRecorder` local-tool roundtrip that passes `evidattice gate`, plus `--disabled` no-op mode.
+- [regression/test_host.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/regression/test_host.py): `unittest` suite pairing `assert_evidence` with independent application assertions.
+- [regression/host.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/regression/host.py): Deterministic multi-scenario host used by `examples/regression/test_host.py`.
+- [tool_roundtrip.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/tool_roundtrip.py): Core `Recorder` with OpenAI Chat and MCP adapters, declared preparation, and `--no-capture` mode.
+- [openai_mcp.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/openai_mcp.py): `AgentRecorder` with real OpenAI and MCP SDK clients using `call.choice(selected)` and `attempt.answer_mcp(...)` across 6 verification cases.
+- [openai_mcp_peers.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/openai_mcp_peers.py): Deterministic local OpenAI and MCP peers supporting `examples/openai_mcp.py`.
+- [inspect_recording.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/inspect_recording.py): MCP client launching `evidattice mcp` to inspect a recording (with optional `--allow-content`).
+- [proxy_server.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/proxy_server.py): Deterministic stdio MCP server (`answer({}) -> "42"`) for `evidattice proxy`.
+- [pydantic_openai.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/pydantic_openai.py): Recording OpenAI Chat calls inside Pydantic AI with a mocked local response.
+- [fast_agent.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/fast_agent.py): `make_recorded_llm_factory` attachment helper for `fast-agent`.
+- [fastmcp_session.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/fastmcp_session.py): `attach_session` helper for FastMCP client sessions.
+- [mcp_agent_session.py](https://github.com/Steady-Hand-AI/evidattice/blob/0.6.0/examples/mcp_agent_session.py): `make_session_init_hook` helper for `mcp-agent` 0.2 (MCP 1.x).

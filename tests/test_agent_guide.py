@@ -23,6 +23,7 @@ import evidattice
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "agent-guide.md"
+AGENT_SETUP = ROOT / "docs" / "agent-setup.md"
 README = ROOT / "README.md"
 # docs/mcp-inspection.md: six default tools; payload access is a startup opt-in.
 SPECIFIED_TOOLS = ("gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems")
@@ -426,3 +427,32 @@ def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):
                 shown.append(first[0])
     check.is_true(bool(shown), msg="A documented `gate --text` command is shown with its real first output line.")
     check.less_equal(len(text.split()), 2000, msg="The guide stays at or under 2,000 words.")
+
+
+def test_agent_setup_flagship_recipes_execute_and_pass_gate(tmp_path):
+    """Flagship SDK-free Python recipes in docs/agent-setup.md run cleanly and pass assert_evidence(rec)."""
+    text = AGENT_SETUP.read_text(encoding="utf-8")
+    parts = re.split(r"^### ([^\n]+)\n", text, flags=re.M)
+    recipes = dict(zip(parts[1::2], parts[2::2]))
+    expected_prefixes = ("Recipe 1:", "Recipe 3:", "Recipe 4:")
+    ran = 0
+    for prefix in expected_prefixes:
+        heading = next((title for title in recipes if title.startswith(prefix)), None)
+        assert heading is not None, f"docs/agent-setup.md is missing {prefix}"
+        blocks = fenced(recipes[heading], "python")
+        assert blocks, f"{heading} must contain a runnable Python block."
+        for index, source in enumerate(blocks):
+            workdir = tmp_path / f"{prefix.rstrip(':').lower().replace(' ', '-')}-{index}"
+            workdir.mkdir()
+            run_guide_block(workdir, f"python -IB - <<'PY'\n{source}\nPY")
+            recordings = recordings_under(workdir)
+            assert len(recordings) == 1, f"{heading} block {index} must create one recording."
+            recording = recordings[0]
+            assert recording.name == "evidattice.sqlite"
+            assert not any(Path(str(recording) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+            with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                assert db.execute("PRAGMA application_id").fetchone() == (0,)
+                assert db.execute("PRAGMA user_version").fetchone() == (6,)
+                assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+            ran += 1
+    assert ran == 4, "Expected Recipe 1 (1 block), Recipe 3 (1 block), and Recipe 4 (2 blocks) to execute."

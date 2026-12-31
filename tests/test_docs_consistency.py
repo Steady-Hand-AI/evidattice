@@ -13,9 +13,11 @@ is also in the element's visible text.
   ``data-boundary`` boundary accepted by ``--expect``
   ``data-verdict``  gate status, together with ``data-exit``
 """
+import ast
 from html.parser import HTMLParser
 import importlib.util
 from inspect import signature
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,15 +25,20 @@ import sys
 
 from pytest_check import check
 
-from evidattice import inspect
+from evidattice import _capture, inspect
 
 
 ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs" / "architecture.html"
 ARCHITECTURE = ROOT / "docs" / "architecture.md"
+CAPTURE = ROOT / "docs" / "capture.md"
 INSPECTION = ROOT / "docs" / "inspection.md"
+AGENT_SETUP = ROOT / "docs" / "agent-setup.md"
+LLMS_TXT = ROOT / "llms.txt"
+MANIFEST = ROOT / "MANIFEST.in"
 README = ROOT / "README.md"
 SCHEMA_SQL = ROOT / "src" / "evidattice" / "schema.sql"
+FENCE = re.compile(r"^```([A-Za-z0-9_-]*)[^\n]*\n(.*?)^```[ \t]*$", re.S | re.M)
 # docs/mcp-inspection.md: six default tools and the opt-in payload tool.
 SPECIFIED_TOOLS = {"gate", "list_runs", "find_turns", "explain_turn", "trace_back", "summarize_problems", "read_payload"}
 MAX_MAP_BYTES = 40_000
@@ -278,3 +285,109 @@ def test_release_docs_match_package_version_and_schema_6():
             headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
             anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
             assert fragment in anchors, destination
+
+
+def _heading_anchors(path: Path) -> set[str]:
+    headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+    return {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
+
+
+def _verify_repo_link(source: Path, destination: str, tagged_prefix: str) -> None:
+    if destination.startswith(tagged_prefix):
+        target, _, fragment = destination.removeprefix(tagged_prefix).partition("#")
+        path = (ROOT / target).resolve()
+    elif destination.startswith(("http://", "https://")):
+        return
+    elif destination.startswith("#"):
+        path, fragment = source.resolve(), destination[1:]
+    else:
+        target, _, fragment = destination.partition("#")
+        path = (source.parent / target).resolve()
+    assert path.is_file() and path.is_relative_to(ROOT), f"{source.relative_to(ROOT)}: broken link {destination}"
+    if fragment:
+        assert fragment in _heading_anchors(path), f"{source.relative_to(ROOT)}: missing anchor {destination}"
+
+
+def test_llms_txt_packaged_and_indexes_public_docs_and_examples():
+    version = inspect.schema()["data"]["package_version"]
+    tagged = f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/"
+    assert LLMS_TXT.is_file(), "Root llms.txt must exist."
+    first_manifest_line = MANIFEST.read_text(encoding="utf-8").splitlines()[0]
+    assert "llms.txt" in first_manifest_line.split(), "MANIFEST.in line 1 must include llms.txt."
+    for forbidden in ("AGENTS.md", "CLAUDE.md", "SKILL.md"):
+        assert not (ROOT / forbidden).exists(), f"Forbidden filename must not exist: {forbidden}"
+
+    text = LLMS_TXT.read_text(encoding="utf-8")
+    links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", text)
+    assert links, "llms.txt must contain links."
+    targets = set()
+    for destination in links:
+        assert destination.startswith(tagged), destination
+        _verify_repo_link(LLMS_TXT, destination, tagged)
+        targets.add(destination.removeprefix(tagged).partition("#")[0])
+
+    expected_docs = {"README.md", "CHANGELOG.md"} | {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "docs").iterdir()
+        if path.suffix in {".md", ".html"}
+    }
+    expected_examples = {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "examples").rglob("*.py")
+    }
+    missing = (expected_docs | expected_examples) - targets
+    assert not missing, f"llms.txt is missing public docs or examples: {sorted(missing)}"
+
+
+def test_agent_setup_links_anchors_ast_and_json():
+    version = inspect.schema()["data"]["package_version"]
+    tagged = f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/"
+    assert AGENT_SETUP.is_file(), "docs/agent-setup.md must exist."
+    assert f"{tagged}docs/agent-setup.md" in README.read_text(encoding="utf-8")
+    assert f"{tagged}llms.txt" in README.read_text(encoding="utf-8")
+
+    text = AGENT_SETUP.read_text(encoding="utf-8")
+    links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", text)
+    assert links
+    for destination in links:
+        _verify_repo_link(AGENT_SETUP, destination, tagged)
+
+    python_blocks = [body for lang, body in FENCE.findall(text) if lang == "python"]
+    assert len(python_blocks) >= 5, "docs/agent-setup.md must provide the documented Python recipes."
+    for index, body in enumerate(python_blocks, start=1):
+        ast.parse(body, filename=f"docs/agent-setup.md#python-{index}")
+
+    json_blocks = [body for lang, body in FENCE.findall(text) if lang == "json"]
+    assert json_blocks, "docs/agent-setup.md must provide JSON MCP client configuration blocks."
+    for body in json_blocks:
+        json.loads(body)
+
+    for required in ("evidattice proxy", "AgentRecorder", "BehaviorRecorder", "--evidattice-recording",
+                     "Claude Code", "Codex", "Cursor", "Windsurf", "Cline", "VS Code", "untrusted data"):
+        assert required in text, f"docs/agent-setup.md is missing expected content: {required}"
+
+
+def test_capture_architecture_and_inspection_docs_sync():
+    version = inspect.schema()["data"]["package_version"]
+    tagged = f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/"
+
+    capture_text = CAPTURE.read_text(encoding="utf-8")
+    for kind in _capture.OBSERVATIONS:
+        assert f"`{kind}`" in capture_text, f"docs/capture.md must document observation kind {kind}"
+    assert "rec.run_id" in capture_text
+
+    map_text = MAP.read_text(encoding="utf-8")
+    map_page = parse(map_text)
+    for kind in ("host.operation", "host.measurement", "host.check"):
+        assert f"<code>{kind}</code>" in map_text, f"docs/architecture.html must show {kind}"
+    assert {"evidattice.behavior", "evidattice.pytest_scope"} <= names(map_page, "data-module")
+
+    inspection_text = INSPECTION.read_text(encoding="utf-8")
+    assert "The Python readers and `evidattice mcp` require" not in inspection_text
+    assert "The Python readers and `evidattice mcp FILE` require" not in inspection_text
+    for term in ("decision_accountability", "unanswered_decision", "model_responses", "run_open"):
+        assert term in inspection_text, f"docs/inspection.md must document {term}"
+
+    for doc in sorted((ROOT / "docs").glob("*.md")):
+        for destination in re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", doc.read_text(encoding="utf-8")):
+            _verify_repo_link(doc, destination, tagged)

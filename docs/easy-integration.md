@@ -1,53 +1,50 @@
 # Easy integration: `AgentRecorder`
 
-`evidattice.easy.AgentRecorder` does the capture bookkeeping. Your host keeps its model requests, parsing, tool selection, retries, concurrency, client lifetimes and stream consumption. You never build receipts, IDs or JSON pointers yourself. The core API is in [Capture](capture.md); SDK adapters are in [Integrations](integrations.md).
+`AgentRecorder` (lazily exported at top-level `from evidattice import AgentRecorder, IntegrationError`, and also importable from `evidattice.easy`) handles capture bookkeeping while your host owns requests, parsing, tool selection, retries, concurrency, client lifetimes, and stream consumption. See [Capture API](capture.md) for the core `Recorder` and [Integrations](integrations.md) for lower-level adapters.
 
 ## Handles
 
-| Handle | What the host states |
+| Handle | Role |
 |---|---|
-| `AgentRecorder(path="evidattice.sqlite", ...)` | Where and how to record (defaults: `capture="content"`, `all_model_calls_recorded=True`). Construction does nothing; `path=None` or `enabled=False` disables recording without creating files. |
-| `rec.conversation(name)` | One history across successive turns. Use separate conversations for concurrent turns. |
-| `conversation.turn(prompt)` | The lifetime of one application turn. Optional `dataset_item_id` and `repeat_index` keyword arguments follow the [capture API](capture.md#scopes). |
-| `conversation.model_call(payload)` | The JSON the host submits. `call.done(response)` records the response, or pass `create=` and invoke `call.create()`. |
-| `call.choice(tool_call)` / `call.choice(name, arguments)` | The tool call the host selected from the response (1-argument SDK tool call or explicit name and arguments). |
-| `choice.run()` → `attempt` | One actual invocation, even if its capture is rejected. |
-| `attempt.answer(message)` | This invocation produced this submitted message. Returns the message unchanged. |
+| `AgentRecorder(path="evidattice.sqlite", ...)` | Recording destination and policy (defaults: `capture="content"`, `all_model_calls_recorded=True`, `mode="append"`). Construction is inert; `path=None` or `enabled=False` disables recording without creating files. Exposes `.path` and post-close `.run_id`. |
+| `rec.conversation(name)` | History across turns (use separate conversations for concurrent turns; supports `with rec.conversation(name) as conv:`). |
+| `conv.turn(prompt, *, conditions=None, ...)` | One application turn. Accepts optional `conditions`, `dataset_item_id`, and `repeat_index` ([Capture scopes](capture.md#scopes)). |
+| `conv.model_call(payload, *, create=None, ...)` | Submitted JSON request. Call `call.done(response)` for manual payloads, or pass `create=` and invoke `call.create()`. After completion, `call.tool_calls` returns assembled `ModelDecision` entries. |
+| `call.choice(tc)` / `call.choice(name, args, *, tool_call_id=None)` | Host-selected tool call from the response: 1-arg SDK/decision object (backfilling streaming delta args automatically) or 2-arg name + arguments with optional `tool_call_id=`. |
+| `choice.run(local=False)` -> `attempt` | One actual tool invocation (use `local=True` with `attempt.call` / `attempt.acall`). |
+| `attempt.answer(message, *, prepared=False, key=...)` | Binds the submitted tool message to this invocation and returns it unchanged. |
+| `attempt.answer_mcp(result, *, tool_call_id=None, transform=None, key=...)` | Zero-SDK duck-typed helper: formats a complete text-only MCP result into an OpenAI tool message, binds it (setting `prepared=True` when `transform=` is supplied), and returns the message. |
 
 ## Start and close
 
 ```python
-from evidattice.easy import AgentRecorder
+from evidattice import AgentRecorder, assert_evidence
 
 rec = AgentRecorder("recordings/", strict=True)
 rec.start()                         # in the worker that uses it
-conversation = rec.conversation("chat-123")
-try:
-    ...                             # the turn loop, see below
-finally:
-    conversation.close()
-    closed = rec.close()            # async hosts: await rec.aclose()
+with rec.conversation("chat-123") as conv:
+    ...                             # turn loop, see below
+closed = rec.close()                # async hosts: await rec.aclose()
+assert closed and closed.writer_stopped and closed.portable
+assert_evidence(rec)                # binds strictly to (rec.path, rec.run_id)
 ```
 
-- **Destination.** Defaults to `"evidattice.sqlite"` (`AgentRecorder()`). An existing directory or a path ending in `/` resolves to `<dir>/evidattice.sqlite` at `start()` and exposes it as `rec.path`. `AgentRecorder(None)` and `enabled=False` disable recording without creating files. Existing verified Evidattice recordings append by default (`mode="append"`); use `mode="exclusive"` to raise `FileExistsError` on collision or `mode="overwrite"` to reset a verified recording in place. Non-Evidattice files and symlinks are always refused untouched with `FileExistsError`.
-- **Capture.** The default `capture="content"` retains bodies. Pass `capture="metadata"` (or a `retention_policy` callback) to omit or redact bodies.
-- **Model coverage.** `all_model_calls_recorded=True` is the default. Set `all_model_calls_recorded=False` when your host captures only part of its model calls (which leaves model coverage unknown in `gate`). Strict mode checks wiring independently.
-- **Close result.** Check `closed.writer_stopped`, `closed.portable`, `closed.run_close_state` and `closed.reason`. A portable file is not proof of complete capture. Disabled recording returns `None`.
-- **Not portable after close.** Release whatever blocks the file (for example an external reader), then call `rec.finalize(timeout=5.0)`.
-- **Processes.** Do not use a recorder inherited through fork. Start one recorder per worker, each with its own path.
-- **Wiring.** Call `rec.start()` and wrap each model call in `conversation.turn(...)` to enable capture. The host can still run when either step is missing. Use `strict=True` while integrating and consult [limits and diagnostics](#limits-and-diagnostics) for capture failures.
-- `with AgentRecorder(...) as rec` starts and closes too. The recorder never closes your native clients.
+- **Destination and modes.** Defaults to `"evidattice.sqlite"`. An existing directory or trailing-`/` path resolves to `<dir>/evidattice.sqlite` at `start()` and sets `rec.path`. `AgentRecorder(None)` and `enabled=False` create no files (`rec.run_id` stays `None`). Verified Evidattice files append by default (`mode="exclusive"` raises `FileExistsError`; `mode="overwrite"` resets in place; foreign files and symlinks are always refused untouched).
+- **Post-close `rec.run_id`.** Retained after `close()` / `aclose()`, so `assert_evidence(rec)` verifies the exact run produced by this recorder even when appending into a shared `.sqlite` file.
+- **Capture and coverage.** Defaults are `capture="content"` (pass `capture="metadata"` or `retention_policy` to omit/redact bodies) and `all_model_calls_recorded=True` (set `False` when capturing only part of model traffic).
+- **Close and finalize.** Check `closed.writer_stopped`, `closed.portable`, `closed.run_close_state`, and `closed.reason`. If a file is not yet portable after close, release external readers and call `rec.finalize(timeout=5.0)`.
+- **Processes and context managers.** Start one recorder per process (never share across `fork`). `with AgentRecorder(...) as rec:` starts and closes cleanly; `rec` never closes your native SDK clients.
 
 ## Model calls and MCP tools
 
-Use this fragment inside your async host’s turn loop. Supply the initialized MCP session, message history, tool definitions, model request, parsing and formatting functions. Include the assistant’s tool choice in the format your provider expects.
+Inside an async host's turn loop, wrap your initialized MCP client or session with `rec.mcp(...)` (which auto-detects MCP 2 `Client`, MCP 2 `ClientSession`, or MCP 1.x `ClientSession`, or accepts explicit `kind="client" | "session" | "session_legacy"`):
 
 ```python
-tools = rec.mcp(native_session, name="tools", kind="session")   # kind="client" for the MCP client
+tools = rec.mcp(native_session, name="tools", kind="session")
 
-with conversation.turn(user_input):
+with conv.turn(user_input, conditions={"route": "tools"}):
     payload = {"messages": messages, "tools": tool_definitions}
-    with conversation.model_call(payload) as call:
+    with conv.model_call(payload) as call:
         response = await request_json(payload)
         call.done(response)
 
@@ -56,86 +53,88 @@ with conversation.turn(user_input):
     with choice.run() as attempt:
         result = await tools.call_tool(name, arguments)
     messages.append(make_assistant_message(response))
-    messages.append(attempt.answer(make_tool_message(result)))
+    messages.append(attempt.answer_mcp(result, tool_call_id=tool_call_id))
 
-    with conversation.model_call(payload) as followup:
+    with conv.model_call(payload) as followup:
         final_response = await request_json(payload)
         followup.done(final_response)
 ```
 
-`attempt.answer` binds the message to the tool invocation. The second request submits the updated `payload["messages"]`. Stopping after the append can give FAIL because the default gate requires at least one submitted answer.
-
-- The wrapper exposes `list_tools` and `call_tool`. Your host initializes and closes the session.
-- One `choice.run()` wraps exactly one invocation. `choice.answer(message)` is shorthand when there was exactly one.
-- This manual path takes ordinary JSON values. It does not serialize SDK objects and does not record streaming.
+- **Decision-aware gate:** Direct Q&A turns with 0 tool calls pass `gate` via `model_responses >= 1` (and auto-profile omits `easy.mcp` when no MCP activity occurred). Once a model emits a tool decision, every non-refused/non-deferred decision must be answered in a later model request (`decision_accountability` + `answer_occurrences >= 1`); stopping after appending the tool message fails `gate`.
+- **`attempt.answer_mcp` and `choice.answer_mcp`:** Accept any duck-typed MCP result (dict or SDK object) containing complete, nonempty text-only blocks without structured content (otherwise raising `ValueError`). A single text block formats as `str`; multiple blocks format as `[{"type": "text", "text": ...}]`. `tool_call_id` defaults to the selected decision's `provider_ref`; passing `transform=lambda texts: ...` declares `prepared=True`.
+- One `choice.run()` wraps one invocation; `choice.answer(...)` / `choice.answer_mcp(...)` are shorthand when there was exactly one attempt.
 
 ## Native OpenAI Chat
 
-Needs the `openai-chat` extra (or `anyllm-ollama` for `any-llm` with Ollama). Both **sync and async** `create=` callables are supported; passing `create=` requires calling `call.create()` inside the `with` block (leaving it uncalled triggers `IntegrationError` in `strict=True`).
+Requires `evidattice[openai-chat]==0.6.0` (or `evidattice[anyllm-ollama]==0.6.0` for `any-llm` with Ollama). Both **sync and async** `create=` callables work for OpenAI Chat and `any-llm` (sync `any-llm` sanitizes `session_label` and `timeout` without requiring `openai.Stream`). Passing `create=` requires calling `call.create()` inside the `with` block (omitting it notes `model_create_missing` and raises `IntegrationError` when `strict=True`).
 
 ```python
-with conversation.model_call(payload, create=client.chat.completions.create) as call:
+with conv.model_call(payload, create=client.chat.completions.create, record_usage=True) as call:
     response = await call.create()      # sync clients: response = call.create()
-selected = response.choices[host_choice_position].message.tool_calls[host_tool_position]
-choice = call.choice(selected)          # or pass choice_index= and tool_index= to disambiguate duplicate IDs
+
+for tc in call.tool_calls:              # works identically for normal and streaming calls
+    choice = call.choice(tc)            # or call.choice(sdk_tool_call) / call.choice(name, args, tool_call_id=tc.id)
+    with choice.run() as attempt:
+        result = await tools.call_tool(tc.name, tc.arguments)
+    messages.append(attempt.answer_mcp(result))
 ```
 
-Selection stays in your host. `record_usage=True` records the provider's usage counts when present.
-
-**Streams.** Pass `stream=True`, consume the stream returned by `await call.create()` (or `call.create()` for sync clients) yourself and close it. Nothing is prefetched or drained for you.
+- **Streaming tool calls:** Pass `"stream": True` in `payload`, consume the stream from `await call.create()` (or `call.create()` for sync clients) yourself, and close it. Evidattice never prefetches or drains streams. Once consumed, `call.tool_calls` exposes assembled `ModelDecision` objects with `.name`, `.arguments_raw`, `.arguments`, `.id`, `.provider_ref`, `.choice_index`, `.tool_index`, and `.receipt`.
+- **1-arg delta backfill:** Passing a partial streaming SDK tool-call delta to `call.choice(delta)` automatically backfills missing arguments from the assembled `ModelDecision`, preventing false `forwarded_change` flags.
+- **`record_usage=True`** records `prompt_tokens`, `cached_tokens`, and `cache_write_tokens` on `model.response` when reported by the provider.
 
 ## Rebuilt history and prepared messages
 
-In-memory history is matched by object identity. In addition, calling `attempt.answer(message)` on a dict containing a valid `"tool_call_id"` automatically indexes that `tool_call_id` for this conversation, so shallow copies (such as `dict(msg)` or rebuilt dicts preserving `"tool_call_id"`) bind automatically without manual `message_keys` while still verifying `submitted_text_digest` and flagging conflicting duplicate `tool_call_id` bindings as `binding_conflict`. For messages without `tool_call_id` or custom storage keys, bind an explicit key and pass the keys beside the messages:
+In-memory history matches by object identity. Additionally, `attempt.answer(message)` on a dict with a valid `"tool_call_id"` indexes that `tool_call_id` for the conversation, so shallow copies (`dict(msg)`) or rebuilt dicts preserving `"tool_call_id"` correlate automatically while verifying `submitted_text_digest` and flagging duplicate collisions as `binding_conflict`.
+
+For custom keys or messages without `tool_call_id`, bind an explicit key and pass `message_keys=`:
 
 ```python
 messages.append(attempt.answer(tool_message, key="tool-answer-17", prepared=True))
 message_keys.append("tool-answer-17")
 
-with conversation.model_call({"messages": messages}, message_keys=message_keys) as call:
+with conv.model_call({"messages": messages}, message_keys=message_keys) as call:
     ...
 ```
 
-- `message_keys` has one entry per message; `None` means identity. A key that is not found stays unknown.
-- `conversation(..., key=function)` derives keys for tool messages; non-tool messages returning `None` are left undisturbed, while a tool message returning `None` is unresolved.
-- `prepared=True` declares that the host changed the tool result before sending it and snapshots supported text at bind time. The raw mismatch stays visible.
-- A `role="tool"` message without a binding is unknown. If your host sends tool answers under another role, pass `is_tool_message=predicate` to `conversation(...)`.
+- `message_keys` has one entry per message (`None` means object identity).
+- `rec.conversation(..., key=fn)` derives keys for tool messages; non-tool messages returning `None` are left undisturbed.
+- `prepared=True` (or `answer_mcp(..., transform=...)`) snapshots the transformed text so `gate` validates the declared preparation while preserving raw `text_equal: false`.
+- Pass `is_tool_message=predicate` if your host uses a role other than `"tool"`.
 
 ## Retries, parallel calls, local tools
 
-- **Retries.** Put `with choice.run() as attempt` around the inner invocation and bind the attempt you actually used. A rejected attempt never borrows an earlier one. Do not retry because capture failed.
-- **Parallel.** Each task owns its own `choice.run()`. Do not share an attempt.
-- **Local tool.** State it explicitly:
+- **Retries:** Wrap each inner invocation in its own `with choice.run() as attempt` and bind only the attempt you actually submit.
+- **Parallel calls:** Give each concurrent task its own `choice.run()`; never share an `attempt`.
+- **Local tools:** Use `choice.run(local=True)` with `attempt.call` or `await attempt.acall`:
 
   ```python
   with choice.run(local=True) as attempt:
       result = attempt.call(local_function, **arguments)   # or: await attempt.acall(...)
-  messages.append(attempt.answer({"role": "tool", "content": str(result)}))
+  messages.append(attempt.answer({"role": "tool", "tool_call_id": "call-1", "content": result}))
   ```
 
-  Submit the updated history in the next model call as [above](#model-calls-and-mcp-tools). When `attempt.call` or `attempt.acall` returns text (`str` or text-block list), `AgentRecorder` captures its text projection so `evidattice gate` compares the submitted local answer directly (PASS when faithful, FAIL when mutated). Non-text local results stay unknown unless `gate --answers mcp` is used alongside at least one MCP answer.
-- **Host-initiated work.** `conversation.host_call(name, arguments)` inside a turn, then `run()` as above. It gets no model decision.
+  When `attempt.call` / `attempt.acall` returns text (`str` or text-block list), `AgentRecorder` captures its text projection so `evidattice gate` verifies the submitted local answer directly (PASS when faithful, FAIL when mutated). Non-text local results stay `UNKNOWN` unless `gate --answers mcp` (`allow_local_tools=True`) is used alongside at least one MCP answer.
+- **Host-initiated work:** Use `conv.host_call(name, arguments)` inside a turn, then `run()`, for operations with no model decision.
 
 ## Limits and diagnostics
 
-- `limits`, `capture`, `comparisons`, `environment` and `retention_policy` pass through to the core ([Capture](capture.md)).
-- A retention callback applies to model, MCP and host-result payloads. Turn prompts and dispatch arguments are not redacted by it; use `capture="metadata"` to omit bodies.
-- Per conversation: `binding_limit=1024` entries, `key_byte_limit=256` bytes per key, `prepared_byte_limit=1048576` bytes. Overflow refuses the new binding and leaves attribution unknown.
-- `rec.diagnostics` lists `reason`, `hint` and `count`; `rec.health()` reports capture and storage state. The first note per reason is logged at `WARNING` on `evidattice.easy`.
-- `strict=True` raises `IntegrationError` for wiring mistakes only. Capacity or storage loss never stops the host, in either mode.
+- `limits`, `capture`, `comparisons`, `environment`, and `retention_policy` pass through to core `Recorder` ([Capture API](capture.md)). Retention callbacks apply to model, MCP, and host-result payloads (use `capture="metadata"` to omit prompts and dispatch arguments).
+- Per conversation: `binding_limit=1024`, `key_byte_limit=256`, `prepared_byte_limit=1048576`.
+- `rec.diagnostics` lists `reason`, `hint`, and `count`; `rec.health()` reports queue and storage state. `strict=True` raises `IntegrationError` on wiring mistakes only — storage or capacity loss never interrupts the host.
 
 | Symptom | Action |
 |---|---|
-| Unknown binding after rebuilding history | Pass the same message keys |
+| `model_create_missing` | Call `call.create()` inside `with conv.model_call(..., create=...)` |
+| Unknown binding after rebuilding history | Preserve `tool_call_id` or pass matching `message_keys` |
 | Ambiguous retry or fan-out | One invocation per `choice.run()`; bind the selected attempt |
-| Binding conflict or limit | Use distinct keys; close finished conversations |
-| Prepared content unavailable | Use plain text content; check the size limit |
-| Rejected capture | Read `rec.health()`; the native result is unaffected |
-| Writer or storage failure | Close, fix storage, start a new recorder on a new path |
+| Binding conflict or limit | Use distinct keys / `tool_call_id`s; close finished conversations |
+| Prepared content unavailable | Use `str` or text-block list content within `prepared_byte_limit` |
+| Writer or storage failure | Close, fix storage, start a new recorder on a clean path |
 
 ## Complete SDK-free host example
 
-Run in a directory where `run.sqlite` does not yet exist (or reuse an existing verified file to append another run).
+Run in an empty directory (or reuse an existing verified file to append another run):
 
 ```sh
 env_dir=$(mktemp -d)
@@ -144,32 +143,28 @@ python3 -m venv "$env_dir"
 python -m pip install evidattice==0.6.0
 python - run.sqlite <<'PYTHON'
 import sys
-from evidattice.easy import AgentRecorder
+from evidattice import AgentRecorder, assert_evidence
 
 messages = [{"role": "user", "content": "Echo alpha"}]
-rec = AgentRecorder(sys.argv[1], strict=True)
-rec.start()
-conversation = rec.conversation("demo")
-try:
-    with conversation.turn("Echo alpha"):
-        with conversation.model_call({"messages": messages}) as call:
-            response = {"name": "echo", "arguments": {"text": "alpha"}}
-            call.done(response)
-        choice = call.choice(response["name"], response["arguments"])
-        with choice.run(local=True) as attempt:
-            result = attempt.call(lambda text: text, **response["arguments"])
-        messages.append(attempt.answer({"role": "tool", "tool_call_id": "call-1", "content": result}))
-    with conversation.turn("Continue"):
-        with conversation.model_call({"messages": [dict(m) for m in messages]}) as call:
-            call.done({"content": result})
-finally:
-    conversation.close()
-    closed = rec.close()
-assert closed.writer_stopped and closed.portable, closed
+with AgentRecorder(sys.argv[1], strict=True) as rec:
+    with rec.conversation("demo") as conv:
+        with conv.turn("Echo alpha", conditions={"variant": "local"}):
+            with conv.model_call({"messages": messages}) as call:
+                response = {"name": "echo", "arguments": {"text": "alpha"}}
+                call.done(response)
+            choice = call.choice(response["name"], response["arguments"])
+            with choice.run(local=True) as attempt:
+                result = attempt.call(lambda text: text, **response["arguments"])
+            messages.append(attempt.answer({"role": "tool", "tool_call_id": "call-1", "content": result}))
+        with conv.turn("Continue"):
+            with conv.model_call({"messages": [dict(m) for m in messages]}) as call:
+                call.done({"content": result})
+
+assert_evidence(rec)
 PYTHON
 evidattice gate run.sqlite --text
 evidattice doctor run.sqlite
 evidattice explain run.sqlite --last --text
 ```
 
-The second turn submits copies of the messages (auto-correlated via `tool_call_id`) with the local text result `"alpha"`, so `evidattice gate run.sqlite --text` returns **PASS** (exit 0). Omitting the second turn gives FAIL because no answer was submitted. See [Examples](examples.md) for `examples/openai_mcp.py`, which uses real SDK clients with local peers.
+The second turn submits shallow copies auto-correlated via `tool_call_id`, so both `assert_evidence(rec)` and `evidattice gate run.sqlite --text` return **PASS** (exit `0`). Omitting the second turn fails `decision_accountability` and `minimum_activity` (exit `2`). See [Examples](examples.md) for `examples/openai_mcp.py` and [Agent setup](agent-setup.md) for streaming and multi-tool recipes.

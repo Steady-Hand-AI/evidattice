@@ -1,32 +1,55 @@
 # Testing
 
-## Run the suites
+## Evidence assertions in tests
 
-```sh
-bash tools/ci.sh core          # SDK-free suite
-bash tools/ci.sh integration   # adds the OpenAI and MCP SDK tests
+Use `assert_evidence` (lazily exported at top-level `from evidattice import assert_evidence, EvidenceReadError`, and also in `evidattice.testing`) to gate recordings inside `pytest` or `unittest`:
+
+```python
+from evidattice import AgentRecorder, EvidenceReadError, assert_evidence
+
+with AgentRecorder("recordings/", strict=True) as rec:
+    with rec.conversation("test") as conv:
+        with conv.turn("What is 2 + 2?"):
+            with conv.model_call({"messages": [{"role": "user", "content": "What is 2 + 2?"}]}) as call:
+                call.done({"content": "4"})
+
+result = assert_evidence(rec)
 ```
 
-`tools/ci.sh` works on the live working tree by default (pass `--committed` or set `EVIDATTICE_CI_COMMITTED=1` for committed `HEAD`), in a fresh temporary directory outside the checkout that is cleaned up automatically on exit:
+Signature: `assert_evidence(path="evidattice.sqlite", *, run=None, expect=None, min_activity=None, allow_local_tools=False)`.
 
-1. Exports the source and checks it with `tools/check_package.py`.
-2. Builds the wheel and the sdist, checks both, and runs `tools/test_package_guard.py`.
-3. Installs the wheel into a new environment with `requirements/test.txt` (and `requirements/integration.txt` for `integration`).
-4. Runs `tools/installed_smoke.py`, then `pytest -n 4` on the profile's module list. In `core`, it also rebuilds the wheel from the sdist and verifies source parity with `tools/check_package.py`.
+- **First parameter `path`:** Accepts a recorder instance (`Recorder`, `AgentRecorder`, or `BehaviorRecorder`), a `.sqlite` file path, or a directory (selecting the newest `.sqlite` file).
+- **Run-bound recorders:** Passing a recorder binds strictly to `(rec.path, rec.run_id)` using post-close `rec.run_id`, preventing false passes against older runs in append-mode recordings. Passing a disabled or unstarted recorder raises `EvidenceReadError` with `reason == "recording_disabled"`. Passing an explicit `run=` that conflicts with `rec.run_id` raises `ValueError`.
+- **Verdicts and errors:** PASS returns the `inspect.gate` dict; FAIL or UNKNOWN raises `AssertionError` with the formatted gate report; read, schema, timeout, or invalid configuration errors raise `EvidenceReadError`.
+- **Decision-aware auto-profile:** Omitting `expect` and `min_activity` infers expectations from producers and decisions (`model_responses >= 1` for 0-decision Q&A; `decision_accountability` + `answer_occurrences >= 1` when non-refused/non-deferred decisions exist; `tool_calls >= 1` for proxy; `turns >= 1` for `BehaviorRecorder`/pytest). `allow_local_tools=True` sets `--answers mcp`.
+- Keep independent assertions on application outputs alongside `assert_evidence(rec)` ([Regression example](../examples/regression/test_host.py)).
+
+## Run the CI suites
+
+```sh
+bash tools/ci.sh core          # SDK-free suite + mypy static type check
+bash tools/ci.sh integration   # OpenAI and MCP SDK integration tests
+```
+
+`tools/ci.sh` builds from the live working tree by default (pass `--committed` or set `EVIDATTICE_CI_COMMITTED=1` for committed `HEAD`) inside a fresh temporary directory outside the checkout that is cleaned up automatically on exit:
+
+1. Exports source and validates it with `tools/check_package.py`.
+2. Builds the `0.6.0` wheel and sdist, verifies both with `tools/check_package.py`, and runs `tools/test_package_guard.py`.
+3. Installs the wheel into a fresh venv with `requirements/test.txt` (plus `requirements/integration.txt` for `integration`).
+4. Runs `tools/installed_smoke.py`.
+5. In `core`, runs `python -m mypy src/evidattice` (must pass with 0 errors), then `pytest -n 4` over all core test modules, then rebuilds the wheel from the sdist alone and checks byte-for-byte parity via `tools/check_package.py`.
 
 | Variable | Effect |
 |---|---|
-| `EVIDATTICE_PYTHON` | Interpreter to use (default `python3`). Must be a final, GIL-enabled CPython 3.11 or newer. |
-| `EVIDATTICE_CI_PARENT` | Parent of the working directory (default `/tmp`). |
+| `EVIDATTICE_PYTHON` | Interpreter to use (default `python3`; final, GIL-enabled CPython 3.11+). |
+| `EVIDATTICE_CI_PARENT` | Parent directory for temporary CI work dirs (default `/tmp`). |
 | `EVIDATTICE_CI_COMMITTED` | Set to `1` to export committed `HEAD` instead of the working tree. |
 
-Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14.
-
-To iterate on one module, install the package and `requirements/test.txt` in a virtual environment and run `python -m pytest tests/test_core.py`.
+Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14. To iterate on a single module locally, install the package and `requirements/test.txt` and run `python -m pytest tests/test_core.py`.
 
 ## Compatibility profiles
 
-Each profile needs its own new environment: install the built wheel, then only that profile's requirements file. MCP 1.x and MCP 2.x cannot share an environment. A missing SDK is neither a failed core test nor a passed compatibility test.
+Each profile uses its own clean venv (install the `0.6.0` wheel plus that profile's requirements file; MCP 1.x and MCP 2.x cannot share an environment):
 
 | Profile | Requirements | Tests |
 |---|---|---|
@@ -43,13 +66,8 @@ legacy-env/bin/python -m pip install dist/evidattice-0.6.0-py3-none-any.whl -r r
 legacy-env/bin/python -m pytest -n 4 -p no:cacheprovider compatibility_tests/legacy
 ```
 
-## What the tests use
+## Documentation and package guards
 
-- Recordings are created in temporary directories. No recorded database is shipped.
-- `tests/producers/` holds the scenario producers; `tests/fixtures/integration/` holds the JSON inputs of the integration scenario.
-- SDK tests use the real SDKs against deterministic local peers. Nothing contacts a network service.
-- `tests/test_agent_guide.py` runs the pytest, `BehaviorRecorder` and core `Recorder` schema 6 examples and checks annotated CLI exit codes against the installed package. `tests/test_docs_consistency.py` checks the one-page diagram and inspection schema parity against the product.
-
-## Package contents
-
-`tools/check_package.py --source DIR --wheel WHEEL --sdist SDIST` enforces source and distribution hygiene guards: required root files (`pyproject.toml`, `README.md`, `LICENSE`, `NOTICE`, `MANIFEST.in`), canonical packaged schemas under `src/evidattice/` with no duplicates under `sql/`, UTF-8 text, no symlinks, forbidden names/directories/suffixes (such as agent instructions, plans, recordings, and virtual environments), credential and personal-path patterns, metadata, declared entry points, `SOURCES.txt`, and `RECORD` SHA-256 digests.
+- `tests/test_docs_consistency.py` validates `docs/architecture.html` static bounds and `data-*` product parity, `docs/inspection.md` signature parity, `llms.txt` and `docs/agent-setup.md` link/anchor/AST/JSON validity, 8-kind observation coverage in `docs/capture.md`, and 0.6.0 release doc consistency.
+- `tests/test_agent_guide.py` executes the documented pytest, `BehaviorRecorder`, core `Recorder`, README, and flagship `docs/agent-setup.md` recipes and verifies every annotated `# exit N` CLI command against the installed wheel.
+- `tools/check_package.py --source DIR --wheel WHEEL --sdist SDIST` enforces required root files, `sdist == source` inventory (including root `llms.txt` via `MANIFEST.in`), canonical `src/evidattice/schema.sql`, UTF-8 text, no symlinks, forbidden names/directories/suffixes, credential/personal-path patterns, metadata, entry points (`console_scripts`, `pytest11`), `SOURCES.txt`, and `RECORD` SHA-256 digests.

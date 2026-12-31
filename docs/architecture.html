@@ -122,7 +122,7 @@ h3 { font-size: 1rem; }
   .passes { margin-top: .45rem; }
   .box { padding: .6rem .9rem .7rem; }
   .wires, .surfaces, .verdicts, .tables { grid-template-columns: repeat(3, 1fr); }
-  .ways { grid-template-columns: repeat(4, 1fr); }
+  .ways { grid-template-columns: repeat(3, 1fr); }
 }
 </style>
 </head>
@@ -146,7 +146,7 @@ h3 { font-size: 1rem; }
     <p>It owns the model call, the tool code and the MCP session. What crosses each boundary can be observed.</p>
     <ul class="wires">
       <li class="w-model"><b class="name" data-boundary="model">model</b> requests, responses and tool-call decisions <code>model.request</code> <code>model.response</code> <code>model.tool_call</code></li>
-      <li class="w-host"><b class="name" data-boundary="host">host</b> a tool dispatched, and its result handed back <code>host.dispatch</code> <code>host.tool_result</code></li>
+      <li class="w-host"><b class="name" data-boundary="host">host</b> dispatches, results, operations, measurements and checks <code>host.dispatch</code> <code>host.tool_result</code> <code>host.operation</code> <code>host.measurement</code> <code>host.check</code></li>
       <li class="w-mcp"><b class="name" data-boundary="mcp">mcp</b> requests to an MCP server and its responses <code>mcp.request</code> <code>mcp.response</code></li>
     </ul>
     <p class="passes">passes on observations</p>
@@ -154,9 +154,11 @@ h3 { font-size: 1rem; }
 
   <li class="stage">
     <h2>Capture</h2>
-    <p>Four ways in.</p>
+    <p>Six ways in.</p>
     <ul class="ways">
       <li><code data-module="evidattice.easy">evidattice.easy</code><b>AgentRecorder</b><span>wraps a conversation, its turns, model calls and tool calls</span></li>
+      <li><code data-module="evidattice.behavior">evidattice.behavior</code><b>BehaviorRecorder</b><span>typed Python scenarios, operations, measurements and checks</span></li>
+      <li><code data-module="evidattice.pytest_scope">evidattice.pytest_scope</code><b>Pytest plugin</b><span>controller-only pytest11 capture for serial and xdist runs</span></li>
       <li><code data-module="evidattice.integrations">evidattice.integrations</code><b>Adapters</b><span>OpenAI Chat, MCP client and session, any-llm with Ollama</span></li>
       <li><code><span data-module="evidattice">evidattice</span>.Recorder</code><b>Core API</b><span>explicit observations from your own code</span></li>
       <li><code>evidattice <span data-command="proxy">proxy</span></code><b>Recording proxy</b><span>stands in front of one MCP server; sees the mcp boundary only</span></li>

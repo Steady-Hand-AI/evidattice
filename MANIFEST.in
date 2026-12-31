@@ -1,4 +1,4 @@
-include README.md CHANGELOG.md
+include README.md CHANGELOG.md llms.txt
 recursive-include src *.py *.pyi py.typed *.sql
 recursive-include sql *.sql
 recursive-include tests *.py *.json
