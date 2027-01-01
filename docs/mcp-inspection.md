@@ -69,11 +69,12 @@ Use this separate entry to capture an MCP server's traffic. Set `command` to the
 | `gate` | `gate` | `run_id`, `expect`, `min_activity`, `answers="all"` (all optional) |
 | `list_runs` | `runs` | `limit=50`, `cursor` |
 | `find_turns` | `find_turns` | `run_id`, `filters`, `limit=50`, `cursor`, `last=false` |
-| `explain_turn` | `explain` | `run_id`, `turn_id`, `model_call_id` |
-| `trace_back` | `slice` | `run_id`, `request_event_id`, `limit=1000`, `max_depth=12` |
+| `explain_turn` | `explain` | `turn_id` (**required**), `run_id`, `model_call_id` |
+| `trace_back` | `slice` | `request_event_id` (**required**), `run_id`, `limit=1000`, `max_depth=12` |
 | `summarize_problems` | `diagnose` | `run_id`, `turn_id`, `limit=50` |
-| `read_payload` | `payload` | `run_id`, `artifact_id`, `offset=0`, `max_bytes=4096` (only with `--allow-content`) |
+| `read_payload` | `payload` | `artifact_id` (**required**), `run_id`, `offset=0`, `max_bytes=4096` (only with `--allow-content`) |
 
+- Required arguments (`turn_id` on `explain_turn`, `request_event_id` on `trace_back`, `artifact_id` on `read_payload`) cannot be omitted or passed as `null`.
 - Every tool also accepts `timeout=10.0` (up to `30` s) and `max_output_bytes=65536` (`1024..1048576`), returns one JSON text block (no structured duplicate), and is annotated read-only.
 - Check `has_more`, `unknowns`, and `cutoffs` before treating any page as complete.
 - The `mfr://schema/inspection` resource and `evidattice schema` publish all 11 readers, limits, exit codes, and auto-profile metadata.
@@ -84,11 +85,11 @@ Omit `run_id` to inspect the latest run, or pass a `run_id` from `list_runs` for
 
 1. `gate` returns the verdict in `data.status`. With no arguments, it infers the decision-aware policy from recorded producers and decisions (`model+host` with 0 answerable decisions -> `model_responses >= 1`; with tool decisions -> `decision_accountability` + `answer_occurrences >= 1`; `mcp`-only proxy -> `tool_calls >= 1`; `host`-only -> `turns >= 1`; open WAL runs with unmet activity return `unknown` / `run_open`). Read the applied policy in `data.expectations`.
 2. `find_turns` returns `flags` and `turn.turn_id`. Use `filters` (for example `{"text_mismatch": true}`) or `last: true`.
-3. `explain_turn` takes `turn_id` and returns `data.calls[].model_call_id` and `request_event_ids`; call again with `model_call_id` for details.
-4. `trace_back` takes `request_event_id` and returns the linked events, artifacts, and ancestry frontier.
+3. `explain_turn` requires `turn_id` and returns `data.calls[].model_call_id` and `request_event_ids`; call again with `model_call_id` for details.
+4. `trace_back` requires `request_event_id` and returns the linked events, artifacts, and ancestry frontier.
 5. `summarize_problems` lists bounded capture gaps (same view as `doctor`, including `unanswered_decision`). Empty does not prove complete capture.
 6. `list_runs` lists `data.items[].run_id` across multi-run recordings.
-7. `read_payload` reads a bounded UTF-8 window of `artifact_id` when the server is started with `--allow-content`.
+7. `read_payload` requires `artifact_id` and reads a bounded UTF-8 window when the server is started with `--allow-content`.
 
 ## Content and errors
 

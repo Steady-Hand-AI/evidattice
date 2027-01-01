@@ -11,7 +11,7 @@ import runpy
 import tempfile
 import unittest
 
-from evidattice.testing import EvidenceReadError, assert_evidence
+from evidattice import EvidenceReadError, assert_evidence
 
 
 # Load the sibling host example. The product comes from the installed package.

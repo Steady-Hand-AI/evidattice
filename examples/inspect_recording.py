@@ -40,12 +40,11 @@ async def inspect_recording(path: Path, run_id: str | None, allow_content: bool)
             return envelope
 
         report["runs"] = await read("list_runs")
-        page = report["runs"]["data"]
         if run_id is None:
-            if len(page["items"]) != 1 or page["has_more"]:
-                raise ValueError("Choose an explicit --run from list_runs; this file is not a singleton")
-            run_id = page["items"][0]["run_id"]
-        report["problems"] = await read("summarize_problems", run_id=run_id)
+            report["problems"] = await read("summarize_problems")
+            run_id = report["problems"]["scope"]["run_id"]
+        else:
+            report["problems"] = await read("summarize_problems", run_id=run_id)
         report["turns"] = await read(
             "find_turns", run_id=run_id, filters={"text_mismatch": True}, last=True,
         )
@@ -78,7 +77,7 @@ async def inspect_recording(path: Path, run_id: str | None, allow_content: bool)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
-    parser.add_argument("--run", help="Explicit run ID for a multi-run recording")
+    parser.add_argument("--run", help="Explicit run ID for a multi-run recording (defaults to the latest run)")
     parser.add_argument("--allow-content", action="store_true",
                         help="Enable the server content tool and request one retained payload window")
     args = parser.parse_args()

@@ -12,6 +12,7 @@
 | `conv.model_call(payload, *, create=None, ...)` | Submitted JSON request. Call `call.done(response)` for manual payloads, or pass `create=` and invoke `call.create()`. After completion, `call.tool_calls` returns assembled `ModelDecision` entries. |
 | `call.choice(tc)` / `call.choice(name, args, *, tool_call_id=None)` | Host-selected tool call from the response: 1-arg SDK/decision object (backfilling streaming delta args automatically) or 2-arg name + arguments with optional `tool_call_id=`. |
 | `choice.run(local=False)` -> `attempt` | One actual tool invocation (use `local=True` with `attempt.call` / `attempt.acall`). |
+| `choice.refuse()` / `choice.defer()` | Record an explicit `refuse` or `defer` `host.dispatch` for a model decision inside its originating live turn (satisfies `decision_accountability` without executing the tool). |
 | `attempt.answer(message, *, prepared=False, key=...)` | Binds the submitted tool message to this invocation and returns it unchanged. |
 | `attempt.answer_mcp(result, *, tool_call_id=None, transform=None, key=...)` | Zero-SDK duck-typed helper: formats a complete text-only MCP result into an OpenAI tool message, binds it (setting `prepared=True` when `transform=` is supplied), and returns the message. |
 
@@ -72,11 +73,23 @@ Requires `evidattice[openai-chat]==0.6.0` (or `evidattice[anyllm-ollama]==0.6.0`
 with conv.model_call(payload, create=client.chat.completions.create, record_usage=True) as call:
     response = await call.create()      # sync clients: response = call.create()
 
-for tc in call.tool_calls:              # works identically for normal and streaming calls
-    choice = call.choice(tc)            # or call.choice(sdk_tool_call) / call.choice(name, args, tool_call_id=tc.id)
-    with choice.run() as attempt:
-        result = await tools.call_tool(tc.name, tc.arguments)
-    messages.append(attempt.answer_mcp(result))
+if call.tool_calls:                     # works identically for normal and streaming calls
+    messages.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": tc.id, "type": "function",
+             "function": {"name": tc.name, "arguments": tc.arguments_raw or "{}"}}
+            for tc in call.tool_calls
+        ],
+    })
+    for tc in call.tool_calls:
+        choice = call.choice(tc)        # or call.choice(sdk_tool_call) / call.choice(name, args, tool_call_id=tc.id)
+        with choice.run() as attempt:
+            result = await tools.call_tool(
+                tc.name, tc.arguments if isinstance(tc.arguments, dict) else {}
+            )
+        messages.append(attempt.answer_mcp(result))
 ```
 
 - **Streaming tool calls:** Pass `"stream": True` in `payload`, consume the stream from `await call.create()` (or `call.create()` for sync clients) yourself, and close it. Evidattice never prefetches or drains streams. Once consumed, `call.tool_calls` exposes assembled `ModelDecision` objects with `.name`, `.arguments_raw`, `.arguments`, `.id`, `.provider_ref`, `.choice_index`, `.tool_index`, and `.receipt`.
@@ -115,11 +128,16 @@ with conv.model_call({"messages": messages}, message_keys=message_keys) as call:
   ```
 
   When `attempt.call` / `attempt.acall` returns text (`str` or text-block list), `AgentRecorder` captures its text projection so `evidattice gate` verifies the submitted local answer directly (PASS when faithful, FAIL when mutated). Non-text local results stay `UNKNOWN` unless `gate --answers mcp` (`allow_local_tools=True`) is used alongside at least one MCP answer.
+- **Refusals and deferrals:** When a host declines or defers a model tool decision inside its originating live turn instead of running it, call `choice.refuse()` or `choice.defer()`. Both record a linked `host.dispatch` (`action="refuse"` / `"defer"`) that satisfies `decision_accountability` in `gate` without requiring a tool answer.
 - **Host-initiated work:** Use `conv.host_call(name, arguments)` inside a turn, then `run()`, for operations with no model decision.
 
 ## Limits and diagnostics
 
-- `limits`, `capture`, `comparisons`, `environment`, and `retention_policy` pass through to core `Recorder` ([Capture API](capture.md)). Retention callbacks apply to model, MCP, and host-result payloads (use `capture="metadata"` to omit prompts and dispatch arguments).
+- `limits`, `capture`, `comparisons`, and `environment` pass through to core `Recorder` ([Capture API](capture.md)).
+- `retention_policy(kind, payload, context)` is evaluated by `AgentRecorder` and its wrapped model/MCP adapters (not passed directly to core `Recorder`). It must be a synchronous callable receiving detached copies of `(kind, payload, context)` and returning an explicit retention dict (never `None`):
+  - Retain or replace: `{"policy_id": "...", "retained": payload_or_replacement, "redacted": False, "truncated": False}` (for `model.request`, `"retained"` must preserve `/messages` with the original message count and `/tools` if submitted).
+  - Omit: `{"policy_id": "...", "omitted_reason": "..."}` (cannot combine `"retained"` and `"omitted_reason"`).
+  - Invalid returns or exceptions omit the body with `policy_id="adapter_policy_error"`, `omitted_reason="retention_policy_failed"` and record `retention_unavailable` in `rec.diagnostics`. Callbacks apply to model, MCP, and host-result payloads; use `capture="metadata"` to omit turn prompts and dispatch arguments ([Capture retention](capture.md#retention), [Retention callbacks](integrations.md#retention-callbacks)).
 - Per conversation: `binding_limit=1024`, `key_byte_limit=256`, `prepared_byte_limit=1048576`.
 - `rec.diagnostics` lists `reason`, `hint`, and `count`; `rec.health()` reports queue and storage state. `strict=True` raises `IntegrationError` on wiring mistakes only — storage or capacity loss never interrupts the host.
 

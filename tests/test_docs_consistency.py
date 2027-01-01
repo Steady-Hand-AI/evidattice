@@ -251,9 +251,7 @@ def test_readme_revision_source_links_target_files_in_this_revision():
         path = ROOT / target
         assert path.is_file() and path.resolve().is_relative_to(ROOT), destination
         if fragment:
-            headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
-            anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
-            assert fragment in anchors, destination
+            assert fragment in _heading_anchors(path), destination
 
 
 def test_release_docs_match_package_version_and_schema_6():
@@ -282,14 +280,55 @@ def test_release_docs_match_package_version_and_schema_6():
         path = ROOT / target
         assert path.is_file() and path.resolve().is_relative_to(ROOT), destination
         if fragment:
-            headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
-            anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
-            assert fragment in anchors, destination
+            assert fragment in _heading_anchors(path), destination
+
+
+def _strip_fenced_code(text: str) -> str:
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            opener = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+            if opener and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
+                fence_char = opener.group(1)[0]
+                fence_len = len(opener.group(1))
+                continue
+            kept.append(line)
+        else:
+            closer = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            if closer:
+                fence_char = None
+                fence_len = 0
+    return "\n".join(kept)
 
 
 def _heading_anchors(path: Path) -> set[str]:
-    headings = re.findall(r"^#+ (.+)$", path.read_text(encoding="utf-8"), re.MULTILINE)
+    stripped = _strip_fenced_code(path.read_text(encoding="utf-8"))
+    headings = re.findall(r"^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", stripped, re.MULTILINE)
     return {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
+
+
+def test_heading_anchors_ignores_fenced_code_blocks(tmp_path):
+    sample = tmp_path / "sample.md"
+    sample.write_text(
+        "# Real Title\n\n"
+        "```sh\n"
+        "# Fake Shell Comment\n"
+        "echo hi\n"
+        "```\n\n"
+        "~~~markdown\n"
+        "## Fake Tilde Heading\n"
+        "~~~\n\n"
+        "````markdown\n"
+        "```\n"
+        "### Nested Fake Heading\n"
+        "```\n"
+        "````\n\n"
+        "## Real Section\n",
+        encoding="utf-8",
+    )
+    assert _heading_anchors(sample) == {"real-title", "real-section"}
 
 
 def _verify_repo_link(source: Path, destination: str, tagged_prefix: str) -> None:

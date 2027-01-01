@@ -353,3 +353,39 @@ def test_propagated_and_unassigned_operations_preserve_explicit_identity(tmp_pat
             totals = db.execute((ROOT / f"sql/{query_name}.sql").read_text(), {"run_id": recorder.capture_scope().run_id}).fetchall()
             check.equal(sum(row["operations"] for row in totals), 2,
                         msg=f"{query_name} counts both logical operations regardless of decision assignment")
+
+
+def test_quickstart_and_agent_recorder_directory_and_multi_run_parity(tmp_path):
+    # quickstart.py resolves directory destination and prints resolved evidattice.sqlite path.
+    qs_dir = str(tmp_path / "qs-dir") + "/"
+    expected_qs = tmp_path / "qs-dir" / "evidattice.sqlite"
+    for _ in range(2):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(ROOT / "examples/quickstart.py"), qs_dir],
+            cwd=tmp_path, text=True, capture_output=True, timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert Path(proc.stdout.strip()).resolve() == expected_qs.resolve()
+    with closing(sqlite3.connect(expected_qs.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]
+
+    # agent_recorder.py resolves directory destination, appends cleanly, and runs assert_evidence(recorder).
+    ar_dir = str(tmp_path / "ar-dir") + "/"
+    expected_ar = tmp_path / "ar-dir" / "evidattice.sqlite"
+    for _ in range(2):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(ROOT / "examples/agent_recorder.py"), "--output", ar_dir],
+            cwd=tmp_path, text=True, capture_output=True, timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload == {"answer": "alpha", "recording": str(expected_ar.resolve())}
+    with closing(sqlite3.connect(expected_ar.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]
+
+    # regression/test_host.py runs cleanly using top-level exports.
+    reg = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "examples/regression/test_host.py")],
+        cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert reg.returncode == 0, reg.stdout + reg.stderr

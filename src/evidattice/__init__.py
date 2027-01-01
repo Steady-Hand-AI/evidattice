@@ -2,17 +2,13 @@
 from __future__ import annotations
 
 import importlib
-import logging
 from typing import TYPE_CHECKING, Any
-
-logging.getLogger(__name__).addHandler(logging.NullHandler())
-
-from ._recorder import Recorder
-from ._types import RecorderError
-from ._values import MISSING
 
 if TYPE_CHECKING:
     from . import inspect as inspect
+    from ._recorder import Recorder as Recorder
+    from ._types import RecorderError as RecorderError
+    from ._values import MISSING as MISSING
     from .behavior import BehaviorRecorder as BehaviorRecorder
     from .easy import AgentRecorder as AgentRecorder, IntegrationError as IntegrationError
     from .testing import EvidenceReadError as EvidenceReadError, assert_evidence as assert_evidence
@@ -31,6 +27,9 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "Recorder": ("._recorder", "Recorder"),
+    "RecorderError": ("._types", "RecorderError"),
+    "MISSING": ("._values", "MISSING"),
     "AgentRecorder": (".easy", "AgentRecorder"),
     "IntegrationError": (".easy", "IntegrationError"),
     "BehaviorRecorder": (".behavior", "BehaviorRecorder"),

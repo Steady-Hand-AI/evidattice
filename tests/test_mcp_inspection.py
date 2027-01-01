@@ -459,3 +459,32 @@ def test_mcp_rejects_null_required_arguments_and_exposes_synced_metadata(recordi
     for term in ("model_responses", "decision_accountability", "run_open"):
         assert term in gate_desc, term
     assert "unanswered_decision" in _TOOLS["summarize_problems"][2]
+
+
+def test_examples_inspect_recording_defaults_to_latest_on_multi_run_db(tmp_path, run_sdk_async):
+    import runpy
+
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    roundtrip_mod = runpy.run_path(str(examples / "tool_roundtrip.py"))
+    inspect_mod = runpy.run_path(str(examples / "inspect_recording.py"))
+    path = tmp_path / "multi-roundtrip.sqlite"
+
+    s1 = run_sdk_async(roundtrip_mod["record_roundtrip"](path))
+    s2 = run_sdk_async(roundtrip_mod["record_roundtrip"](path))
+    run1, run2 = s1["capture"]["run_id"], s2["capture"]["run_id"]
+    assert run1 != run2
+
+    latest_report = run_sdk_async(inspect_mod["inspect_recording"](path, None, False), timeout=20)
+    expected_keys = {"tools", "resources", "schema", "runs", "problems", "turns", "overview", "detail", "ancestry"}
+    assert set(latest_report) == expected_keys
+    assert [item["run_id"] for item in latest_report["runs"]["data"]["items"]] == [run1, run2]
+    assert latest_report["problems"]["scope"]["run_id"] == run2
+    assert latest_report["turns"]["scope"]["run_id"] == run2
+    assert latest_report["overview"]["scope"]["run_id"] == run2
+    assert latest_report["detail"]["scope"]["run_id"] == run2
+    assert latest_report["ancestry"]["scope"]["run_id"] == run2
+
+    explicit_report = run_sdk_async(inspect_mod["inspect_recording"](path, run1, True), timeout=20)
+    assert set(explicit_report) == expected_keys | {"payload"}
+    assert explicit_report["problems"]["scope"]["run_id"] == run1
+    assert explicit_report["payload"]["scope"]["run_id"] == run1

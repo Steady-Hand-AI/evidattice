@@ -1,4 +1,9 @@
 """Best-effort operational logging without changing observed application work."""
+import logging
+
+_pkg_logger = logging.getLogger("evidattice")
+if not any(isinstance(handler, logging.NullHandler) for handler in _pkg_logger.handlers):
+    _pkg_logger.addHandler(logging.NullHandler())
 
 
 def emit(logger, level, message, *args):

@@ -1120,7 +1120,11 @@ def test_top_level_lazy_exports_and_sys_modules_isolation(tmp_path):
 import sys
 import evidattice
 
-lazy_mods = ('evidattice.easy', 'evidattice.behavior', 'evidattice.testing', 'evidattice.inspect')
+lazy_mods = (
+    'evidattice._recorder', 'evidattice._storage', 'evidattice._capture',
+    'evidattice.easy', 'evidattice.behavior', 'evidattice.testing', 'evidattice.inspect',
+    'asyncio', 'sqlite3', 'logging',
+)
 sdk_mods = ('openai', 'mcp', 'mcp_types', 'httpx2')
 assert not any(m in sys.modules for m in lazy_mods), [m for m in lazy_mods if m in sys.modules]
 assert not any(m in sys.modules for m in sdk_mods), [m for m in sdk_mods if m in sys.modules]
@@ -1133,6 +1137,22 @@ expected_all = {
 assert set(evidattice.__all__) == expected_all
 assert expected_all <= set(dir(evidattice))
 
+# Accessing MISSING and RecorderError does not load _recorder or optional facades.
+missing = evidattice.MISSING
+rec_err = evidattice.RecorderError
+assert 'evidattice._recorder' not in sys.modules
+assert 'evidattice.easy' not in sys.modules
+
+# Accessing Recorder loads _recorder (and attaches logging.NullHandler on evidattice), not facades.
+rec_cls = evidattice.Recorder
+assert 'evidattice._recorder' in sys.modules
+assert 'evidattice.easy' not in sys.modules
+assert 'evidattice.behavior' not in sys.modules
+assert 'evidattice.testing' not in sys.modules
+assert 'evidattice.inspect' not in sys.modules
+import logging
+assert any(isinstance(h, logging.NullHandler) for h in logging.getLogger('evidattice').handlers)
+
 # Accessing AgentRecorder loads only evidattice.easy.
 ar = evidattice.AgentRecorder
 assert 'evidattice.easy' in sys.modules
@@ -1141,10 +1161,15 @@ assert 'evidattice.testing' not in sys.modules
 assert 'evidattice.inspect' not in sys.modules
 
 from evidattice import (
+    Recorder, RecorderError, MISSING,
     AgentRecorder, IntegrationError, BehaviorRecorder,
     assert_evidence, EvidenceReadError, inspect,
 )
+import evidattice._recorder, evidattice._types, evidattice._values
 import evidattice.easy, evidattice.behavior, evidattice.testing, evidattice.inspect
+assert rec_cls is Recorder is evidattice._recorder.Recorder
+assert rec_err is RecorderError is evidattice._types.RecorderError
+assert missing is MISSING is evidattice._values.MISSING
 assert ar is AgentRecorder is evidattice.easy.AgentRecorder
 assert IntegrationError is evidattice.easy.IntegrationError
 assert BehaviorRecorder is evidattice.behavior.BehaviorRecorder

@@ -2053,3 +2053,8 @@ def test_async_anyllm_stream_context_manager_close_usage_and_strict_stubs(tmp_pa
             capture_output=True, text=True, timeout=60,
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_agent_setup_recipe2_streaming_executes_live(tmp_path, monkeypatch):
+    from .test_agent_guide import test_agent_setup_recipe2_streaming_executes_live as run_recipe2
+    run_recipe2(tmp_path, monkeypatch)

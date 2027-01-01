@@ -35,7 +35,7 @@ inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)
 inspect.schema()
 ```
 
-Every function returns a plain dict, including for expected errors. `path` accepts a local schema 6 file or a directory (which selects the newest direct regular `.sqlite` file by DB or WAL modification time; only `evidattice mcp FILE` requires an explicit file). Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` on empty recordings). Omitting `turn_id` in `inspect.explain` selects the latest turn in that run. `inspect.payload` and `inspect.slice` require `artifact_id` and `request_event_id`. When `expect` and `min_activity` are omitted in `inspect.gate`, the policy is inferred from the recording's producers and decisions (`model+host` with 0 answerable decisions -> `{"model_responses": 1}`; with non-refused/non-deferred decisions -> `{"answer_occurrences": 1}` + `decision_accountability`; `mcp`-only proxy -> `{"tool_calls": 1}`; `host`-only `BehaviorRecorder`/pytest -> `{"turns": 1}`).
+Every function returns a plain dict, including for expected errors. `path` accepts a local schema 6 file or a directory (which selects the newest direct regular `.sqlite` file by DB or WAL modification time; only `evidattice mcp FILE` requires an explicit file). Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` on empty recordings). Omitting `turn_id` in `inspect.explain` selects the latest turn in that run. `inspect.payload` and `inspect.slice` require `artifact_id` and `request_event_id` — pass `artifact_id=...` / `request_event_id=...` (and `turn_id=...` on `inspect.explain`) as keyword arguments whenever omitting `run_id`. When `expect` and `min_activity` are omitted in `inspect.gate`, the policy is inferred from the recording's producers and decisions (`model+host` with 0 answerable decisions -> `{"model_responses": 1}`; with non-refused/non-deferred decisions -> `{"answer_occurrences": 1}` + `decision_accountability`; `mcp`-only proxy -> `{"tool_calls": 1}`; `host`-only `BehaviorRecorder`/pytest -> `{"turns": 1}`).
 
 ## Limits
 
@@ -177,9 +177,9 @@ print(result["data"]["status"] if result["ok"] else result["error"])
 With the [base install](agent-guide.md#install) active, run this in a POSIX shell. The demo writes four tagged runs into one portable schema 6 file (with `faithful` latest):
 
 ```sh
-parent=$(mktemp -d)
-evidattice demo --output-dir "$parent"
-DEMO="$parent/evidattice-demo.sqlite"
+demo_parent=$(mktemp -d)
+evidattice demo --output-dir "$demo_parent"
+DEMO="$demo_parent/evidattice-demo.sqlite"
 evidattice gate "$DEMO" --text
 evidattice doctor "$DEMO"
 evidattice doctor "$DEMO" --json

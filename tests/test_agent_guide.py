@@ -430,11 +430,11 @@ def test_guide_shows_real_gate_output_and_stays_short(demo, tmp_path):
 
 
 def test_agent_setup_flagship_recipes_execute_and_pass_gate(tmp_path):
-    """Flagship SDK-free Python recipes in docs/agent-setup.md run cleanly and pass assert_evidence(rec)."""
+    """Flagship SDK-free recipes (including choice.refuse() and Lanes 3/4) run cleanly and pass gate."""
     text = AGENT_SETUP.read_text(encoding="utf-8")
     parts = re.split(r"^### ([^\n]+)\n", text, flags=re.M)
     recipes = dict(zip(parts[1::2], parts[2::2]))
-    expected_prefixes = ("Recipe 1:", "Recipe 3:", "Recipe 4:")
+    expected_prefixes = ("Recipe 1:", "Recipe 3:", "Recipe 4:", "Recipe 6:")
     ran = 0
     for prefix in expected_prefixes:
         heading = next((title for title in recipes if title.startswith(prefix)), None)
@@ -455,4 +455,196 @@ def test_agent_setup_flagship_recipes_execute_and_pass_gate(tmp_path):
                 assert db.execute("PRAGMA user_version").fetchone() == (6,)
                 assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
             ran += 1
-    assert ran == 4, "Expected Recipe 1 (1 block), Recipe 3 (1 block), and Recipe 4 (2 blocks) to execute."
+    assert ran == 5, "Expected Recipe 1 (1), Recipe 3 (1), Recipe 4 (2), and Recipe 6 / Lane 3 (1) blocks to execute."
+
+    # Recipe 4 second block specifically uses AgentRecorder choice.refuse().
+    recipe4_heading = next(title for title in recipes if title.startswith("Recipe 4:"))
+    recipe4_blocks = fenced(recipes[recipe4_heading], "python")
+    assert "choice.refuse()" in recipe4_blocks[1]
+
+    # Recipe 7 (Lane 4): pytest + evidattice_scenario fixture + evidattice gate.
+    recipe7_heading = next((title for title in recipes if title.startswith("Recipe 7:")), None)
+    assert recipe7_heading is not None, "docs/agent-setup.md is missing Recipe 7 (Lane 4)."
+    py_blocks = fenced(recipes[recipe7_heading], "python")
+    sh_blocks = fenced(recipes[recipe7_heading], "sh")
+    assert len(py_blocks) == 1 and len(sh_blocks) == 1
+    lane4_dir = tmp_path / "recipe-7-lane4"
+    lane4_dir.mkdir()
+    (lane4_dir / "test_checkout.py").write_text(py_blocks[0], encoding="utf-8")
+    lane4_out = run_guide_block(lane4_dir, sh_blocks[0])
+    assert "VERDICT: PASS" in lane4_out
+    lane4_recordings = recordings_under(lane4_dir)
+    assert len(lane4_recordings) == 1 and lane4_recordings[0].name == "evidattice.sqlite"
+    with closing(sqlite3.connect(lane4_recordings[0].as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",)]
+        kinds = {row[0] for row in db.execute("SELECT DISTINCT kind FROM events")}
+        assert {"host.operation", "host.measurement", "host.check"} <= kinds
+
+    # Headless CI shell block preserves gate's exit code even when explain --last fails on a 0-turn recording.
+    ci_heading = next((title for title in recipes if title.startswith("Headless CI")), None)
+    assert ci_heading is not None, "docs/agent-setup.md is missing Headless CI section."
+    ci_block, = fenced(recipes[ci_heading], "sh")
+    ci_dir = tmp_path / "headless-ci-zero-turn"
+    (ci_dir / "recordings").mkdir(parents=True)
+    empty_proxy = evidattice.Recorder(
+        ci_dir / "recordings" / "evidattice.sqlite",
+        capture="content",
+        coverage={"producers": {"model": None, "host": None, "mcp": "proxy"}},
+    )
+    assert empty_proxy.close().portable
+    run_guide_block(ci_dir, ci_block, expected_exit=2)
+    assert json.loads((ci_dir / "gate.json").read_text(encoding="utf-8"))["data"]["status"] == "fail"
+
+
+def test_agent_setup_recipe2_streaming_executes_live(tmp_path, monkeypatch):
+    """Recipe 2 in docs/agent-setup.md runs live against offline AsyncOpenAI SSE + MCP peers."""
+    import asyncio
+
+    httpx2 = pytest.importorskip("httpx2")
+    mcp = pytest.importorskip("mcp")
+    mcp_types = pytest.importorskip("mcp_types")
+    openai = pytest.importorskip("openai")
+    from mcp.server import Server
+
+    text = AGENT_SETUP.read_text(encoding="utf-8")
+    parts = re.split(r"^### ([^\n]+)\n", text, flags=re.M)
+    recipes = dict(zip(parts[1::2], parts[2::2]))
+    recipe2_heading = next((title for title in recipes if title.startswith("Recipe 2:")), None)
+    assert recipe2_heading is not None, "docs/agent-setup.md is missing Recipe 2."
+    source, = fenced(recipes[recipe2_heading], "python")
+    assert "async with await call.create() as stream:" in source
+    assert "if call.tool_calls:" in source
+
+    namespace: dict[str, object] = {}
+    exec(compile(source, str(AGENT_SETUP), "exec"), namespace)
+    run_streaming_turn = namespace["run_streaming_turn"]
+    assert callable(run_streaming_turn)
+
+    class _SSEFrames(httpx2.AsyncByteStream):
+        def __init__(self, chunks):
+            self._frames = [
+                ("data: " + json.dumps(chunk) + "\n\n").encode("utf-8") for chunk in chunks
+            ] + [b"data: [DONE]\n\n"]
+            self.closed = False
+
+        async def __aiter__(self):
+            for frame in self._frames:
+                yield frame
+
+        async def aclose(self):
+            self.closed = True
+
+    monkeypatch.chdir(tmp_path)
+
+    async def exercise():
+        tool_requests = []
+        mcp_calls = []
+
+        async def on_list_tools(context, params):
+            return mcp_types.ListToolsResult(tools=[mcp_types.Tool(
+                name="echo",
+                description="Echo text",
+                input_schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            )])
+
+        async def on_call_tool(context, params):
+            mcp_calls.append({"name": params.name, "arguments": dict(params.arguments or {})})
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="42")],
+                is_error=False,
+            )
+
+        tool_chunks = [
+            {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "chosen-model",
+             "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                 {"index": 0, "id": "call_echo", "type": "function",
+                  "function": {"name": "echo", "arguments": '{"text":'}}
+             ]}, "finish_reason": None}]},
+            {"id": "c2", "object": "chat.completion.chunk", "created": 0, "model": "chosen-model",
+             "choices": [{"index": 0, "delta": {"tool_calls": [
+                 {"index": 0, "function": {"arguments": ' "hi"}'}}
+             ]}, "finish_reason": None}]},
+            {"id": "c3", "object": "chat.completion.chunk", "created": 0, "model": "chosen-model",
+             "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+        final_completion = {
+            "id": "final-1", "object": "chat.completion", "created": 0, "model": "chosen-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done: 42"},
+                         "finish_reason": "stop"}],
+        }
+        tool_stream = _SSEFrames(tool_chunks)
+
+        async def tool_provider(request):
+            tool_requests.append(json.loads(request.content))
+            if len(tool_requests) == 1:
+                return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=tool_stream)
+            return httpx2.Response(200, json=final_completion)
+
+        tool_defs = [{"type": "function", "function": {
+            "name": "echo", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+        }}]
+        server = Server("recipe2-live", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+        async with openai.AsyncOpenAI(
+            api_key="fixture-only", base_url="https://recipe2.invalid/v1", max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(tool_provider), trust_env=False),
+        ) as client:
+            async with mcp.Client(server) as native_mcp:
+                result = await run_streaming_turn(
+                    client, native_mcp,
+                    [{"role": "user", "content": "Run echo"}],
+                    tool_defs,
+                )
+
+        assert tool_stream.closed
+        assert result.choices[0].message.content == "Done: 42"
+        assert mcp_calls == [{"name": "echo", "arguments": {"text": "hi"}}]
+        assert len(tool_requests) == 2
+        assert tool_requests[1]["messages"] == [
+            {"role": "user", "content": "Run echo"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_echo", "type": "function",
+                 "function": {"name": "echo", "arguments": '{"text": "hi"}'}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_echo", "content": "42"},
+        ]
+
+        # Direct 0-tool-call streaming Q&A turn also passes assert_evidence(rec).
+        qa_requests = []
+        qa_chunks = [
+            {"id": "q1", "object": "chat.completion.chunk", "created": 0, "model": "chosen-model",
+             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello "},
+                          "finish_reason": None}]},
+            {"id": "q2", "object": "chat.completion.chunk", "created": 0, "model": "chosen-model",
+             "choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}]},
+        ]
+        qa_stream = _SSEFrames(qa_chunks)
+
+        async def qa_provider(request):
+            qa_requests.append(json.loads(request.content))
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=qa_stream)
+
+        async with openai.AsyncOpenAI(
+            api_key="fixture-only", base_url="https://recipe2.invalid/v1", max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(qa_provider), trust_env=False),
+        ) as qa_client:
+            async with mcp.Client(server) as native_mcp:
+                qa_result = await run_streaming_turn(
+                    qa_client, native_mcp,
+                    [{"role": "user", "content": "Say hello"}],
+                    tool_defs,
+                )
+
+        assert qa_stream.closed
+        assert qa_result == "Hello world"
+        assert len(qa_requests) == 1
+        assert len(mcp_calls) == 1
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=15))
+
+    recording = tmp_path / "recordings" / "evidattice.sqlite"
+    assert recording.is_file()
+    assert not any(Path(str(recording) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+    with closing(sqlite3.connect(recording.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA application_id").fetchone() == (0,)
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]

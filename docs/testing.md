@@ -24,6 +24,18 @@ Signature: `assert_evidence(path="evidattice.sqlite", *, run=None, expect=None, 
 - **Decision-aware auto-profile:** Omitting `expect` and `min_activity` infers expectations from producers and decisions (`model_responses >= 1` for 0-decision Q&A; `decision_accountability` + `answer_occurrences >= 1` when non-refused/non-deferred decisions exist; `tool_calls >= 1` for proxy; `turns >= 1` for `BehaviorRecorder`/pytest). `allow_local_tools=True` sets `--answers mcp`.
 - Keep independent assertions on application outputs alongside `assert_evidence(rec)` ([Regression example](../examples/regression/test_host.py)).
 
+## Pytest plugin and `evidattice_scenario` fixture
+
+Evidattice registers a controller-only `pytest11` plugin (`evidattice.pytest_scope`) that remains inert unless `--evidattice-recording=PATH` is passed (accepting a `.sqlite` file or directory and appending runs by default). Under `pytest-xdist`, workers write zero SQLite files — staged events travel back to the single controller recorder via pytest's native `report.user_properties`.
+
+Request the built-in `evidattice_scenario` fixture in any test to record schema 6 host observations alongside pytest's own phase events:
+
+- `evidattice_scenario.operation(name, payload=MISSING)` / `observe_call(name, fn, *args, **kwargs)` — record timed `host.operation` events.
+- `evidattice_scenario.measure(name, value=MISSING, *, unit=None, value_type=None, state="present", reason=None)` — record typed `host.measurement` facts (including canonical `Decimal` values).
+- `evidattice_scenario.check(name, state="pass", *, reason=None, payload=MISSING)` — record `host.check` outcomes (`pass`, `fail`, `unknown`, `not_applicable`, `skip`).
+
+Without `--evidattice-recording`, every `evidattice_scenario` method is a safe no-op. See [Recipe 7 in Agent setup](agent-setup.md#recipe-7-pytest-suite-with-evidattice_scenario-lane-4) for a runnable example.
+
 ## Run the CI suites
 
 ```sh
@@ -45,11 +57,11 @@ bash tools/ci.sh integration   # OpenAI and MCP SDK integration tests
 | `EVIDATTICE_CI_PARENT` | Parent directory for temporary CI work dirs (default `/tmp`). |
 | `EVIDATTICE_CI_COMMITTED` | Set to `1` to export committed `HEAD` instead of the working tree. |
 
-Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14. To iterate on a single module locally, install the package and `requirements/test.txt` and run `python -m pytest tests/test_core.py`.
+Hosted CI runs `core` on CPython 3.11 and 3.14 and `integration` on 3.14. To iterate on a single module locally, install the package and `requirements/test.txt` and run `python -I -B -m pytest tests/test_core.py`.
 
 ## Compatibility profiles
 
-Each profile uses its own clean venv (install the `0.6.0` wheel plus that profile's requirements file; MCP 1.x and MCP 2.x cannot share an environment):
+Each profile uses its own clean venv in a temporary directory outside the checkout (install the `0.6.0` wheel plus that profile's requirements file; MCP 1.x and MCP 2.x cannot share an environment):
 
 | Profile | Requirements | Tests |
 |---|---|---|
@@ -60,10 +72,11 @@ Each profile uses its own clean venv (install the `0.6.0` wheel plus that profil
 | Legacy MCP 1.x | `requirements/legacy.txt` | `compatibility_tests/legacy` |
 
 ```sh
-python -m pip install build && python -m build --wheel     # writes dist/
-python -m venv legacy-env
-legacy-env/bin/python -m pip install dist/evidattice-0.6.0-py3-none-any.whl -r requirements/legacy.txt
-legacy-env/bin/python -m pytest -n 4 -p no:cacheprovider compatibility_tests/legacy
+work=$(mktemp -d)
+python -m pip install build && python -m build --wheel --outdir "$work/dist"
+python -m venv "$work/legacy-env"
+"$work/legacy-env/bin/python" -m pip install "$work/dist/evidattice-0.6.0-py3-none-any.whl" -r requirements/legacy.txt
+"$work/legacy-env/bin/python" -I -B -m pytest -n 4 -p no:cacheprovider compatibility_tests/legacy
 ```
 
 ## Documentation and package guards

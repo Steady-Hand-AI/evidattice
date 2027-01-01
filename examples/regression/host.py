@@ -61,7 +61,7 @@ def _submit(recorder, services, decision, result_id, text, preparation=None):
 
 
 def run_host(path, *, scenario="faithful"):
-    """Execute afresh into one explicit new file and return what the model received.
+    """Execute one recorded run into a file or directory (appending if the recording exists) and return what the model received.
 
     The named negative scenarios deliberately exercise a broken host or missing
     evidence. They are expected failures in the accompanying ordinary tests.

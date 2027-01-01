@@ -1,14 +1,13 @@
 """Record one explicit host observation; inspect it with `evidattice turns FILE`."""
 
 import argparse
-from pathlib import Path
 
 from evidattice import Recorder
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recording", type=Path, help="SQLite recording file or directory path (parent directory must exist)")
+    parser.add_argument("recording", help="SQLite recording file or directory path (parent directory must exist)")
     path = parser.parse_args().recording
     recorder = Recorder(
         path,
@@ -34,7 +33,7 @@ def main():
         closed = recorder.close()
     if not closed.writer_stopped or not closed.portable:
         raise RuntimeError(f"Recording not portable: {closed.reason}")
-    print(path)
+    print(recorder.path)
 
 
 if __name__ == "__main__":

@@ -161,3 +161,21 @@ def test_cli_main_preserves_exit_codes_for_all_six_cases(tmp_path, example, monk
     path = tmp_path / f"{case}.sqlite"
     monkeypatch.setattr(sys, "argv", ["openai_mcp.py", "--case", case, "--output", str(path)])
     assert example["main"]() == expected_exit
+
+
+def test_cli_main_directory_mode_and_multi_run_append(tmp_path, example, monkeypatch, capsys):
+    import sys
+
+    target_dir = str(tmp_path / "dir-runs") + "/"
+    expected_db = (tmp_path / "dir-runs" / "evidattice.sqlite").resolve()
+
+    for case, expected_exit in (("single", 0), ("unsupported", 2), ("prepared", 0)):
+        monkeypatch.setattr(sys, "argv", ["openai_mcp.py", "--case", case, "--output", target_dir])
+        assert example["main"]() == expected_exit
+        out = capsys.readouterr().out
+        assert f"recording: {expected_db}" in out
+
+    assert expected_db.is_file()
+    with closing(sqlite3.connect(expected_db.as_uri() + "?mode=ro", uri=True)) as db:
+        states = db.execute("SELECT close_state FROM runs").fetchall()
+    assert states == [("clean",), ("clean",), ("clean",)]

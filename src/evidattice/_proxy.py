@@ -14,9 +14,6 @@ import sys
 import threading
 import time
 
-from . import MISSING, Recorder
-from ._storage import resolve_recording_path
-
 
 CHUNK_BYTES = 16_384
 BUFFER_BYTES = 65_536
@@ -275,6 +272,7 @@ class _Observer:
                 body = message["result"]
                 status = "ok"
                 if type(body) is not dict:
+                    from ._values import MISSING
                     body, complete = MISSING, False
                 elif ("resultType" in body and body["resultType"] != "complete") or "inputRequests" in body:
                     # Only absent/complete discriminators permit core shape
@@ -304,6 +302,8 @@ class _Observer:
     def _run(self):
         try:
             try:
+                from ._recorder import Recorder
+                from ._storage import resolve_recording_path
                 if not os.path.isabs(self.path):
                     self.diagnostics.note('relative_recording_path', 'Resolved against the current working directory.')
                 self.path = Path(resolve_recording_path(self.path)).absolute()

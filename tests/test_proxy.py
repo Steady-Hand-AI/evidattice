@@ -981,7 +981,9 @@ def test_socketpair_saturated_stdout_signal_exits_bounded_without_mutating_block
             [CLI, "proxy", "--", *child], cwd=tmp_path,
             stdin=proxy_sock, stdout=proxy_sock, stderr=subprocess.PIPE,
         )
-        time.sleep(0.3)
+        ready, _, _ = select.select([client_sock], [], [], 5.0)
+        assert ready, "Proxy did not forward initial bytes to saturate the socketpair."
+        time.sleep(0.1)
         started = time.monotonic()
         process.send_signal(sent)
         rc = process.wait(timeout=6.0)
@@ -1045,3 +1047,58 @@ def test_require_recording_aborted_child_launch_marks_run_incomplete_preserving_
     recorded = rows(path, "SELECT close_state FROM runs ORDER BY rowid")
     assert [row["close_state"] for row in recorded] == ["clean", "incomplete"]
     assert len(operations(path)) == 1
+
+
+def test_forwarding_proxy_module_fast_startup_and_socketpair_sigterm(tmp_path):
+    """Forwarding-only python -m evidattice proxy skips heavy imports and handles 0.5s SIGTERM cleanly."""
+    import socket
+
+    # 1. Forwarding-only __main__ proxy path never loads _recorder, _storage, cli, asyncio, sqlite3, or logging.
+    import_probe = (
+        "import runpy, sys\n"
+        "sys.argv = ['evidattice', 'proxy', '--', sys.executable, '-I', '-B', '-c', 'pass']\n"
+        "try:\n"
+        "    runpy.run_module('evidattice', run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0, exc.code\n"
+        "forbidden = ('evidattice._recorder', 'evidattice._storage', 'evidattice.cli', 'asyncio', 'sqlite3', 'logging')\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'Unexpected heavy modules loaded by forwarding proxy: {loaded}'\n"
+    )
+    probe_result = subprocess.run(
+        [sys.executable, "-B", "-c", import_probe],
+        cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+    )
+    assert probe_result.returncode == 0, probe_result.stdout + probe_result.stderr
+
+    # 2. python -B -m evidattice proxy installs SIGTERM handler within 0.5s on a socketpair and exits 143.
+    client_sock, proxy_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    child = [
+        sys.executable, "-I", "-B", "-c",
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "sys.stdout.buffer.write(b'S' * 131072); sys.stdout.buffer.flush(); time.sleep(30)",
+    ]
+    proxy_fd = proxy_sock.fileno()
+    assert os.get_blocking(proxy_fd) is True
+    process = None
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-m", "evidattice", "proxy", "--", *child],
+            cwd=tmp_path, stdin=proxy_sock, stdout=proxy_sock, stderr=subprocess.PIPE,
+        )
+        time.sleep(0.5)
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        rc = process.wait(timeout=6.0)
+        elapsed = time.monotonic() - started
+        assert rc == 128 + signal.SIGTERM, f"Expected 143 (128+SIGTERM), got {rc}"
+        assert elapsed < 6.0
+        assert os.get_blocking(proxy_fd) is True
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        if process is not None and process.stderr is not None:
+            process.stderr.close()
+        proxy_sock.close()
+        client_sock.close()

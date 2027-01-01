@@ -145,6 +145,7 @@ The demo includes a failing mutated run in `evidattice-demo.sqlite`.
 demo_parent=$(mktemp -d)
 evidattice demo --output-dir "$demo_parent"   # exit 0
 DEMO="$demo_parent/evidattice-demo.sqlite"
+MUTATED=$(evidattice sql "$DEMO" "SELECT run_id FROM runs WHERE json_extract(environment_json, '$.demo_case') = ?" --params '["mutated"]' | python -IB -c 'import json, sys; print(json.load(sys.stdin)["data"]["rows"][0][0])')
 evidattice gate "$DEMO" --run "$MUTATED" --text   # exit 2
 ```
 
@@ -192,7 +193,7 @@ assert_evidence(path="evidattice.sqlite", run=None, expect=None, min_activity=No
 
 ## Go further
 
-- [Agent setup](agent-setup.md) and [llms.txt](../llms.txt) for autonomous coding agent wiring and 5 pre-tested recipes.
+- [Agent setup](agent-setup.md) and [llms.txt](../llms.txt) for autonomous coding agent wiring and pre-tested recipes.
 - [Complete local host example](easy-integration.md#complete-sdk-free-host-example), [native OpenAI Chat & streaming](easy-integration.md#native-openai-chat), and [diagnostics](easy-integration.md#limits-and-diagnostics).
 - [Configure the inspector](mcp-inspection.md#configure-a-host), [investigate over MCP](mcp-inspection.md#investigate-over-mcp), or [record a server with the proxy](mcp-inspection.md#record-a-server-with-the-proxy).
 - [Inspect demo recordings](inspection.md#investigate-a-demo-recording) and [read JSON results](inspection.md#result-envelope).

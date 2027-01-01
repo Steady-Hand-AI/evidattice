@@ -7,12 +7,12 @@ import argparse
 import json
 from pathlib import Path
 
-from evidattice.easy import AgentRecorder
+from evidattice import AgentRecorder, assert_evidence
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True, help='Recording path (parent must exist)')
+    parser.add_argument('--output', required=True, help='Recording file or directory path (parent must exist)')
     parser.add_argument('--disabled', action='store_true', help='Run the same host without a recording')
     args = parser.parse_args()
     messages = [{'role': 'user', 'content': 'Echo alpha'}]
@@ -31,7 +31,12 @@ def main():
             with conversation.model_call({'messages': messages}, message_keys=[None, 'answer-1']) as call:
                 call.done({'content': result})
         conversation.close()
-    print(json.dumps({'answer': result, 'recording': None if args.disabled else str(args.output.resolve())}))
+    if not args.disabled:
+        assert_evidence(recorder)
+    print(json.dumps({
+        'answer': result,
+        'recording': None if args.disabled else str(Path(recorder.path).resolve()),
+    }))
 
 
 if __name__ == '__main__':

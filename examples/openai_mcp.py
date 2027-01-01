@@ -82,6 +82,7 @@ async def run_example(output, *, case="single", transform=None, peers=None):
         closed = await recorder.aclose()
     return {"answer": answer, "backend": peers.observations(),
             "recording": None if recorder.path is None else str(Path(recorder.path).resolve()),
+            "run_id": recorder.run_id,
             "close": None if closed is None else {
                 "writer_stopped": closed.writer_stopped, "portable": closed.portable,
                 "run_close_state": closed.run_close_state, "reason": closed.reason}}
@@ -108,10 +109,11 @@ def assert_application(observed, case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="Recording file path; its parent must exist")
+    parser.add_argument("--output", required=True, help="Recording file or directory path; its parent must exist")
     parser.add_argument("--case", choices=CASES, default="single")
     args = parser.parse_args()
     peers = ExamplePeers(args.case)
+    summary = None
     refused = False
     try:
         summary = asyncio.run(run_example(args.output, case=args.case, peers=peers))
@@ -122,10 +124,17 @@ def main():
             raise
         refused = True
         print("formatting: REFUSED — " + str(error))
-    print("recording: " + str(args.output.resolve()))
+    if summary is not None and summary["recording"] is not None:
+        target_path = Path(summary["recording"])
+        run_id = summary["run_id"]
+    else:
+        raw_output = Path(args.output)
+        target_path = (raw_output / "evidattice.sqlite" if raw_output.is_dir() else raw_output).resolve()
+        run_id = None
+    print("recording: " + str(target_path))
     failed, unavailable = refused, False
     try:
-        assert_evidence(args.output, min_activity=MIN_ACTIVITY)
+        assert_evidence(target_path, run=run_id, min_activity=MIN_ACTIVITY)
         print("evidence: PASS")
     except AssertionError as error:
         failed = True
