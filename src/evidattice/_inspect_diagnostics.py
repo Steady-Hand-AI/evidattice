@@ -103,7 +103,7 @@ def _preparation(ctx, run_id, insertion):
     else:
         answer = selected[0]
         result["raw_text_equal"] = answer["text_equal"]
-        if answer["text_equal"] is None:
+        if answer["text_equal"] is None and answer["comparison_reason"] != "text_paths_unavailable":
             reason = reason or answer["comparison_reason"] or "original_comparison_unavailable"
         if ctx.connection.execute("SELECT 1 FROM links WHERE run_id=? AND relation='transformed_from' AND target_event_id=? AND source_event_id=? LIMIT 1",
                                   (run_id, insertion["source_event_id"], answer["result_event_id"])).fetchone() is None:

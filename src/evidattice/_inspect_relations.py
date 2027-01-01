@@ -646,7 +646,7 @@ def answer_origin(ctx, run_id, answer):
         return result(reason="dispatch_incomplete")
     if dispatch["boundary"] != "host":
         return result(status="fail", reason="wrong_dispatch_kind")
-    if dispatch["state"] != "local":
+    if dispatch["state"] != "local" and not (terminal is not None and dispatch["state"] in {"refuse", "defer"}):
         return result(reason="local_execution_unproven")
     if terminal is not None and dispatch["sequence"] >= terminal["sequence"]:
         return result(status="fail", reason="result_dispatch_order")

@@ -2026,22 +2026,34 @@ def test_async_anyllm_stream_context_manager_close_usage_and_strict_stubs(tmp_pa
         if stubbed:
             sys.modules.pop("evidattice.integrations.anyllm_ollama", None)
 
-    # Strict mypy check on easy.pyi _Choice.name/.arguments/.refuse()/.defer().
+    # Strict mypy check on easy.pyi _Choice.name/.arguments/.refuse()/.defer() overloads and _Model.done(tool_calls=).
     if importlib.util.find_spec("mypy") is not None:
         caller_file = tmp_path / "strict_caller.py"
         caller_file.write_text(
+            "from typing import Any, TypedDict\n"
             "from evidattice._types import CaptureResult\n"
             "from evidattice.easy import AgentRecorder\n"
+            "class ToolReply(TypedDict):\n"
+            "    role: str\n"
+            "    tool_call_id: str\n"
+            "    content: str\n"
             "def check_stubs() -> None:\n"
             "    with AgentRecorder(None) as rec:\n"
             "        conv = rec.conversation('typed')\n"
             "        with conv.turn('t'):\n"
+            "            with conv.model_call({'messages': []}) as call:\n"
+            "                done_val: dict[str, str] = call.done({'ok': '1'}, tool_calls=[{'name': 'echo', 'arguments': {}}])\n"
             "            ch = conv.host_call('echo', {'x': 1})\n"
             "            name: str | None = ch.name\n"
             "            args: object = ch.arguments\n"
             "            r1: CaptureResult | None = ch.refuse()\n"
             "            r2: CaptureResult | None = ch.defer()\n"
-            "            _ = (name, args, r1, r2)\n",
+            "            s1: dict[str, Any] = ch.refuse('Blocked', tool_call_id='tc1', prepared=True)\n"
+            "            s2: dict[str, Any] = ch.defer('Later', key='k1')\n"
+            "            msg: ToolReply = {'role': 'tool', 'tool_call_id': 'tc2', 'content': 'No'}\n"
+            "            d1: ToolReply = ch.refuse(msg)\n"
+            "            d2: ToolReply = ch.defer(msg, prepared=False)\n"
+            "            _ = (done_val, name, args, r1, r2, s1, s2, d1, d2)\n",
             encoding="utf-8",
         )
         src_dir = str(Path(__file__).resolve().parents[1] / "src")
@@ -2053,6 +2065,149 @@ def test_async_anyllm_stream_context_manager_close_usage_and_strict_stubs(tmp_pa
             capture_output=True, text=True, timeout=60,
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_mcp_structured_content_answer_mcp_and_competing_refusal_fail(tmp_path, run_sdk_async):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    async def run_mcp_structured(path, *, order="mcp_first", competing_mode=None):
+        async def listing(context, params):
+            return mcp_types.ListToolsResult(tools=[
+                mcp_types.Tool(
+                    name="weather",
+                    input_schema={"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+                ),
+                mcp_types.Tool(
+                    name="purge",
+                    input_schema={"type": "object", "properties": {"all": {"type": "boolean"}}},
+                ),
+            ])
+
+        async def calling(context, params):
+            if params.name == "weather":
+                return mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type="text", text='{"temp": 22}')],
+                    structured_content={"temp": 22},
+                    is_error=False,
+                )
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="purged")],
+                is_error=False,
+            )
+
+        responses = [
+            {
+                "id": "cmpl-1", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [
+                            {"id": "call_weather", "type": "function",
+                             "function": {"name": "weather", "arguments": '{"city": "Paris"}'}},
+                            {"id": "call_purge", "type": "function",
+                             "function": {"name": "purge", "arguments": '{"all": true}'}},
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+            },
+            {
+                "id": "cmpl-2", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Paris is 22C; purge refused."},
+                    "finish_reason": "stop",
+                }],
+            },
+        ]
+
+        async def provider(request):
+            return httpx2.Response(200, json=responses.pop(0))
+
+        server = Server("mcp-structured-test", on_list_tools=listing, on_call_tool=calling)
+        rec = AgentRecorder(path, strict=competing_mode is None).start()
+        try:
+            async with AsyncOpenAI(
+                api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False),
+            ) as model:
+                async with Client(server) as native:
+                    tools = rec.mcp(native)
+                    conv = rec.conversation("structured-mcp")
+                    with conv.turn("Weather and purge"):
+                        messages = [{"role": "user", "content": "Weather in Paris and purge"}]
+                        with conv.model_call(
+                            {"model": "fixture-model", "messages": messages},
+                            create=model.chat.completions.create,
+                        ) as call:
+                            resp = await call.create()
+                        messages.append(resp.choices[0].message.to_dict(mode="json", use_api_names=True, exclude_unset=True))
+                        ch_w, ch_p = call.choice(call.tool_calls[0]), call.choice(call.tool_calls[1])
+
+                        async def do_weather():
+                            with ch_w.run() as att:
+                                res = await tools.call_tool("weather", {"city": "Paris"})
+                            return att.answer_mcp(res)
+
+                        async def do_purge():
+                            if competing_mode == "refuse_then_mcp":
+                                m = ch_p.refuse("Purge refused")
+                                with ch_p.run():
+                                    await tools.call_tool("purge", {"all": True})
+                                return m
+                            if competing_mode == "mcp_then_refuse":
+                                with ch_p.run():
+                                    await tools.call_tool("purge", {"all": True})
+                                return ch_p.refuse("Purge refused")
+                            if competing_mode == "propagated":
+                                m = ch_p.refuse("Purge refused")
+                                start = rec._recorder.start_operation(
+                                    scope=rec._recorder.capture_scope(), client_id="tools",
+                                    method="tools/call", name="purge", arguments={"all": True},
+                                    link_basis="propagated", decision_id=ch_p.receipt.decision_id,
+                                )
+                                assert start.status == "accepted"
+                                assert rec._recorder.finish_operation(
+                                    start.ticket, status="ok", result="purged", text_paths=[""],
+                                ).status == "accepted"
+                                return m
+                            return ch_p.refuse("Purge refused")
+
+                        if order == "mcp_first":
+                            m_w = await do_weather()
+                            m_p = await do_purge()
+                            messages.extend([dict(m_w), dict(m_p)])
+                        else:
+                            m_p = await do_purge()
+                            m_w = await do_weather()
+                            messages.extend([dict(m_p), dict(m_w)])
+
+                        with conv.model_call(
+                            {"model": "fixture-model", "messages": messages},
+                            create=model.chat.completions.create,
+                        ) as followup:
+                            await followup.create()
+        finally:
+            await rec.aclose()
+        return rec
+
+    for order in ("mcp_first", "refuse_first"):
+        ok_path = tmp_path / f"structured-ok-{order}.sqlite"
+        rec_ok = run_sdk_async(run_mcp_structured(ok_path, order=order))
+        res_ok = assert_evidence(rec_ok)
+        assert res_ok["data"]["status"] == "pass"
+
+    for mode in ("refuse_then_mcp", "mcp_then_refuse", "propagated"):
+        bad_path = tmp_path / f"competing-{mode}.sqlite"
+        rec_bad = run_sdk_async(run_mcp_structured(bad_path, competing_mode=mode))
+        res_bad = ev_inspect.gate(bad_path)
+        assert res_bad["ok"] and res_bad["data"]["status"] == "fail", (mode, res_bad)
+        assert "tool_attribution" in res_bad["data"]["required_failures"]
+        attr = next(item for item in res_bad["data"]["items"] if item["id"] == "tool_attribution")
+        assert attr["witnesses"][0]["reason"] == "dispatch_execution_conflict"
+        with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+            assert_evidence(rec_bad)
 
 
 def test_agent_setup_recipe2_streaming_executes_live(tmp_path, monkeypatch):

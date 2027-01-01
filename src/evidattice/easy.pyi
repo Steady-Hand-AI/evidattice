@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from os import PathLike
 from types import TracebackType
 from typing import Any, Generic, Literal, Never, ParamSpec, Protocol, Required, Self, TypedDict, TypeVar, overload
@@ -10,6 +10,7 @@ __all__ = ("AgentRecorder", "IntegrationError")
 
 _Path = str | PathLike[str]
 _MessageKey = TypeVar("_MessageKey", bound=str | None)
+_ToolMessage = TypeVar("_ToolMessage", bound=Mapping[str, Any])
 _Value = TypeVar("_Value")
 _ModelResult = TypeVar("_ModelResult", covariant=True)
 _Parameters = ParamSpec("_Parameters")
@@ -309,7 +310,7 @@ class _Model(Generic[_ModelResult]):
         self, exc_type: type[BaseException] | None, exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> Literal[False]: ...
-    def done(self, response: _Value) -> _Value: ...
+    def done(self, response: _Value, *, tool_calls: Sequence[object] | None = None) -> _Value: ...
     def create(self) -> _ModelResult: ...
     @overload
     def choice(
@@ -340,8 +341,46 @@ class _Choice:
     receipt: CaptureResult | None
     scope: CaptureScope | None
     def run(self, *, local: bool = False) -> _Attempt: ...
-    def refuse(self) -> CaptureResult | None: ...
-    def defer(self) -> CaptureResult | None: ...
+    @overload
+    def refuse(self, message: _Missing = MISSING) -> CaptureResult | None: ...
+    @overload
+    def refuse(
+        self,
+        message: str,
+        *,
+        tool_call_id: str | None = None,
+        prepared: bool = False,
+        key: str | None | _Missing = MISSING,
+    ) -> dict[str, Any]: ...
+    @overload
+    def refuse(
+        self,
+        message: _ToolMessage,
+        *,
+        tool_call_id: str | None = None,
+        prepared: bool = False,
+        key: str | None | _Missing = MISSING,
+    ) -> _ToolMessage: ...
+    @overload
+    def defer(self, message: _Missing = MISSING) -> CaptureResult | None: ...
+    @overload
+    def defer(
+        self,
+        message: str,
+        *,
+        tool_call_id: str | None = None,
+        prepared: bool = False,
+        key: str | None | _Missing = MISSING,
+    ) -> dict[str, Any]: ...
+    @overload
+    def defer(
+        self,
+        message: _ToolMessage,
+        *,
+        tool_call_id: str | None = None,
+        prepared: bool = False,
+        key: str | None | _Missing = MISSING,
+    ) -> _ToolMessage: ...
     def answer(
         self, message: _Value, *, prepared: bool = False, key: str | None | _Missing = MISSING,
     ) -> _Value: ...

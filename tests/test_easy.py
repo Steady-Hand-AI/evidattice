@@ -1241,15 +1241,32 @@ def test_answer_mcp_duck_typed_zero_sdk_and_choice_helper(tmp_path):
                 'content': [{'type': 'text', 'text': 'x'}, {'type': 'text', 'text': 'y'}],
             }
 
+            # Structured content alongside nonempty text blocks is accepted.
+            m_sc_snake = att1.answer_mcp(
+                {'content': [{'type': 'text', 'text': '42'}], 'structured_content': {'k': 1}},
+                tool_call_id='tc_sc1',
+            )
+            assert m_sc_snake == {'role': 'tool', 'tool_call_id': 'tc_sc1', 'content': '42'}
+            m_sc_camel = att1.answer_mcp(
+                SimpleNamespace(
+                    result_type='complete',
+                    structuredContent={'k': 2},
+                    content=[SimpleNamespace(type='text', text='42')],
+                ),
+                tool_call_id='tc_sc2',
+            )
+            assert m_sc_camel == {'role': 'tool', 'tool_call_id': 'tc_sc2', 'content': '42'}
+
             # Unsupported shapes raise ValueError; bad transform return raises TypeError; bad tool_call_id raises ValueError.
             for bad in (
                 None,
                 'raw',
                 {'content': []},
+                {'content': [], 'structured_content': {'k': 1}},
+                {'content': [], 'structuredContent': {'k': 1}},
                 {'result_type': 'input_required', 'content': [{'type': 'text', 'text': 'hi'}]},
-                {'content': [{'type': 'text', 'text': 'hi'}], 'structured_content': {'k': 1}},
-                {'content': [{'type': 'text', 'text': 'hi'}], 'structuredContent': {}},
                 {'content': [{'type': 'image', 'data': 'AA=='}]},
+                {'content': [{'type': 'image', 'data': 'AA=='}], 'structured_content': {'k': 1}},
                 {'content': [{'type': 'text', 'text': 123}]},
                 SimpleNamespace(result_type='claimed', content=[SimpleNamespace(type='text', text='x')]),
             ):
@@ -1593,3 +1610,422 @@ def test_sync_anyllm_credential_hygiene_allowlist_and_cancelled_sync_stream(tmp_
     assert closed_native == [True]
     resp, = [e for e in rows(cancel_path) if e['kind'] == 'model.response']
     assert resp['state'] == 'cancelled'
+
+
+@pytest.mark.parametrize('capture', ['content', 'metadata'])
+@pytest.mark.parametrize('action', ['refuse', 'defer'])
+@pytest.mark.parametrize('style', ['one_step_str', 'one_step_dict', 'two_step'])
+def test_choice_refuse_and_defer_tool_reply_binding_and_tamper(tmp_path, capture, action, style):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    def run_case(name, *, tamper=False):
+        path = tmp_path / f'{name}.sqlite'
+        with AgentRecorder(path, capture=capture, strict=True) as rec:
+            conv = rec.conversation('chat')
+            with conv.turn(f'{action}-{style}'):
+                messages = [{'role': 'user', 'content': 'delete everything'}]
+                with conv.model_call({'messages': messages}) as call:
+                    call.done({
+                        'choices': [{
+                            'index': 0,
+                            'message': {
+                                'role': 'assistant',
+                                'content': None,
+                                'tool_calls': [{
+                                    'id': 'call_rm',
+                                    'type': 'function',
+                                    'function': {'name': 'rm', 'arguments': '{"target": "/"}'},
+                                }],
+                            },
+                            'finish_reason': 'tool_calls',
+                        }]
+                    })
+                ch = call.choice(call.tool_calls[0])
+                method = ch.refuse if action == 'refuse' else ch.defer
+                if style == 'one_step_str':
+                    reply = method('Blocked by policy')
+                    assert reply == {'role': 'tool', 'tool_call_id': 'call_rm', 'content': 'Blocked by policy'}
+                elif style == 'one_step_dict':
+                    original = {'role': 'tool', 'tool_call_id': 'call_rm', 'content': 'Blocked by policy'}
+                    reply = method(original)
+                    assert reply is original
+                else:
+                    receipt = method()
+                    assert receipt is not None and receipt.status == 'accepted'
+                    original = {'role': 'tool', 'tool_call_id': 'call_rm', 'content': 'Blocked by policy'}
+                    reply = ch.answer(original)
+                    assert reply is original
+                submitted = dict(reply)
+                if tamper:
+                    submitted['content'] = 'Actually allowed'
+                with conv.model_call({'messages': [
+                    *messages,
+                    {'role': 'assistant', 'content': None, 'tool_calls': []},
+                    submitted,
+                ]}) as followup:
+                    followup.done({'content': 'understood'})
+        return path, rec
+
+    ok_path, ok_rec = run_case('ok')
+    res_ok = assert_evidence(ok_rec)
+    assert res_ok['data']['status'] == 'pass'
+    assert res_ok['data']['answer_witnesses'][0]['origin'] == 'local'
+    assert res_ok['data']['answer_witnesses'][0]['text_equal'] is True
+    assert ev_inspect.explain(ok_path)['data']['flags']['forwarded_change'] is False
+
+    bad_path, bad_rec = run_case('tamper', tamper=True)
+    res_bad = ev_inspect.gate(bad_path)
+    assert res_bad['ok'] and res_bad['data']['status'] == 'fail'
+    assert 'answer_comparisons' in res_bad['data']['required_failures']
+    comp = next(item for item in res_bad['data']['items'] if item['id'] == 'answer_comparisons')
+    assert comp['witnesses'][0]['reason'] == 'text_mismatch'
+    with pytest.raises(AssertionError, match='VERDICT: FAIL'):
+        assert_evidence(bad_rec)
+
+
+def test_choice_refuse_defer_edge_cases_and_disabled_passthrough(tmp_path):
+    # Invalid explicit tool_call_id raises ValueError without recording a dispatch.
+    bad_id_path = tmp_path / 'bad-id.sqlite'
+    with AgentRecorder(bad_id_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('bad-id'):
+            ch = choice(conv)
+            for bad_id in ('', 123, True):
+                with pytest.raises(ValueError, match='tool_call_id'):
+                    ch.refuse('Blocked', tool_call_id=bad_id)
+                with pytest.raises(ValueError, match='tool_call_id'):
+                    ch.defer('Later', tool_call_id=bad_id)
+            # Without provider_ref, str formatting omits tool_call_id unless explicitly supplied.
+            m_no_id = ch.refuse('Blocked')
+            assert m_no_id == {'role': 'tool', 'content': 'Blocked'}
+            ch2 = choice(conv)
+            m_with_id = ch2.defer('Later', tool_call_id='tc_explicit')
+            assert m_with_id == {'role': 'tool', 'tool_call_id': 'tc_explicit', 'content': 'Later'}
+    assert len([e for e in rows(bad_id_path) if e['kind'] == 'host.dispatch']) == 2
+
+    # Mixed run() + refuse() and duplicate refuse(); refuse(); answer() remain ambiguous.
+    with AgentRecorder(tmp_path / 'ambig.sqlite', strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('ambig'):
+            ch_mix = choice(conv)
+            with ch_mix.run(local=True) as att:
+                att.call(lambda: 'ok')
+            with pytest.raises(IntegrationError, match='attempt_ambiguous'):
+                ch_mix.refuse('Blocked')
+
+            ch_mix2 = choice(conv)
+            ch_mix2.refuse()
+            with ch_mix2.run(local=True) as att2:
+                att2.call(lambda: 'ok')
+            with pytest.raises(IntegrationError, match='attempt_ambiguous'):
+                ch_mix2.answer({'role': 'tool', 'content': 'ok'})
+
+            ch_dup = choice(conv)
+            ch_dup.refuse()
+            ch_dup.defer()
+            with pytest.raises(IntegrationError, match='attempt_ambiguous'):
+                ch_dup.answer({'role': 'tool', 'content': 'Blocked'})
+
+    # Late-turn refusal with message returns formatted dict without recording dispatch/result.
+    late_path = tmp_path / 'late-str.sqlite'
+    with AgentRecorder(late_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            ch_late = choice(conv)
+        late_msg = ch_late.refuse('Too late', tool_call_id='tc_late')
+        assert late_msg == {'role': 'tool', 'tool_call_id': 'tc_late', 'content': 'Too late'}
+        assert any(note['reason'] == 'attempt_context_unavailable' for note in rec.diagnostics)
+    assert not [e for e in rows(late_path) if e['kind'] in ('host.dispatch', 'host.tool_result')]
+
+    # Disabled recorder returns formatted messages silently without creating files.
+    for rec in (AgentRecorder(None), AgentRecorder(tmp_path / 'never.sqlite', enabled=False)):
+        with rec:
+            conv = rec.conversation('disabled')
+            with conv.turn('one'):
+                with conv.model_call({'messages': []}) as call:
+                    call.done({'tool_calls': [{'id': 'tc_dis', 'name': 'rm', 'arguments': {}}]})
+                ch = call.choice(call.tool_calls[0])
+                assert ch.refuse('Blocked') == {'role': 'tool', 'tool_call_id': 'tc_dis', 'content': 'Blocked'}
+                ch2 = call.choice('rm', {}, tool_call_id='tc_dis2')
+                assert ch2.defer('Later') == {'role': 'tool', 'tool_call_id': 'tc_dis2', 'content': 'Later'}
+            assert rec.diagnostics == ()
+    assert not (tmp_path / 'never.sqlite').exists()
+
+
+def test_manual_done_structured_tool_calls_matching_and_accountability(tmp_path):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    # 1. OpenAI REST response with 2 tool calls: dropping 2nd fails decision_accountability.
+    drop_path = tmp_path / 'manual-drop.sqlite'
+    with AgentRecorder(drop_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('two tools'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'run two'}]}) as call:
+                call.done({
+                    'choices': [{
+                        'index': 0,
+                        'message': {
+                            'role': 'assistant',
+                            'content': None,
+                            'tool_calls': [
+                                {'id': 'tc_1', 'type': 'function', 'function': {'name': 'echo', 'arguments': '{"text": "a"}'}},
+                                {'id': 'tc_2', 'type': 'function', 'function': {'name': 'echo', 'arguments': '{"text": "b"}'}},
+                            ],
+                        },
+                        'finish_reason': 'tool_calls',
+                    }]
+                })
+            assert len(call.tool_calls) == 2
+            assert [(tc.id, tc.name, tc.arguments) for tc in call.tool_calls] == [
+                ('tc_1', 'echo', {'text': 'a'}),
+                ('tc_2', 'echo', {'text': 'b'}),
+            ]
+            ch1 = call.choice(call.tool_calls[0])
+            with ch1.run(local=True) as att1:
+                att1.call(lambda: 'a')
+            m1 = att1.answer({'role': 'tool', 'tool_call_id': 'tc_1', 'content': 'a'})
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'run two'}, dict(m1)]}) as followup:
+                followup.done({'content': 'only a'})
+    evts = rows(drop_path)
+    tc_events = [e for e in evts if e['kind'] == 'model.tool_call']
+    resp_events = [e for e in evts if e['kind'] == 'model.response']
+    assert len(tc_events) == 2
+    assert all(e['sequence'] < resp_events[0]['sequence'] for e in tc_events)
+    gate_drop = ev_inspect.gate(drop_path)
+    assert gate_drop['ok'] and gate_drop['data']['status'] == 'fail'
+    assert gate_drop['data']['required_failures'] == ['decision_accountability']
+    acct = next(item for item in gate_drop['data']['items'] if item['id'] == 'decision_accountability')
+    assert acct['witnesses'][0]['reason'] == 'unanswered_decision'
+    assert any(d['code'] == 'unanswered_decision' for d in ev_inspect.diagnose(drop_path)['data']['diagnostics'])
+
+    # 2. Id-less duplicate structured tool_calls, explicit tool_calls=, pre-done choice, and non-structured control.
+    match_path = tmp_path / 'manual-match.sqlite'
+    with AgentRecorder(match_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('matching'):
+            # Two identical id-less tool calls matched without duplication and adopting tool_call_id.
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'same twice'}]}) as c1:
+                c1.done({'tool_calls': [
+                    {'name': 'echo', 'arguments': {'text': 'same'}},
+                    {'name': 'echo', 'arguments': {'text': 'same'}},
+                ]})
+            assert len(c1.tool_calls) == 2
+            ch_a = c1.choice('echo', {'text': 'same'}, tool_call_id='adopted_1')
+            ch_b = c1.choice('echo', {'text': 'same'}, tool_call_id='adopted_2')
+            assert ch_a.receipt.event_id != ch_b.receipt.event_id
+            m_a = ch_a.refuse('refused-1')
+            m_b = ch_b.defer('deferred-2')
+            assert m_a['tool_call_id'] == 'adopted_1' and m_b['tool_call_id'] == 'adopted_2'
+
+            # Explicit tool_calls= and pre-done choice reuse (zero duplicates).
+            with conv.model_call({'messages': [dict(m_a), dict(m_b)]}) as c2:
+                for bad_tcs in ('bad', 123, {'name': 'x'}):
+                    with pytest.raises(ValueError, match='tool_calls'):
+                        c2.done({'ok': True}, tool_calls=bad_tcs)
+                pre_ch = c2.choice('ping', {'n': 1}, tool_call_id='pre_1')
+                c2.done({'ok': True}, tool_calls=[
+                    {'id': 'pre_1', 'name': 'ping', 'arguments': {'n': 1}},
+                    SimpleNamespace(id='post_2', name='ping', arguments={'n': 2}),
+                ])
+            assert len(c2.tool_calls) == 2
+            post_ch = c2.choice('ping', {'n': 2}, choice_index=0, tool_index=1)
+            assert post_ch.receipt.event_id == c2.tool_calls[1].receipt.event_id
+            assert pre_ch.receipt.event_id == c2.tool_calls[0].receipt.event_id
+            m_pre = pre_ch.refuse('no-1')
+            m_post = post_ch.refuse('no-2')
+
+            # Preserved control: non-structured string list leaves tool_calls empty.
+            with conv.model_call({'messages': [dict(m_pre), dict(m_post)]}) as c3:
+                c3.done({'tool_calls': ['alpha', 'beta']})
+            assert c3.tool_calls == ()
+
+            # Explicit tool_calls=[] overrides structured response.
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'override'}]}) as c4:
+                c4.done({'tool_calls': [{'name': 'ignored', 'arguments': {}}]}, tool_calls=[])
+            assert c4.tool_calls == ()
+    assert len([e for e in rows(match_path) if e['kind'] == 'model.tool_call']) == 4
+    assert assert_evidence(match_path)['data']['status'] == 'pass'
+
+    # 3. Manual done() + structured answer_mcp + choice.refuse('Blocked') in BOTH orders.
+    for order in ('mcp_then_refuse', 'refuse_then_mcp'):
+        combo_path = tmp_path / f'manual-combo-{order}.sqlite'
+        with AgentRecorder(combo_path, strict=True) as rec:
+            conv = rec.conversation('combo')
+            with conv.turn(order):
+                with conv.model_call({'messages': [{'role': 'user', 'content': 'two'}]}) as call:
+                    call.done({
+                        'choices': [{
+                            'index': 0,
+                            'message': {
+                                'role': 'assistant',
+                                'content': None,
+                                'tool_calls': [
+                                    {'id': 'tc_ok', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"q": "a"}'}},
+                                    {'id': 'tc_no', 'type': 'function', 'function': {'name': 'delete', 'arguments': '{"q": "b"}'}},
+                                ],
+                            },
+                            'finish_reason': 'tool_calls',
+                        }]
+                    })
+                ch_ok, ch_no = call.choice(call.tool_calls[0]), call.choice(call.tool_calls[1])
+                if order == 'mcp_then_refuse':
+                    with ch_ok.run(local=True) as att:
+                        att.call(lambda: 'found')
+                    m_ok = att.answer_mcp({'content': [{'type': 'text', 'text': 'found'}], 'structured_content': {'v': 'found'}})
+                    m_no = ch_no.refuse('Blocked')
+                    replies = [dict(m_ok), dict(m_no)]
+                else:
+                    m_no = ch_no.refuse('Blocked')
+                    with ch_ok.run(local=True) as att:
+                        att.call(lambda: 'found')
+                    m_ok = att.answer_mcp({'content': [{'type': 'text', 'text': 'found'}], 'structuredContent': {'v': 'found'}})
+                    replies = [dict(m_no), dict(m_ok)]
+                with conv.model_call({'messages': [{'role': 'user', 'content': 'two'}, *replies]}) as followup:
+                    followup.done({'content': 'done'})
+        assert len([e for e in rows(combo_path) if e['kind'] == 'model.tool_call']) == 2
+        assert assert_evidence(combo_path)['data']['status'] == 'pass'
+
+
+@pytest.mark.parametrize('capture', ['content', 'metadata'])
+def test_structured_local_tools_prepared_gate_tamper_and_refuse_composition(tmp_path, capture):
+    from dataclasses import dataclass
+    from evidattice import assert_evidence, inspect as ev_inspect
+    from evidattice._inspect_text import render
+
+    @dataclass
+    class Reading:
+        temp: int
+        tags: tuple[str, ...]
+
+    class ModelLike:
+        def __init__(self, city: str, score: float):
+            self.city = city
+            self.score = score
+
+        def model_dump(self, *, mode: str = 'python'):
+            assert mode == 'json'
+            return {'city': self.city, 'score': self.score}
+
+    async def produce_dataclass():
+        return Reading(temp=22, tags=('c', 'outdoor'))
+
+    # 1. Dict, list, primitive, Pydantic-like model_dump, and dataclass with prepared=True PASS + compose with refuse().
+    ok_path = tmp_path / f'structured-ok-{capture}.sqlite'
+    native_dict = {'temp': 22}
+    native_list = [1, 2, 3]
+    native_model = ModelLike('Paris', 9.5)
+    with AgentRecorder(ok_path, capture=capture, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('structured-local'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'all'}]}) as call:
+                call.done({'tool_calls': [
+                    {'id': 't_dict', 'name': 'get_dict', 'arguments': {}},
+                    {'id': 't_list', 'name': 'get_list', 'arguments': {}},
+                    {'id': 't_int', 'name': 'get_int', 'arguments': {}},
+                    {'id': 't_model', 'name': 'get_model', 'arguments': {}},
+                    {'id': 't_dc', 'name': 'get_dc', 'arguments': {}},
+                    {'id': 't_ref', 'name': 'delete', 'arguments': {}},
+                ]})
+            chs = [call.choice(tc) for tc in call.tool_calls]
+            replies = []
+
+            with chs[0].run(local=True) as a0:
+                out0 = a0.call(lambda: native_dict)
+            assert out0 is native_dict
+            replies.append(a0.answer({'role': 'tool', 'tool_call_id': 't_dict', 'content': json.dumps(out0)}, prepared=True))
+
+            with chs[1].run(local=True) as a1:
+                out1 = a1.call(lambda: native_list)
+            assert out1 is native_list
+            replies.append(a1.answer({'role': 'tool', 'tool_call_id': 't_list', 'content': json.dumps(out1)}, prepared=True))
+
+            with chs[2].run(local=True) as a2:
+                out2 = a2.call(lambda: 42)
+            assert out2 == 42
+            replies.append(a2.answer({'role': 'tool', 'tool_call_id': 't_int', 'content': str(out2)}, prepared=True))
+
+            with chs[3].run(local=True) as a3:
+                out3 = a3.call(lambda: native_model)
+            assert out3 is native_model
+            replies.append(a3.answer({'role': 'tool', 'tool_call_id': 't_model', 'content': 'Paris: 9.5'}, prepared=True))
+
+            with chs[4].run(local=True) as a4:
+                out4 = asyncio.run(a4.acall(produce_dataclass))
+            assert isinstance(out4, Reading) and out4 == Reading(temp=22, tags=('c', 'outdoor'))
+            replies.append(a4.answer({'role': 'tool', 'tool_call_id': 't_dc', 'content': '22C'}, prepared=True))
+
+            replies.append(chs[5].refuse('Blocked'))
+
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'all'}, *(dict(r) for r in replies)]}) as f:
+                f.done({'content': 'summary'})
+
+    gate_ok = assert_evidence(ok_path)
+    assert gate_ok['data']['status'] == 'pass'
+    witnesses = gate_ok['data']['answer_witnesses']
+    assert len(witnesses) == 6
+    for w in witnesses[:5]:
+        assert w['origin'] == 'local' and w['status'] == 'pass'
+        assert w['text_equal'] is None and w['comparison_reason'] == 'text_paths_unavailable'
+        assert w['preparation'] == 'matches'
+    assert witnesses[5]['origin'] == 'local' and witnesses[5]['text_equal'] is True
+    diag = ev_inspect.diagnose(ok_path)
+    assert diag['ok'] and len(diag['data']['preparations']) == 5
+    assert all(p['state'] == 'matches' and p['prepared_text_equal'] is True and p['raw_text_equal'] is None
+               for p in diag['data']['preparations'])
+
+    # 2. Post-bind tampering on prepared structured dict or refused message fails gate.
+    for tamper_target in ('prepared_dict', 'refuse_msg'):
+        tamper_path = tmp_path / f'tamper-{tamper_target}-{capture}.sqlite'
+        with AgentRecorder(tamper_path, capture=capture, strict=True) as rec:
+            conv = rec.conversation('chat')
+            with conv.turn('tamper'):
+                with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}]}) as call:
+                    call.done({'tool_calls': [
+                        {'id': 't_dict', 'name': 'lookup', 'arguments': {}},
+                        {'id': 't_ref', 'name': 'delete', 'arguments': {}},
+                    ]})
+                c_dict, c_ref = call.choice(call.tool_calls[0]), call.choice(call.tool_calls[1])
+                with c_dict.run(local=True) as att:
+                    val = att.call(lambda: {'temp': 22})
+                m_dict = dict(att.answer({'role': 'tool', 'tool_call_id': 't_dict', 'content': json.dumps(val)}, prepared=True))
+                m_ref = dict(c_ref.refuse('Blocked'))
+                if tamper_target == 'prepared_dict':
+                    m_dict['content'] = '{"temp": 999}'
+                else:
+                    m_ref['content'] = 'Allowed'
+                with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}, m_dict, m_ref]}) as f:
+                    f.done({'content': 'done'})
+        gate_bad = ev_inspect.gate(tamper_path)
+        assert gate_bad['ok'] and gate_bad['data']['status'] == 'fail'
+        comp = next(item for item in gate_bad['data']['items'] if item['id'] == 'answer_comparisons')
+        expected_reason = 'prepared_text_mismatch' if tamper_target == 'prepared_dict' else 'text_mismatch'
+        assert comp['witnesses'][0]['reason'] == expected_reason
+
+    # 3. Preserved controls: prepared=False structured dict stays UNKNOWN; comparisons=False stays UNKNOWN.
+    unprep_path = tmp_path / f'unprep-{capture}.sqlite'
+    with AgentRecorder(unprep_path, capture=capture, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('unprepared'):
+            ch = choice(conv)
+            with ch.run(local=True) as att:
+                att.call(lambda: {'k': 1})
+            m = att.answer({'role': 'tool', 'tool_call_id': 'tc_u', 'content': '{"k": 1}'})
+            replay(conv, [dict(m)])
+    unprep_gate = ev_inspect.gate(unprep_path)
+    assert unprep_gate['ok'] and unprep_gate['data']['status'] == 'unknown'
+    assert unprep_gate['data']['answer_witnesses'][0]['ids']['result_event_id'] is None
+    assert 'No MCP result to compare' in render(unprep_gate)
+
+    disabled_cmp_path = tmp_path / f'disabled-cmp-{capture}.sqlite'
+    with AgentRecorder(disabled_cmp_path, capture=capture, comparisons=False, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('disabled-comparisons'):
+            ch = choice(conv)
+            with ch.run(local=True) as att:
+                att.call(lambda: {'k': 1})
+            m = att.answer({'role': 'tool', 'tool_call_id': 'tc_dc', 'content': '{"k": 1}'}, prepared=True)
+            replay(conv, [dict(m)])
+    disabled_gate = ev_inspect.gate(disabled_cmp_path)
+    assert disabled_gate['ok'] and disabled_gate['data']['status'] == 'unknown'
+    comp_dis = next(item for item in disabled_gate['data']['items'] if item['id'] == 'answer_comparisons')
+    assert comp_dis['witnesses'][0]['reason'] == 'disabled'

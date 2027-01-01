@@ -1595,3 +1595,64 @@ def test_default_minimum_activity_epistemic_unknown_for_partial_coverage_and_unb
     assert res_dropped["ok"] and res_dropped["data"]["status"] == "fail", res_dropped
     assert "decision_accountability" in res_dropped["data"]["required_failures"]
     assert "minimum_activity" in res_dropped["data"]["required_failures"]
+
+
+def test_answer_origin_refuse_defer_terminal_and_prepared_non_text_local_gate(tmp_path):
+    # 1. answer_origin permits refuse/defer ONLY with non-null host.tool_result; execute stays unproven.
+    for action, with_terminal, expected_status in (
+        ("refuse", True, "pass"),
+        ("defer", True, "pass"),
+        ("refuse", False, "unknown"),
+        ("defer", False, "unknown"),
+        ("execute", True, "unknown"),
+    ):
+        path = tmp_path / f"origin-{action}-{with_terminal}.sqlite"
+        rec = Recorder(path, capture="content", coverage={"producers": {"model": "m", "host": "h", "mcp": None}, "model_complete": True})
+        with rec.turn("origin"):
+            r1 = observe(rec, "model.request", {"messages": []}, messages=[])
+            d1 = observe(rec, "model.tool_call", {"arguments": {}}, name="op", model_call_id=r1.model_call_id)
+            observe(rec, "model.response", {}, model_call_id=r1.model_call_id)
+            with rec.dispatch(action=action, name="op", arguments={}, decision_event_ids=[d1.event_id]):
+                term = observe(rec, "host.tool_result", "reply", sources=[], text_paths=[""]) if with_terminal else None
+            r2 = observe(rec, "model.request", {"messages": [{"role": "tool", "content": "reply"}]}, messages=[{"bindings": [
+                {"decision_event_id": d1.event_id, "result_event_id": term.event_id if term is not None else None,
+                 "pointer": "/content", "text_paths": [""]},
+            ]}])
+            observe(rec, "model.response", {}, model_call_id=r2.model_call_id)
+        assert rec.close().portable
+        res = inspect.gate(path)
+        assert res["ok"] and res["data"]["status"] == expected_status, (action, with_terminal, res)
+        if expected_status == "unknown":
+            assert item(res, "answer_comparisons")["witnesses"][0]["reason"] == "local_execution_unproven"
+
+    # 2. Low-level non-text host.tool_result + inserted_into preparation: matches PASS, differs FAIL, missing UNKNOWN.
+    for mode, expected_status, expected_reason in (
+        ("matches", "pass", None),
+        ("differs", "fail", "prepared_text_mismatch"),
+        ("missing_insertion", "unknown", "text_paths_unavailable"),
+    ):
+        path = tmp_path / f"prep-nontext-{mode}.sqlite"
+        rec = Recorder(path, capture="metadata", coverage={"producers": {"model": "m", "host": "h", "mcp": None}, "model_complete": True})
+        with rec.turn("prep-nontext"):
+            r1 = observe(rec, "model.request", {"messages": []}, messages=[])
+            d1 = observe(rec, "model.tool_call", {"arguments": {}}, name="lookup", model_call_id=r1.model_call_id)
+            observe(rec, "model.response", {}, model_call_id=r1.model_call_id)
+            with rec.dispatch(action="local", name="lookup", arguments={}, decision_event_ids=[d1.event_id]):
+                raw_res = observe(rec, "host.tool_result", {"k": 1}, sources=[])
+            submitted = '{"k": 99}' if mode == "differs" else '{"k": 1}'
+            prep = observe(rec, "host.tool_result", '{"k": 1}', sources=[{"event_id": raw_res.event_id}], text_paths=[""])
+            insertions = [] if mode == "missing_insertion" else [
+                {"source_event_id": prep.event_id, "target_pointer": "/messages/0/content", "content": submitted},
+            ]
+            r2 = observe(rec, "model.request", {"messages": [{"role": "tool", "content": submitted}]}, messages=[{"bindings": [
+                {"decision_event_id": d1.event_id, "result_event_id": raw_res.event_id,
+                 "pointer": "/content", "text_paths": [""]},
+            ]}], insertions=insertions)
+            observe(rec, "model.response", {}, model_call_id=r2.model_call_id)
+        assert rec.close().portable
+        res = inspect.gate(path)
+        assert res["ok"] and res["data"]["status"] == expected_status, (mode, res)
+        if expected_status == "pass":
+            assert res["data"]["answer_witnesses"][0]["preparation"] == "matches"
+        else:
+            assert item(res, "answer_comparisons")["witnesses"][0]["reason"] == expected_reason

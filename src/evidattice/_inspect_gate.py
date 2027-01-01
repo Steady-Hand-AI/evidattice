@@ -54,6 +54,18 @@ def _resolve_policy(run_coverage, expect, minimum, *, has_mcp_activity=True, has
     return resolved_expect, resolved_minimum
 
 
+def _has_refused_or_deferred_dispatch(ctx, decision_event_id):
+    return ctx.connection.execute(
+        """SELECT 1 FROM links l
+           JOIN observed_events d ON d.run_id=l.run_id AND d.event_id=l.target_event_id
+           WHERE l.run_id=? AND l.relation='dispatch_source' AND l.source_event_id=?
+             AND d.kind='host.dispatch' AND d.boundary='host'
+             AND d.state IN ('refuse', 'defer')
+           LIMIT 1""",
+        (ctx.run_id, decision_event_id),
+    ).fetchone() is not None
+
+
 def _attribution(ctx, operation):
     """Validate explicit identities, not name/argument similarity or an ID alone."""
     start = event_row(ctx, ctx.run_id, operation["start_event_id"], observed=True)
@@ -75,16 +87,7 @@ def _attribution(ctx, operation):
     if operation["link_basis"] == "propagated":
         if decision is None:
             return "unknown", "decision_unavailable"
-        refused = ctx.connection.execute(
-            """SELECT 1 FROM links l
-               JOIN observed_events d ON d.run_id=l.run_id AND d.event_id=l.target_event_id
-               WHERE l.run_id=? AND l.relation='dispatch_source' AND l.source_event_id=?
-                 AND d.kind='host.dispatch' AND d.boundary='host'
-                 AND d.state IN ('refuse', 'defer')
-               LIMIT 1""",
-            (ctx.run_id, decision["event_id"]),
-        ).fetchone()
-        if refused is not None:
+        if _has_refused_or_deferred_dispatch(ctx, decision["event_id"]):
             return "fail", "dispatch_execution_conflict"
         return "pass", None
     if operation["link_basis"] != "host_hook":
@@ -123,6 +126,8 @@ def _attribution(ctx, operation):
         expected_model = next(iter(source_models.values())) if len(source_models) == 1 else None
         if operation["model_call_id"] != expected_model:
             return "fail", "dispatch_model_conflict"
+    if any(_has_refused_or_deferred_dispatch(ctx, source_id) for source_id in source_models):
+        return "fail", "dispatch_execution_conflict"
     # An authoritative, complete dispatch explicitly declaring no decision
     # sources is a host-initiated operation, rather than a fabricated choice.
     return "pass", None
@@ -135,12 +140,23 @@ def _comparison(ctx, answer):
         return "unknown", "result_unavailable"
     if answer["text_equal"] is True:
         return "pass", None
-    if answer["text_equal"] is None:
+    if answer["text_equal"] is None and answer["comparison_reason"] != "text_paths_unavailable":
         return "unknown", answer["comparison_reason"]
     insertions = ctx.connection.execute("""SELECT * FROM links WHERE run_id=?
         AND relation='inserted_into' AND target_event_id=? AND target_pointer=? ORDER BY link_id LIMIT 2""",
         (ctx.run_id, answer["request_event_id"], answer["target_pointer"])).fetchall()
     if not insertions:
+        if answer["text_equal"] is None:
+            request = event_row(ctx, ctx.run_id, answer["request_event_id"], observed=True)
+            diags = json_object(request["details_json"]).get("insertion_diagnostics") if request is not None else None
+            if type(diags) is list and any(
+                type(entry) is dict
+                and entry.get("pointer") == answer["target_pointer"]
+                and entry.get("reason") == "insertion_destination_mismatch"
+                for entry in diags
+            ):
+                return "fail", "prepared_text_mismatch"
+            return "unknown", answer["comparison_reason"]
         return "fail", "text_mismatch"
     if len(insertions) != 1:
         return "unknown", "preparation_ambiguous"
@@ -300,7 +316,7 @@ def _gate(ctx, expect, minimum, answers):
             answer_witnesses.append({"ids": ids, "origin": answer["origin"],
                 "origin_reason": answer["origin_reason"], "status": state, "reason": reason,
                 "text_equal": answer["text_equal"], "comparison_reason": answer["comparison_reason"],
-                "preparation": "matches" if state == "pass" and answer["text_equal"] is False else "unknown"})
+                "preparation": "matches" if state == "pass" and answer["text_equal"] is not True else "unknown"})
     if answers == "mcp":
         scoped = _item("mcp_answer_scope", "answer_occurrence")
         items.append(scoped)

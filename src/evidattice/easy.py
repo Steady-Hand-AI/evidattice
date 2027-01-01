@@ -6,6 +6,7 @@ this module starts no writer and imports no optional SDK.
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
+import dataclasses
 from dataclasses import dataclass
 import functools
 import inspect
@@ -130,6 +131,138 @@ def _extract_tool_call(tool_call):
     return tc_id, fn_name, raw_args, False
 
 
+def _usable_ref(value):
+    if type(value) is not str or not value:
+        return None
+    try:
+        return value if len(value.encode("utf-8")) <= 256 else None
+    except UnicodeError:
+        return None
+
+
+def _json_equal(left, right):
+    try:
+        return (
+            json.dumps(copy_json(left), sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            == json.dumps(copy_json(right), sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        )
+    except (TypeError, ValueError, RecursionError):
+        return type(left) is type(right) and left == right
+
+
+def _extract_raw_args_text(tool_call, fn_args, args_need_backfill):
+    if type(tool_call) is dict:
+        fn = tool_call.get("function")
+        if type(fn) is dict:
+            raw_args = fn.get("arguments")
+        elif fn is not None:
+            raw_args = getattr(fn, "arguments", None)
+        else:
+            raw_args = tool_call.get("arguments_raw", MISSING)
+            if raw_args is MISSING:
+                raw_args = tool_call.get("arguments", MISSING)
+    else:
+        fn = getattr(tool_call, "function", None)
+        if type(fn) is dict:
+            raw_args = fn.get("arguments")
+        elif fn is not None:
+            raw_args = getattr(fn, "arguments", None)
+        else:
+            raw_args = getattr(tool_call, "arguments_raw", MISSING)
+            if raw_args is MISSING:
+                raw_args = getattr(tool_call, "arguments", MISSING)
+    if type(raw_args) is str:
+        return raw_args
+    if not args_need_backfill and fn_args is not None:
+        try:
+            return json.dumps(copy_json(fn_args), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return None
+    return None
+
+
+def _extract_manual_tool_calls(response, tool_calls):
+    candidates = []
+    if tool_calls is not None:
+        if type(tool_calls) not in (list, tuple):
+            raise ValueError("tool_calls must be a list, tuple, or None")
+        candidates = [(0, idx, item) for idx, item in enumerate(tool_calls)]
+    elif response is not None and not isinstance(response, (str, bytes)):
+        choices = response.get("choices") if type(response) is dict else getattr(response, "choices", None)
+        if type(choices) in (list, tuple):
+            for pos, item in enumerate(choices):
+                if item is None or isinstance(item, (str, bytes)):
+                    continue
+                raw_idx = item.get("index") if type(item) is dict else getattr(item, "index", None)
+                c_idx = raw_idx if type(raw_idx) is int and raw_idx >= 0 else pos
+                msg = item.get("message") if type(item) is dict else getattr(item, "message", None)
+                if msg is None or isinstance(msg, (str, bytes)):
+                    continue
+                msg_tcs = msg.get("tool_calls") if type(msg) is dict else getattr(msg, "tool_calls", None)
+                if type(msg_tcs) in (list, tuple) and msg_tcs:
+                    for t_idx, tc in enumerate(msg_tcs):
+                        candidates.append((c_idx, t_idx, tc))
+        if not candidates:
+            top_tcs = response.get("tool_calls") if type(response) is dict else getattr(response, "tool_calls", None)
+            if type(top_tcs) in (list, tuple) and top_tcs:
+                candidates = [(0, idx, item) for idx, item in enumerate(top_tcs)]
+    if not candidates:
+        return []
+    extracted = []
+    for c_idx, t_idx, item in candidates:
+        if item is None or isinstance(item, (str, bytes)):
+            return []
+        tc_id, fn_name, fn_args, args_need_backfill = _extract_tool_call(item)
+        if type(fn_name) is not str or not fn_name:
+            return []
+        provider_ref = _usable_ref(tc_id)
+        args_raw = _extract_raw_args_text(item, fn_args, args_need_backfill)
+        decision_args = None if (args_need_backfill and type(args_raw) is str) else fn_args
+        extracted.append((c_idx, t_idx, provider_ref, fn_name, fn_args, decision_args, args_raw))
+    return extracted
+
+
+def _normalize_local_payload(value):
+    """Normalize Pydantic-style models and dataclasses for local tool_result capture."""
+    try:
+        return copy_json(value)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    seen = set()
+
+    def convert(item):
+        kind = type(item)
+        if item is None or kind in (bool, int, float, str):
+            return item
+        obj_id = id(item)
+        if obj_id in seen:
+            raise ValueError("cyclic value")
+        seen.add(obj_id)
+        try:
+            if not isinstance(item, type):
+                model_dump = getattr(item, "model_dump", None)
+                if callable(model_dump):
+                    try:
+                        dumped = model_dump(mode="json")
+                    except TypeError:
+                        dumped = model_dump()
+                    return convert(dumped)
+                if dataclasses.is_dataclass(item):
+                    return convert(dataclasses.asdict(item))
+            if kind is dict:
+                return {k: convert(v) for k, v in item.items()}
+            if kind in (list, tuple):
+                return [convert(v) for v in item]
+            return item
+        finally:
+            seen.remove(obj_id)
+
+    try:
+        return copy_json(convert(value))
+    except Exception:
+        return value
+
+
 def _decision_arguments(decision):
     if decision.arguments is not None:
         return copy_json(decision.arguments)
@@ -145,26 +278,16 @@ def _format_mcp_answer(result, *, tool_call_id=None, transform=None):
     """Format a complete nonempty text-only MCP result as an OpenAI tool message."""
     if tool_call_id is not None and (type(tool_call_id) is not str or not tool_call_id):
         raise ValueError("tool_call_id must be a nonempty string or None")
-    error_message = (
-        "answer_mcp requires a complete nonempty text-only MCP result without structured content"
-    )
+    error_message = "answer_mcp requires a complete nonempty text-only MCP result"
     if result is None:
         raise ValueError(error_message)
     if type(result) is dict:
         result_type = result.get("result_type", result.get("resultType", MISSING))
-        structured = result.get("structured_content")
-        if structured is None:
-            structured = result.get("structuredContent")
         content_blocks = result.get("content")
     else:
         result_type = getattr(result, "result_type", MISSING)
-        structured = getattr(result, "structured_content", None)
-        if structured is None:
-            structured = getattr(result, "structuredContent", None)
         content_blocks = getattr(result, "content", None)
     if result_type is not MISSING and result_type != "complete":
-        raise ValueError(error_message)
-    if structured is not None:
         raise ValueError(error_message)
     if type(content_blocks) not in (list, tuple) or not content_blocks:
         raise ValueError(error_message)
@@ -829,7 +952,7 @@ class Conversation:
                 reason = reason or entry.reason
                 if reason is None:
                     annotation["bindings"] = [{"decision_event_id": entry.decision.event_id,
-                        "result_event_id": entry.result.event_id if entry.comparable else None, "pointer": "/content",
+                        "result_event_id": entry.result.event_id if (entry.comparable or entry.prepared is not None) else None, "pointer": "/content",
                         "text_paths": _text_paths(message.get("content")) if type(message) is dict else None}]
                 if entry.prepared is not None:
                     insertions.append({"source_event_id": entry.prepared.event_id,
@@ -900,11 +1023,16 @@ class _Model:
         self._streaming = False
         self._turn = None
         self.annotations, self.insertions = None, []
+        self._manual_decisions = []
+        self._pre_done_choices = []
+        self._claimed_manual = set()
 
     @property
     def tool_calls(self):
-        """Return observed native tool calls assembled for this model call."""
-        return () if self.evidence is None else self.evidence.decisions
+        """Return observed native or manual tool calls assembled for this model call."""
+        if self.evidence is not None:
+            return self.evidence.decisions
+        return tuple(self._manual_decisions)
 
     def __enter__(self):
         self._entered = True
@@ -941,11 +1069,90 @@ class _Model:
         self.conv.owner._observe("model.response", self.scope, payload, state=state,
                                  model_call_id=self.request.model_call_id if _accepted(self.request) else None)
 
-    def done(self, response):
-        """Record the manual JSON response and return the same response."""
+    def _record_manual_decisions(self, response, tool_calls):
+        extracted = _extract_manual_tool_calls(response, tool_calls)
+        if not extracted:
+            return
+        from .integrations._model_capture import ModelDecision
+
+        used_pre = set()
+        model_call_id = self.request.model_call_id if _accepted(self.request) else None
+        for c_idx, t_idx, provider_ref, fn_name, fn_args, decision_args, args_raw in extracted:
+            reused_idx = None
+            if provider_ref is not None:
+                for pre_idx, (_, pre_name, pre_args, pre_ref) in enumerate(self._pre_done_choices):
+                    if pre_idx not in used_pre and pre_ref == provider_ref:
+                        reused_idx = pre_idx
+                        break
+            if reused_idx is None:
+                for pre_idx, (_, pre_name, pre_args, pre_ref) in enumerate(self._pre_done_choices):
+                    if (pre_idx not in used_pre and pre_name == fn_name
+                            and _json_equal(pre_args, fn_args)
+                            and (pre_ref is None or provider_ref is None or pre_ref == provider_ref)):
+                        reused_idx = pre_idx
+                        break
+            if reused_idx is not None:
+                used_pre.add(reused_idx)
+                receipt = self._pre_done_choices[reused_idx][0]
+                self._claimed_manual.add(len(self._manual_decisions))
+            else:
+                facts = {"name": fn_name, "model_call_id": model_call_id}
+                if provider_ref is not None:
+                    facts["provider_ref"] = provider_ref
+                receipt = self.conv.owner._observe(
+                    "model.tool_call", self.scope, {"arguments": fn_args}, **facts,
+                )
+            self._manual_decisions.append(ModelDecision(
+                c_idx, t_idx, provider_ref, receipt,
+                name=fn_name, arguments_raw=args_raw, arguments=decision_args,
+            ))
+
+    def _match_manual_choice(self, candidate, fn_name, fn_args, *, choice_index=None, tool_index=None,
+                             provider_ref=None):
+        if not self._manual_decisions:
+            return None
+        for idx, item in enumerate(self._manual_decisions):
+            if candidate is item:
+                self._claimed_manual.add(idx)
+                return item
+        if choice_index is not None or tool_index is not None:
+            if all(type(index) is int and index >= 0 for index in (choice_index, tool_index)):
+                matches = [
+                    (idx, item) for idx, item in enumerate(self._manual_decisions)
+                    if item.choice_index == choice_index and item.tool_index == tool_index
+                ]
+                if len(matches) == 1:
+                    idx, item = matches[0]
+                    self._claimed_manual.add(idx)
+                    return item
+            return None
+        if provider_ref is not None:
+            matches = [
+                (idx, item) for idx, item in enumerate(self._manual_decisions)
+                if item.provider_ref == provider_ref
+            ]
+            if len(matches) == 1:
+                idx, item = matches[0]
+                self._claimed_manual.add(idx)
+                return item
+        for idx, item in enumerate(self._manual_decisions):
+            if idx in self._claimed_manual:
+                continue
+            if (item.name == fn_name
+                    and _json_equal(_decision_arguments(item), fn_args)
+                    and (item.provider_ref is None or provider_ref is None or item.provider_ref == provider_ref)):
+                self._claimed_manual.add(idx)
+                return item
+        return None
+
+    def done(self, response, *, tool_calls=None):
+        """Record the manual JSON response (and any structured tool calls) and return the same response."""
+        if tool_calls is not None and type(tool_calls) not in (list, tuple):
+            raise ValueError("tool_calls must be a list, tuple, or None")
         if self._done or not self._entered or self.native is not None:
             self.conv.owner._note("model_completion_invalid", "Call done once inside a manual model_call context.", misuse=True)
             return response
+        self._record_manual_decisions(response, tool_calls)
         self._terminal(response, "complete")
         return response
 
@@ -1195,7 +1402,23 @@ class _Model:
                         if args_need_backfill and matched.arguments_raw is not None:
                             fn_args = _decision_arguments(matched)
             else:
-                if type(fn_name) is not str or not fn_name:
+                matched = self._match_manual_choice(
+                    name, fn_name, fn_args,
+                    choice_index=choice_index, tool_index=tool_index, provider_ref=provider_ref,
+                )
+                if matched is not None:
+                    receipt = matched.receipt
+                    if matched.provider_ref is not None:
+                        provider_ref = matched.provider_ref
+                    if matched is name:
+                        fn_name = matched.name
+                        fn_args = _decision_arguments(matched)
+                    else:
+                        if not (type(fn_name) is str and fn_name) and matched.name is not None:
+                            fn_name = matched.name
+                        if args_need_backfill and matched.arguments_raw is not None:
+                            fn_args = _decision_arguments(matched)
+                elif type(fn_name) is not str or not fn_name:
                     self.conv.owner._note(
                         "choice_unavailable",
                         "Supply a tool call with a valid function name, or pass name and arguments.",
@@ -1214,6 +1437,8 @@ class _Model:
                     receipt = self.conv.owner._observe(
                         "model.tool_call", self.scope, payload, **facts,
                     )
+                    if not self._done:
+                        self._pre_done_choices.append((receipt, fn_name, fn_args, provider_ref))
             return _Choice(self.conv, fn_name, fn_args, receipt, self.scope,
                            turn=self._turn, provider_ref=provider_ref)
         if self.native is not None:
@@ -1231,16 +1456,27 @@ class _Model:
                 if matched.provider_ref is not None:
                     provider_ref = matched.provider_ref
         else:
-            payload = {"arguments": arguments}
-            if raw is not None:
-                payload["raw"] = raw
-            facts = {
-                "name": name,
-                "model_call_id": self.request.model_call_id if _accepted(self.request) else None,
-            }
-            if provider_ref is not None:
-                facts["provider_ref"] = provider_ref
-            receipt = self.conv.owner._observe("model.tool_call", self.scope, payload, **facts)
+            matched = self._match_manual_choice(
+                None, name, arguments,
+                choice_index=choice_index, tool_index=tool_index, provider_ref=provider_ref,
+            )
+            if matched is not None:
+                receipt = matched.receipt
+                if matched.provider_ref is not None:
+                    provider_ref = matched.provider_ref
+            else:
+                payload = {"arguments": arguments}
+                if raw is not None:
+                    payload["raw"] = raw
+                facts = {
+                    "name": name,
+                    "model_call_id": self.request.model_call_id if _accepted(self.request) else None,
+                }
+                if provider_ref is not None:
+                    facts["provider_ref"] = provider_ref
+                receipt = self.conv.owner._observe("model.tool_call", self.scope, payload, **facts)
+                if not self._done:
+                    self._pre_done_choices.append((receipt, name, arguments, provider_ref))
         return _Choice(self.conv, name, arguments, receipt, self.scope,
                        turn=self._turn, provider_ref=provider_ref)
 
@@ -1253,6 +1489,9 @@ class _Choice:
         self.turn = _TURN.get() if turn is MISSING else turn
         self._provider_ref = provider_ref
         self._count, self._only = 0, None
+        self._disp_count = 0
+        self._disp_receipt = None
+        self._disp_scope = None
 
     def run(self, *, local=False):
         """Return an invocation context. Set ``local=True`` for local tools."""
@@ -1260,14 +1499,19 @@ class _Choice:
 
     def _disposition(self, action):
         conv, rec = self.conv, self.conv.owner._recorder
+        self._disp_count = min(2, self._disp_count + 1)
         current = _TURN.get() is self.turn and self.turn is not None and not self.turn.closed
         if not current:
+            self._disp_receipt = None
+            self._disp_scope = None
             conv.owner._note(
                 "attempt_context_unavailable",
                 "Refuse or defer the choice in its originating live turn; late work remains unattributed.",
             )
             return None
         if not conv._valid() or rec is None or self.scope is None:
+            self._disp_receipt = None
+            self._disp_scope = None
             return None
         with rec.dispatch(
             action=action,
@@ -1277,6 +1521,7 @@ class _Choice:
             complete=True,
         ) as entered:
             receipt = entered.receipt
+            disp_scope = entered.scope
         if not _accepted(receipt):
             misuse = receipt.reason in ("invalid_input", "unavailable_boundary") or (
                 receipt.reason == "invalid_scope" and not self.scope._disabled)
@@ -1285,24 +1530,72 @@ class _Choice:
                 "Inspect recorder health and integration diagnostics; a rejected observation cannot identify a selected result.",
                 misuse=misuse,
             )
+        if self._disp_count == 1:
+            self._disp_receipt = receipt
+            self._disp_scope = disp_scope
+        else:
+            self._disp_receipt = None
+            self._disp_scope = None
         return receipt
 
-    def refuse(self):
-        """Record an explicit refusal for this tool choice within its originating live turn."""
-        return self._disposition("refuse")
+    def _bind_disposition_answer(self, message, *, prepared=False, key=MISSING):
+        if not self.conv._valid() or self.conv.owner._recorder is None:
+            return message
+        if self._disp_count != 1 or self._count != 0:
+            unknown = _Attempt(self, False)
+            return self.conv._bind(unknown, message, prepared, key)
+        attempt = _Attempt(self, True)
+        attempt.scope = self._disp_scope
+        attempt._count = 1
+        if _accepted(self._disp_receipt) and self._disp_scope is not None:
+            if type(message) is dict and "content" in message:
+                content = message["content"]
+                paths = _text_paths(content)
+                facts = {"sources": []}
+                if paths is not None:
+                    facts["text_paths"] = paths
+                receipt = self.conv.owner._observe("host.tool_result", self._disp_scope, content, **facts)
+                attempt._comparable = paths is not None
+                attempt._single = receipt
+        return self.conv._bind(attempt, message, prepared, key)
 
-    def defer(self):
-        """Record an explicit deferral for this tool choice within its originating live turn."""
-        return self._disposition("defer")
+    def _disposition_with_message(self, action, message, *, tool_call_id=None, prepared=False, key=MISSING):
+        if tool_call_id is not None and (type(tool_call_id) is not str or not tool_call_id):
+            raise ValueError("tool_call_id must be a nonempty string or None")
+        if message is MISSING:
+            return self._disposition(action)
+        if type(message) is str:
+            resolved_id = self._provider_ref if tool_call_id is None else tool_call_id
+            formatted = {"role": "tool"}
+            if type(resolved_id) is str and resolved_id:
+                formatted["tool_call_id"] = resolved_id
+            formatted["content"] = message
+            message = formatted
+        self._disposition(action)
+        return self._bind_disposition_answer(message, prepared=prepared, key=key)
+
+    def refuse(self, message=MISSING, *, tool_call_id=None, prepared=False, key=MISSING):
+        """Record an explicit refusal, optionally formatting and binding a tool reply message."""
+        return self._disposition_with_message(
+            "refuse", message, tool_call_id=tool_call_id, prepared=prepared, key=key,
+        )
+
+    def defer(self, message=MISSING, *, tool_call_id=None, prepared=False, key=MISSING):
+        """Record an explicit deferral, optionally formatting and binding a tool reply message."""
+        return self._disposition_with_message(
+            "defer", message, tool_call_id=tool_call_id, prepared=prepared, key=key,
+        )
 
     def _invoked(self, attempt):
         self._count = min(2, self._count + 1)
         self._only = attempt if self._count == 1 else None
 
     def answer(self, message, *, prepared=False, key=MISSING):
-        """Bind the message to the one unambiguous invocation and return it unchanged."""
-        if self._count == 1 and self._only is not None:
+        """Bind the message to the one unambiguous invocation or refusal/deferral and return it unchanged."""
+        if self._count == 1 and self._disp_count == 0 and self._only is not None:
             return self._only.answer(message, prepared=prepared, key=key)
+        if self._disp_count == 1 and self._count == 0:
+            return self._bind_disposition_answer(message, prepared=prepared, key=key)
         unknown = _Attempt(self, False)
         return self.conv._bind(unknown, message, prepared, key)
 
@@ -1377,10 +1670,11 @@ class _Attempt:
 
     def _local_result(self, result):
         paths = _text_paths(result)
+        payload = result if paths is not None else _normalize_local_payload(result)
         facts = {"sources": []}
         if paths is not None:
             facts["text_paths"] = paths
-        receipt = self.choice.conv.owner._observe("host.tool_result", self.scope, result, **facts)
+        receipt = self.choice.conv.owner._observe("host.tool_result", self.scope, payload, **facts)
         if self._count == 1:
             self._comparable = paths is not None
         self._finished(receipt)

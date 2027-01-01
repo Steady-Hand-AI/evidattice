@@ -109,7 +109,7 @@ def test_unsupported_native_result_stops_before_followup(tmp_path, example, run_
         "mixed": None,
         "empty": mcp_types.CallToolResult(content=[]),
         "structured": mcp_types.CallToolResult(
-            content=[mcp_types.TextContent(type="text", text="42")], structured_content={"value": 42}
+            content=[], structured_content={"value": 42}
         ),
     }[shape]
     peers = example["ExamplePeers"]("unsupported", result=alternative)
@@ -118,6 +118,18 @@ def test_unsupported_native_result_stops_before_followup(tmp_path, example, run_
     assert observed_requests(peers) == [FIRST_REQUEST]
     assert peers.tool_calls == [{"name": "answer", "arguments": {}}]
     assert captured_run(path) == ([FIRST_REQUEST], ("answer", "ok"))
+
+
+def test_structured_result_with_nonempty_text_passes_example_and_gate(tmp_path, example, run_sdk_async):
+    path = tmp_path / "structured-text.sqlite"
+    result = mcp_types.CallToolResult(
+        content=[mcp_types.TextContent(type="text", text="42")],
+        structured_content={"value": 42},
+    )
+    peers = example["ExamplePeers"]("single", result=result)
+    summary = run_sdk_async(example["run_example"](path, case="single", peers=peers))
+    assert summary["answer"] == "Tool response received."
+    assert assert_evidence(path)["data"]["status"] == "pass"
 
 
 def test_transform_propagates_original_exception(tmp_path, example, run_sdk_async):
