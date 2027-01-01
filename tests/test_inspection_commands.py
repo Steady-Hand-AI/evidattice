@@ -192,6 +192,14 @@ def test_directory_and_readers_inspect_behavior_recording_directly(tmp_path):
         assert json.loads(json_out.stdout)["ok"] is True
         if cmd == "runs":
             assert "Run null" not in text_out.stdout and runs_data["data"]["items"][0]["run_id"] in text_out.stdout
+        elif cmd == "turns":
+            assert 'outcome="returned"' in text_out.stdout
+            assert 'dataset_item="fixture-scenario"' in text_out.stdout
+        elif cmd == "explain":
+            assert 'outcome="returned"' in text_out.stdout
+            assert 'dataset_item="fixture-scenario"' in text_out.stdout
+            assert "Host event " in text_out.stdout
+            assert "Use --model-call ID for call detail" not in text_out.stdout
         elif cmd == "check":
             assert "CHECK STATUS: PASS" in text_out.stdout
         elif cmd == "gate":
@@ -223,12 +231,26 @@ def test_proxy_text_lists_bounded_operations_without_turns_or_selector_reinterpr
     assert len(text.stdout.encode()) <= 1024 and str(path.resolve()) in text.stdout
     ordinary = _installed(tmp_path, "turns", path)
     assert json.loads(ordinary.stdout) == inspect.find_turns(path, run)
-    for selector in (["--last"], ["--host-outcome", "returned"], ["--cursor", "invalid"]):
+    ordinary_last = _installed(tmp_path, "turns", path, "--last")
+    assert json.loads(ordinary_last.stdout)["data"]["items"] == []
+    latest = _installed(tmp_path, "turns", path, "--text", "--last")
+    assert latest.returncode == 0, latest
+    assert "MCP-only" in latest.stdout and "CUTOFF" not in latest.stdout
+    assert "Operation " in latest.stdout
+    assert starts[1].operation_id in latest.stdout and starts[0].operation_id not in latest.stdout
+    for selector in (["--host-outcome", "returned"], ["--last", "--host-outcome", "returned"], ["--cursor", "invalid"]):
         filtered = _installed(tmp_path, "turns", path, "--text", *selector)
         assert "Operation " not in filtered.stdout
     doctor = _installed(tmp_path, "doctor", path)
     assert doctor.returncode == 0 and "MCP-only" in doctor.stdout
     assert all(item.event_id in doctor.stdout for item in starts)
+    assert '"name": "another"' in doctor.stdout and '"status": "ok"' in doctor.stdout
+    diag = inspect.diagnose(path, run)
+    unattr = [item for item in diag["data"]["diagnostics"] if item["code"] == "unattributed_operation"]
+    assert [(item["location"]["operation_id"], item["location"]["name"], item["location"]["status"]) for item in unattr] == [
+        (starts[0].operation_id, "synthetic\x1b[31m\u009b", "ok"),
+        (starts[1].operation_id, "another", "ok"),
+    ]
 
 
 def test_installed_demo_uses_fresh_paths_and_real_gate_exits(tmp_path):

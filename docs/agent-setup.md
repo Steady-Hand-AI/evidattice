@@ -160,7 +160,7 @@ assert result["data"]["expectations"]["min_activity"] == {"model_responses": 1}
 
 ### Recipe 2: Streaming `call.tool_calls`, `call.choice(tc)`, and `attempt.answer_mcp`
 
-Requires `evidattice[openai-chat,mcp]==0.6.0`. Uses `async with await call.create() as stream:`, guards empty `call.tool_calls` for direct streamed Q&A turns, appends the OpenAI assistant `tool_calls` message before tool answers, uses assembled streaming `ModelDecision` entries from `call.tool_calls` (`.name`, `.arguments`, `.arguments_raw`, `.id`), 1-argument `call.choice(tc)`, and zero-SDK `attempt.answer_mcp(res)` (pass `transform=lambda parts: ...` to declare a validated text preparation).
+Requires `evidattice[openai-chat,mcp]==0.6.0`. Uses `async with await call.create() as stream:`, guards empty `call.tool_calls` for direct streamed Q&A turns, appends the OpenAI assistant `tool_calls` message before tool answers, uses assembled streaming `ModelDecision` entries from `call.tool_calls` (`.name`, `.arguments`, `.arguments_raw`, `.id`), 1-argument `call.choice(tc)`, and zero-SDK `attempt.answer_mcp(res)` (which accepts complete nonempty text-only MCP results even when MCP 2.x `structured_content` / `structuredContent` is also populated; pass `transform=lambda parts: ...` to declare a validated text preparation).
 
 ```python
 from evidattice import AgentRecorder, assert_evidence
@@ -220,7 +220,7 @@ async def run_streaming_turn(client, native_mcp, messages, tool_definitions):
 
 ### Recipe 3: Local tools with `attempt.call` and prepared transforms
 
-Runs with no SDKs. `attempt.call(...)` captures a text-comparable local result; `prepared=True` declares an intentional formatting transform (just as `transform=` does in `attempt.answer_mcp`), and shallow copies (`[dict(m) for m in messages]`) auto-correlate via `tool_call_id`.
+Runs with no SDKs. `attempt.call(...)` captures a text-comparable local result; `prepared=True` declares an intentional formatting transform (just as `transform=` does in `attempt.answer_mcp`), and also lets `gate` verify serialized text replies for non-text structured local tool results (such as dicts or lists, whereas un-prepared non-text results stay `UNKNOWN`). Shallow copies (`[dict(m) for m in messages]`) auto-correlate via `tool_call_id`.
 
 ```python
 from evidattice import AgentRecorder, assert_evidence
@@ -305,6 +305,8 @@ result = assert_evidence(rec)
 assert result["data"]["status"] == "pass"
 ```
 
+When an OpenAI-style provider requires a tool reply message for a refused or deferred decision before the next model request, pass the reply string or tool-message dict directly — for example `messages.append(choice.refuse("Policy blocked"))` (or `choice.defer("Deferred")`) — to record the linked `host.dispatch` plus `host.tool_result` and bind the reply in one call.
+
 ### Recipe 5: Automated root-cause triage (CLI JSON and MCP)
 
 Follow this exact sequence whenever `gate` returns `FAIL` (exit `2`) or `UNKNOWN` (exit `4`). Avoid blindly passing `--last` on multi-turn recordings so earlier failing turns are never missed:
@@ -323,7 +325,7 @@ evidattice explain "$FILE" --turn "$TURN_ID" --model-call "$CALL_ID" --json
 evidattice payload "$FILE" "$ARTIFACT_ID"
 ```
 
-Over MCP (`evidattice mcp "$FILE"`), the exact 1-to-1 tool sequence is `gate` -> `summarize_problems` -> `find_turns` -> `explain_turn` -> `trace_back` -> `read_payload` (with `--allow-content`). See [Inspection](inspection.md#investigate-a-demo-recording) and [MCP inspection](mcp-inspection.md#investigate-over-mcp).
+Over MCP (`evidattice mcp "$FILE"`), the exact 1-to-1 tool sequence is `gate` -> `summarize_problems` -> `find_turns` -> `explain_turn` -> `trace_back` -> `read_payload` (with `--allow-content`). For `BehaviorRecorder` and `pytest` recordings, `explain` (and MCP `explain_turn`) returns metadata-only `data.host_events` (`host.operation`, `host.measurement`, `host.check` without reading artifact bodies) and `turns --text` / `explain --text` print `outcome=` and `dataset_item=`. For MCP-only proxy recordings, `evidattice turns "$FILE" --last --text` shows the single latest recorded MCP operation. See [Inspection](inspection.md#investigate-a-demo-recording) and [MCP inspection](mcp-inspection.md#investigate-over-mcp).
 
 ### Recipe 6: Pure-Python behavior recording (Lane 3)
 
@@ -392,7 +394,7 @@ Use this table to map non-zero exit codes and diagnostic reasons directly to the
 Before marking an integration or investigation complete, confirm:
 
 - [ ] **Clean portable close:** `closed.writer_stopped` and `closed.portable` are `True`, `close_state == "clean"` in `runs` / `gate`, and no lingering `-wal` or `-shm` sidecars remain next to the closed file.
-- [ ] **Run-bound gate passes:** `assert_evidence(rec)` passes cleanly (first parameter is `path`, accepting a recorder instance, file path, or directory; raises `EvidenceReadError("recording_disabled")` if disabled/unstarted and `ValueError` if an explicit `run=` conflicts with `rec.run_id`).
+- [ ] **Run-bound gate passes:** `assert_evidence(rec)` passes cleanly (first parameter is `path`, accepting a recorder instance, file path, or directory; accepts both `run=` and `run_id=` keyword aliases, raising `EvidenceReadError("recording_disabled")` if disabled/unstarted and `ValueError` if an explicit `run=` / `run_id=` conflicts with `rec.run_id` or with each other).
 - [ ] **Exit codes respected:** `0` = PASS, `2` = FAIL, `4` = UNKNOWN (never soft-passed; open WAL runs with unmet activity report `run_open` / `close="open"` and exit `4`), `1` = invalid request, `3` = unreadable recording or incompatible schema.
 - [ ] **Independent app assertions preserved:** Business-logic assertions stay separate from `assert_evidence(rec)`.
 - [ ] **Privacy policy matches environment:** Default `capture="content"` is appropriate for the target environment, or `capture="metadata"` / `retention_policy` is configured to omit or redact sensitive bodies.

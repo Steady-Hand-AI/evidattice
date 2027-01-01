@@ -16,12 +16,12 @@ with AgentRecorder("recordings/", strict=True) as rec:
 result = assert_evidence(rec)
 ```
 
-Signature: `assert_evidence(path="evidattice.sqlite", *, run=None, expect=None, min_activity=None, allow_local_tools=False)`.
+Signature: `assert_evidence(path="evidattice.sqlite", *, run=None, run_id=None, expect=None, min_activity=None, allow_local_tools=False)`.
 
 - **First parameter `path`:** Accepts a recorder instance (`Recorder`, `AgentRecorder`, or `BehaviorRecorder`), a `.sqlite` file path, or a directory (selecting the newest `.sqlite` file).
-- **Run-bound recorders:** Passing a recorder binds strictly to `(rec.path, rec.run_id)` using post-close `rec.run_id`, preventing false passes against older runs in append-mode recordings. Passing a disabled or unstarted recorder raises `EvidenceReadError` with `reason == "recording_disabled"`. Passing an explicit `run=` that conflicts with `rec.run_id` raises `ValueError`.
+- **Run-bound recorders and `run=` / `run_id=`:** Passing a recorder binds strictly to `(rec.path, rec.run_id)` using post-close `rec.run_id`, preventing false passes against older runs in append-mode recordings. Passing a disabled or unstarted recorder raises `EvidenceReadError` with `reason == "recording_disabled"`. Both `run=` and `run_id=` are accepted as keyword aliases (matching `evidattice.inspect.*`); passing conflicting `run=` and `run_id=` values, or an explicit `run=` / `run_id=` that conflicts with `rec.run_id`, raises `ValueError`.
 - **Verdicts and errors:** PASS returns the `inspect.gate` dict; FAIL or UNKNOWN raises `AssertionError` with the formatted gate report; read, schema, timeout, or invalid configuration errors raise `EvidenceReadError`.
-- **Decision-aware auto-profile:** Omitting `expect` and `min_activity` infers expectations from producers and decisions (`model_responses >= 1` for 0-decision Q&A; `decision_accountability` + `answer_occurrences >= 1` when non-refused/non-deferred decisions exist; `tool_calls >= 1` for proxy; `turns >= 1` for `BehaviorRecorder`/pytest). `allow_local_tools=True` sets `--answers mcp`.
+- **Decision-aware auto-profile:** Omitting `expect` and `min_activity` infers expectations from producers and decisions (`model_responses >= 1` for 0-decision Q&A; `decision_accountability` + `answer_occurrences >= 1` when non-refused/non-deferred decisions exist; `tool_calls >= 1` for proxy; `turns >= 1` for `BehaviorRecorder`/pytest). When every non-rerun completed host turn was skipped (`host_outcome == "skipped"`), host-only `gate` still passes (exit `0`), sets `data["all_turns_skipped"] = True`, and prints an explicit skipped-turns note in `gate --text`. `allow_local_tools=True` sets `--answers mcp`.
 - Keep independent assertions on application outputs alongside `assert_evidence(rec)` ([Regression example](../examples/regression/test_host.py)).
 
 ## Pytest plugin and `evidattice_scenario` fixture

@@ -241,6 +241,8 @@ def _gate(ctx, expect, minimum, answers):
                {"run_id": ctx.run_id}, "model_coverage_unavailable")
     rerun_turns = set()
     turns_complete = {}
+    host_non_rerun_turns = 0
+    host_skipped_turns = 0
     for turn in ctx.connection.execute("SELECT * FROM turns WHERE run_id=? ORDER BY started_at,turn_id", (ctx.run_id,)):
         ctx.check_deadline()
         turn_coverage = json_object(turn["coverage_json"])
@@ -254,12 +256,16 @@ def _gate(ctx, expect, minimum, answers):
             outcome = turn["host_outcome"]
             if outcome == "rerun":
                 rerun_turns.add(turn["turn_id"])
-            elif outcome in {"returned", "passed", "skipped"}:
-                _count(extra["host_outcomes"], "pass", {"turn_id": turn["turn_id"]}, None)
-            elif outcome in {"failed", "error", "cancelled"}:
-                _count(extra["host_outcomes"], "fail", {"turn_id": turn["turn_id"]}, "host_turn_" + outcome)
             else:
-                _count(extra["host_outcomes"], "unknown", {"turn_id": turn["turn_id"]}, "host_turn_outcome_unknown")
+                host_non_rerun_turns += 1
+                if outcome == "skipped":
+                    host_skipped_turns += 1
+                if outcome in {"returned", "passed", "skipped"}:
+                    _count(extra["host_outcomes"], "pass", {"turn_id": turn["turn_id"]}, None)
+                elif outcome in {"failed", "error", "cancelled"}:
+                    _count(extra["host_outcomes"], "fail", {"turn_id": turn["turn_id"]}, "host_turn_" + outcome)
+                else:
+                    _count(extra["host_outcomes"], "unknown", {"turn_id": turn["turn_id"]}, "host_turn_outcome_unknown")
     if host_outcomes_enabled:
         for event in ctx.connection.execute("""SELECT event_id, turn_id, kind, state FROM observed_events
                 WHERE run_id=? AND kind IN ('host.check','host.operation')
@@ -422,6 +428,8 @@ def _gate(ctx, expect, minimum, answers):
                 required_failures=[item["id"] for item in items if item["status"] == "fail"],
                 required_unknowns=[item["id"] for item in items if item["status"] == "unknown"])
     data["status"] = "fail" if data["required_failures"] else "unknown" if data["required_unknowns"] else "pass"
+    if host_outcomes_enabled and host_non_rerun_turns > 0 and host_skipped_turns == host_non_rerun_turns:
+        data["all_turns_skipped"] = True
 
     def bounded_samples():
         for samples, omitted in ((answer_witnesses, "answer_witnesses_omitted_count"),

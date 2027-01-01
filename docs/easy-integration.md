@@ -9,12 +9,12 @@
 | `AgentRecorder(path="evidattice.sqlite", ...)` | Recording destination and policy (defaults: `capture="content"`, `all_model_calls_recorded=True`, `mode="append"`). Construction is inert; `path=None` or `enabled=False` disables recording without creating files. Exposes `.path` and post-close `.run_id`. |
 | `rec.conversation(name)` | History across turns (use separate conversations for concurrent turns; supports `with rec.conversation(name) as conv:`). |
 | `conv.turn(prompt, *, conditions=None, ...)` | One application turn. Accepts optional `conditions`, `dataset_item_id`, and `repeat_index` ([Capture scopes](capture.md#scopes)). |
-| `conv.model_call(payload, *, create=None, ...)` | Submitted JSON request. Call `call.done(response)` for manual payloads, or pass `create=` and invoke `call.create()`. After completion, `call.tool_calls` returns assembled `ModelDecision` entries. |
+| `conv.model_call(payload, *, create=None, ...)` | Submitted JSON request. Call `call.done(response, tool_calls=...)` for manual payloads, or pass `create=` and invoke `call.create()`. After completion, `call.tool_calls` returns assembled `ModelDecision` entries. |
 | `call.choice(tc)` / `call.choice(name, args, *, tool_call_id=None)` | Host-selected tool call from the response: 1-arg SDK/decision object (backfilling streaming delta args automatically) or 2-arg name + arguments with optional `tool_call_id=`. |
 | `choice.run(local=False)` -> `attempt` | One actual tool invocation (use `local=True` with `attempt.call` / `attempt.acall`). |
-| `choice.refuse()` / `choice.defer()` | Record an explicit `refuse` or `defer` `host.dispatch` for a model decision inside its originating live turn (satisfies `decision_accountability` without executing the tool). |
+| `choice.refuse()` / `choice.defer()` | Record an explicit `refuse` or `defer` `host.dispatch` for a model decision inside its originating live turn (satisfies `decision_accountability` without executing the tool). Optionally pass a reply string (for example `choice.refuse("Policy blocked")`) or tool-message dict to format and bind a tool reply message. |
 | `attempt.answer(message, *, prepared=False, key=...)` | Binds the submitted tool message to this invocation and returns it unchanged. |
-| `attempt.answer_mcp(result, *, tool_call_id=None, transform=None, key=...)` | Zero-SDK duck-typed helper: formats a complete text-only MCP result into an OpenAI tool message, binds it (setting `prepared=True` when `transform=` is supplied), and returns the message. |
+| `attempt.answer_mcp(result, *, tool_call_id=None, transform=None, key=...)` | Zero-SDK duck-typed helper: formats a complete MCP result with nonempty text-only content blocks (including MCP 2.x results that also carry `structured_content` / `structuredContent`) into an OpenAI tool message, binds it (setting `prepared=True` when `transform=` is supplied), and returns the message. |
 
 ## Start and close
 
@@ -62,7 +62,7 @@ with conv.turn(user_input, conditions={"route": "tools"}):
 ```
 
 - **Decision-aware gate:** Direct Q&A turns with 0 tool calls pass `gate` via `model_responses >= 1` (and auto-profile omits `easy.mcp` when no MCP activity occurred). Once a model emits a tool decision, every non-refused/non-deferred decision must be answered in a later model request (`decision_accountability` + `answer_occurrences >= 1`); stopping after appending the tool message fails `gate`.
-- **`attempt.answer_mcp` and `choice.answer_mcp`:** Accept any duck-typed MCP result (dict or SDK object) containing complete, nonempty text-only blocks without structured content (otherwise raising `ValueError`). A single text block formats as `str`; multiple blocks format as `[{"type": "text", "text": ...}]`. `tool_call_id` defaults to the selected decision's `provider_ref`; passing `transform=lambda texts: ...` declares `prepared=True`.
+- **`attempt.answer_mcp` and `choice.answer_mcp`:** Accept any duck-typed MCP result (dict or SDK object) containing complete, nonempty text-only content blocks — including MCP 2.x results that also populate `structured_content` / `structuredContent` (missing, empty, or non-text content blocks raise `ValueError`). A single text block formats as `str`; multiple blocks format as `[{"type": "text", "text": ...}]`. `tool_call_id` defaults to the selected decision's `provider_ref`; passing `transform=lambda texts: ...` declares `prepared=True`.
 - One `choice.run()` wraps one invocation; `choice.answer(...)` / `choice.answer_mcp(...)` are shorthand when there was exactly one attempt.
 
 ## Native OpenAI Chat
@@ -127,8 +127,8 @@ with conv.model_call({"messages": messages}, message_keys=message_keys) as call:
   messages.append(attempt.answer({"role": "tool", "tool_call_id": "call-1", "content": result}))
   ```
 
-  When `attempt.call` / `attempt.acall` returns text (`str` or text-block list), `AgentRecorder` captures its text projection so `evidattice gate` verifies the submitted local answer directly (PASS when faithful, FAIL when mutated). Non-text local results stay `UNKNOWN` unless `gate --answers mcp` (`allow_local_tools=True`) is used alongside at least one MCP answer.
-- **Refusals and deferrals:** When a host declines or defers a model tool decision inside its originating live turn instead of running it, call `choice.refuse()` or `choice.defer()`. Both record a linked `host.dispatch` (`action="refuse"` / `"defer"`) that satisfies `decision_accountability` in `gate` without requiring a tool answer.
+  When `attempt.call` / `attempt.acall` returns text (`str` or text-block list), `AgentRecorder` captures its text projection so `evidattice gate` verifies the submitted local answer directly (PASS when faithful, FAIL when mutated). When `attempt.call` / `attempt.acall` returns a non-text JSON value (such as a `dict` or `list`), pass `prepared=True` on `attempt.answer(...)` (for example with `json.dumps(result)`) so `gate` verifies the declared preparation (PASS when faithful, FAIL if altered); un-prepared non-text local results stay `UNKNOWN` unless `gate --answers mcp` (`allow_local_tools=True`) is used alongside at least one MCP answer.
+- **Refusals and deferrals:** When a host declines or defers a model tool decision inside its originating live turn instead of running it, call `choice.refuse()` or `choice.defer()`. Both record a linked `host.dispatch` (`action="refuse"` / `"defer"`) that satisfies `decision_accountability` in `gate` without requiring a tool answer. When the provider requires a tool reply message before continuing (such as OpenAI Chat), pass a string or tool-message dict directly — for example `messages.append(choice.refuse("Policy blocked"))` (or call `choice.answer(msg)` after `choice.refuse()`) — to record the linked `host.dispatch` plus `host.tool_result` and bind the reply cleanly.
 - **Host-initiated work:** Use `conv.host_call(name, arguments)` inside a turn, then `run()`, for operations with no model decision.
 
 ## Limits and diagnostics

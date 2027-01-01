@@ -14,6 +14,7 @@ class EvidenceReadError(Exception):
     def __init__(self, reason: str, message: str) -> None: ...
 
 def assert_evidence(
-    path: _Target = "evidattice.sqlite", *, run: str | None = None, expect: _Expected | None = None,
-    min_activity: _MinimumActivity | None = None, allow_local_tools: bool = False,
+    path: _Target = "evidattice.sqlite", *, run: str | None = None, run_id: str | None = None,
+    expect: _Expected | None = None, min_activity: _MinimumActivity | None = None,
+    allow_local_tools: bool = False,
 ) -> _Success[_GateData[Literal["pass"]]]: ...

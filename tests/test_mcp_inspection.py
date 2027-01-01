@@ -488,3 +488,29 @@ def test_examples_inspect_recording_defaults_to_latest_on_multi_run_db(tmp_path,
     assert set(explicit_report) == expected_keys | {"payload"}
     assert explicit_report["problems"]["scope"]["run_id"] == run1
     assert explicit_report["payload"]["scope"]["run_id"] == run1
+
+
+def test_mcp_explain_turn_returns_metadata_only_host_events(tmp_path):
+    from evidattice import BehaviorRecorder
+
+    path = tmp_path / "mcp-host-events.sqlite"
+    secret = "MCP_SECRET_BODY_DO_NOT_LEAK"
+    with BehaviorRecorder(path) as br:
+        with br.scenario("mcp-scenario") as sc:
+            turn_id = sc.turn_id
+            with sc.operation("step"):
+                pass
+            sc.measure("payload_metric", secret, unit="bytes")
+            sc.check("limit", "fail", reason="over_limit")
+
+    handle = _Recording(path, allow_content=False)
+    explained = handle.call("explain_turn", {"turn_id": turn_id})
+    assert explained["ok"] is True
+    assert secret not in json.dumps(explained)
+    host_events = explained["data"]["host_events"]
+    assert [(ev["kind"], ev["name"], ev["state"]) for ev in host_events] == [
+        ("host.operation", "step", "ok"),
+        ("host.measurement", "payload_metric", "present"),
+        ("host.check", "limit", "fail"),
+    ]
+    assert host_events[2].get("reason") == "over_limit"

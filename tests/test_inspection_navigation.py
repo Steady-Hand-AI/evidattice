@@ -674,3 +674,79 @@ def test_zero_run_db_returns_no_runs_and_missing_target_ids_fail_before_open(tmp
     diagnosed = inspect.diagnose(path)
     check.equal((diagnosed["ok"], diagnosed["format"], diagnosed["error"]["code"], diagnosed["error"]["reason"]),
                 (False, "mfr.diagnose/1", "invalid_request", "no_runs"))
+
+
+def test_explain_host_events_metadata_only_bounding_and_text_rendering(tmp_path):
+    from decimal import Decimal
+    from evidattice import BehaviorRecorder
+    from evidattice._inspect_text import render
+
+    path = tmp_path / "host-events.sqlite"
+    secret = "SECRET_MEASUREMENT_BODY_SENTINEL"
+    with BehaviorRecorder(path) as br:
+        with br.scenario("billing-check", conditions={"tier": "pro"}) as sc:
+            with sc.operation("compute"):
+                pass
+            with pytest.raises(RuntimeError):
+                with sc.operation("failing-op"):
+                    raise RuntimeError("boom")
+            sc.measure("secret_blob", secret, unit="bytes", value_type="string")
+            sc.measure("total", Decimal("12.50"), unit="USD", value_type="decimal")
+            sc.check("budget_limit", "fail", reason="exceeded cap")
+
+    for no_content in (False, True):
+        res = inspect.explain(path, no_content=no_content)
+        data = success(res, "explain")
+        check.equal(set(data["counts"]), set(COUNTS["T1"]), msg="explain preserves exact counts keys")
+        check.equal(set(data["flags"]), set(FLAGS["T1"]), msg="explain preserves exact flags keys")
+        check.equal(secret not in json.dumps(res), True, msg="host_events never exposes artifact bodies")
+        events = data["host_events"]
+        check.equal([(ev["kind"], ev["name"], ev["state"]) for ev in events], [
+            ("host.operation", "compute", "ok"),
+            ("host.operation", "failing-op", "error"),
+            ("host.measurement", "secret_blob", "present"),
+            ("host.measurement", "total", "present"),
+            ("host.check", "budget_limit", "fail"),
+        ])
+        for ev in events:
+            assert {"event_id", "sequence", "kind", "name", "state", "complete", "payload_ref"} <= set(ev)
+        check.is_true(isinstance(events[0].get("duration_ms"), (int, float)))
+        check.equal(events[1].get("error_type"), "RuntimeError")
+        check.equal(events[2].get("unit"), "bytes")
+        check.equal(events[3].get("value_type"), "decimal")
+        check.equal(events[4].get("reason"), "exceeded cap")
+
+    text = render(inspect.explain(path))
+    check.is_in('outcome="returned"', text)
+    check.is_in('dataset_item="billing-check"', text)
+    check.is_in('Host event ', text)
+    check.is_in('name="budget_limit" state="fail" reason="exceeded cap"', text)
+    check.is_in('name="failing-op" state="error" error_type="RuntimeError"', text)
+    check.is_in('name="total" state="present" unit="USD"', text)
+    check.is_true(secret not in text)
+    check.is_true("Use --model-call ID for call detail" not in text)
+
+    turns_text = render(inspect.find_turns(path))
+    check.is_in('outcome="returned"', turns_text)
+    check.is_in('dataset_item="billing-check"', turns_text)
+
+    # Overview with model calls retains the --model-call hint, while detail suppresses it.
+    model_overview = render(inspect.explain(INTEGRATION, SYMBOLS["R"], SYMBOLS["T1"]))
+    check.is_in("Use --model-call ID for call detail", model_overview)
+    model_detail = render(inspect.explain(INTEGRATION, SYMBOLS["R"], SYMBOLS["T1"], SYMBOLS["M0"]))
+    check.is_true("Use --model-call ID for call detail" not in model_detail)
+
+    # Bounding: >200 host events caps at 200 with item_limit cutoff at /host_events and shrinks under small byte budgets.
+    big_path = tmp_path / "many-host-events.sqlite"
+    with BehaviorRecorder(big_path) as br:
+        with br.scenario("bulk") as sc:
+            for idx in range(205):
+                sc.check(f"chk_{idx}", "pass", reason=f"r_{idx}")
+    capped = inspect.explain(big_path, max_output_bytes=MAX_OUTPUT)
+    capped_data = success(capped, "explain")
+    check.equal(len(capped_data["host_events"]), 200)
+    check.is_true(any(c["code"] == "item_limit" and c["path"] == "/host_events" and c["count"] == 5 for c in capped["cutoffs"]))
+    tight = inspect.explain(big_path, max_output_bytes=2048)
+    tight_data = success(tight, "explain")
+    check.is_true(len(tight_data["host_events"]) < 200)
+    check.is_true(any(c["code"] == "byte_limit" for c in tight["cutoffs"]))

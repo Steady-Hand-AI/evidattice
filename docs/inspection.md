@@ -44,7 +44,7 @@ Every function returns a plain dict, including for expected errors. `path` accep
 | Encoded JSON result | 65,536 bytes (1,024 to 1,048,576) |
 | Timeout per read | 10 s (up to 30) |
 | `runs`, `find_turns` items | 50 (1 to 200) |
-| `explain` | 50 calls; 200 detail records |
+| `explain` | 50 calls; 200 `host_events`; 200 detail records |
 | `slice` records / depth | 1,000 / 12 (1 to 1,000 / 0 to 12) |
 | `payload` bytes | 4,096 (4 to 65,536) |
 | `query` rows / SQL text | 200 (1 to 1,000) / 65,536 bytes |
@@ -108,10 +108,14 @@ Exit `0` is success. `check` and `gate` exit `2` on failure, otherwise `4` on un
 - `counts`: `events, observed_events, model_calls, model_requests, model_responses, decisions, operations, request_members, input_answers, produced_answers`.
 - `flags`: `tool_error` (`tool_error`, `protocol_error`, `transport_error`, `timeout`, or `local_error`), `text_mismatch` (`text_equal: false`), `unattributed_operation` (`tools/call` with `link_basis: none`), `forwarded_change` (dispatched args differ from model decision).
 - `filters`: `condition_key`, `host_outcome`, `capture_state`, and the four flags (AND-combined). `last=True` returns the newest matching turn.
+- **Text views & proxy recordings:** `turns --text` renders non-null `outcome=` and `dataset_item=` on each turn header. On unfiltered MCP-only proxy recordings, `evidattice turns FILE --text` lists bounded recorded MCP operations and `evidattice turns FILE --last --text` shows the single latest recorded MCP operation (while turn filters such as `--host-outcome` / `--cursor` and JSON `find_turns` keep `items: []`).
 
 ## `explain`
 
-`data = {"turn", "counts", "flags", "calls", "unassigned_operations", "detail"}`. Each call summary carries `model_call_id, request_event_ids, response_event_ids, decision_event_ids, operation_ids, complete`.
+`data = {"turn", "counts", "flags", "calls", "host_events", "unassigned_operations", "detail"}`. Each call summary carries `model_call_id, request_event_ids, response_event_ids, decision_event_ids, operation_ids, complete`.
+
+- `host_events` contains up to 200 metadata-only `host.operation`, `host.measurement`, and `host.check` records (`event_id`, `sequence`, `kind`, `name`, `state`, `complete`, `payload_ref`, plus any non-null `duration_ms`, `error_type`, `rerun`, `unit`, `value_type`, `reason` without reading artifact bodies).
+- `explain --text` renders non-null `outcome=` and `dataset_item=` on the turn header, lists `host_events` in overview mode, and suppresses the `--model-call ID` hint when `calls` is empty.
 
 With `model_call_id`, `detail` includes `events, operations, links, artifacts, members, input_answers, produced_answers, dispatches, totals` (`totals` gives uncapped sizes before the 200-record limit).
 
@@ -119,7 +123,7 @@ With `model_call_id`, `detail` includes `events, operations, links, artifacts, m
 
 Returns `format: "mfr.diagnose/1"` with `data = {run, diagnostics, preparations, evaluated_events, event_limit, events_remaining, diagnostics_omitted, preparations_omitted, whole_run_verdict: "not_evaluated"}`.
 
-- Lists bounded capture gaps — including `unanswered_decision` (an authoritative `model.tool_call` with no recorded answer occurrence and no `refuse`/`defer` `host.dispatch`), `unknown_binding`, `unattributed_operation`, `observation_incomplete`, `run_not_clean`, and `capture_rejected`.
+- Lists bounded capture gaps — including `unanswered_decision` (an authoritative `model.tool_call` with no recorded answer occurrence and no `refuse`/`defer` `host.dispatch`), `unknown_binding`, `unattributed_operation` (whose `location` includes recorded operation `name` and `status` alongside `operation_id` and `event_id`), `observation_incomplete`, `run_not_clean`, and `capture_rejected`.
 - Never gives a verdict: an empty diagnostic list is not a pass.
 - Each preparation entry reports `state` (`matches`, `differs`, `unknown`), `prepared_text_equal`, `raw_text_equal`, `reason`, `source_count`, `unavailable_sources`, and `semantic_equivalence: "not_verified"`. Declared preparation never clears raw `text_mismatch`.
 
@@ -159,7 +163,7 @@ print(result["data"]["status"] if result["ok"] else result["error"])
   - `model+host[+mcp]` with **0 answerable tool decisions** (direct Q&A or all decisions refused/deferred): requires `{"model_responses": 1}`, and infers `boundaries=["host", "model"]` when `producers.mcp == "easy.mcp"` has zero MCP events/operations.
   - `model+host[+mcp]` with **non-refused/non-deferred tool decisions**: requires `{"answer_occurrences": 1}` and enforces `decision_accountability` (every authoritative `model.tool_call` must be answered in a later `model.request` or linked to a `refuse`/`defer` `host.dispatch`; dropped decisions fail with `unanswered_decision`).
   - `mcp`-only proxy: requires `{"tool_calls": 1}`.
-  - `host`-only (`BehaviorRecorder` / pytest): requires `{"turns": 1}` and checks turn outcomes, `host.operation`, and `host.check` events.
+  - `host`-only (`BehaviorRecorder` / pytest): requires `{"turns": 1}` and checks turn outcomes, `host.operation`, and `host.check` events. When every non-rerun completed host turn has `host_outcome == "skipped"`, `gate` still passes (exit `0`), sets `data.all_turns_skipped = true`, and prints an explicit skipped-turns note in `gate --text`.
 - **Live open WAL runs (`close_state == "open"`):** Unmet `minimum_activity` (and unanswered decisions with no subsequent request yet) classify as `UNKNOWN` (`run_open`, exit `4`) instead of `FAIL` (exit `2`). Text headers print `Run "..."  close="open"`.
 - **Custom policy:** `expect` accepts `model+host+mcp`, `model+host`, `mcp`, or `host`. Custom `min_activity` needs at least one positive count (and at least one positive non-turn count when `model` is expected).
 - **Answer verification:** Passing requires expected coverage, clean capture health, complete turns, valid links and matching text (or validated declared preparation) for every submitted answer, and attributed `tools/call` operations when model/host are in scope. A completely recorded tool error is not a failure.

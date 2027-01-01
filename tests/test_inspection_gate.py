@@ -1656,3 +1656,47 @@ def test_answer_origin_refuse_defer_terminal_and_prepared_non_text_local_gate(tm
             assert res["data"]["answer_witnesses"][0]["preparation"] == "matches"
         else:
             assert item(res, "answer_comparisons")["witnesses"][0]["reason"] == expected_reason
+
+
+def test_host_gate_all_turns_skipped_flag_and_text_note(tmp_path):
+    from evidattice._inspect_text import render
+
+    host_cov = {"producers": {"model": None, "host": "evidattice.pytest", "mcp": None}}
+
+    # 1. Single skipped turn (+ a rerun turn): PASS (exit 0), all_turns_skipped=True, note after Run line.
+    skipped_path = tmp_path / "all-skipped.sqlite"
+    rec = Recorder(skipped_path, capture="content", coverage=host_cov)
+    try:
+        r_turn = rec._enter_turn("test_a", None, {}, "test_file.py::test_a", 0)
+        rec._exit_turn(rec._issue_scope(r_turn.turn_id, None), "rerun")
+        s_turn = rec._enter_turn("test_a", None, {}, "test_file.py::test_a", 1)
+        scope = rec._issue_scope(s_turn.turn_id, None)
+        assert rec.observe("host.operation", scope=scope, facts={"name": "pytest.setup", "state": "skip"}).status == "accepted"
+        rec._exit_turn(scope, "skipped")
+    finally:
+        assert rec.close().portable
+
+    res = inspect.gate(skipped_path)
+    assert res["ok"] and res["data"]["status"] == "pass"
+    assert res["data"].get("all_turns_skipped") is True
+    text = render(res)
+    lines = text.splitlines()
+    assert lines[0] == "VERDICT: PASS"
+    run_idx = next(i for i, line in enumerate(lines) if line.startswith("Run "))
+    assert lines[run_idx + 1] == "Note: all recorded host turns were skipped (0 executed turn outcomes)."
+
+    # 2. Mixed skipped + passed turns: PASS, all_turns_skipped omitted, no skipped note.
+    mixed_path = tmp_path / "mixed-skipped.sqlite"
+    rec2 = Recorder(mixed_path, capture="content", coverage=host_cov)
+    try:
+        t1 = rec2._enter_turn("test_skip", None, {}, "test_file.py::test_skip", 0)
+        rec2._exit_turn(rec2._issue_scope(t1.turn_id, None), "skipped")
+        t2 = rec2._enter_turn("test_pass", None, {}, "test_file.py::test_pass", 0)
+        rec2._exit_turn(rec2._issue_scope(t2.turn_id, None), "passed")
+    finally:
+        assert rec2.close().portable
+
+    res2 = inspect.gate(mixed_path)
+    assert res2["ok"] and res2["data"]["status"] == "pass"
+    assert "all_turns_skipped" not in res2["data"]
+    assert "all recorded host turns were skipped" not in render(res2)

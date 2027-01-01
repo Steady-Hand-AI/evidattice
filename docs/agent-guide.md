@@ -178,11 +178,11 @@ Pass a recorder instance (`assert_evidence(rec)` binds strictly to `(rec.path, r
 ```python
 from evidattice import EvidenceReadError, assert_evidence
 
-assert_evidence(path="evidattice.sqlite", run=None, expect=None, min_activity=None, allow_local_tools=False)
+assert_evidence(path="evidattice.sqlite", run=None, run_id=None, expect=None, min_activity=None, allow_local_tools=False)
 ```
 
 - PASS returns the gate result. FAIL or UNKNOWN raises `AssertionError` with the gate text.
-- A read, configuration, timeout, or disabled/unstarted recorder (`reason="recording_disabled"`) error raises `EvidenceReadError`. Supplying a conflicting explicit `run=` alongside a recorder raises `ValueError`.
+- A read, configuration, timeout, or disabled/unstarted recorder (`reason="recording_disabled"`) error raises `EvidenceReadError`. Supplying conflicting `run=` / `run_id=` values or an explicit `run=` / `run_id=` conflicting with a recorder raises `ValueError`.
 - When `expect` and `min_activity` are `None`, `gate` infers the profile from the recording's producers and decisions:
   - `model+host[+mcp]` with 0 answerable tool decisions: `{"model_responses": 1}` (inferring `["host", "model"]` when `easy.mcp` has no MCP activity).
   - `model+host[+mcp]` with non-refused/non-deferred tool decisions: `{"answer_occurrences": 1}` plus `decision_accountability` (every authoritative `model.tool_call` answered in a later request or linked to a `refuse`/`defer` dispatch).

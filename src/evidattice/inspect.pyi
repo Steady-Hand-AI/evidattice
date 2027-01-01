@@ -143,6 +143,7 @@ class _Detail(TypedDict):
 
 class _Explain(_TurnItem):
     calls: list[_Call]
+    host_events: list[_Record]
     unassigned_operations: list[_Record]
     detail: _Detail | None
 
@@ -214,6 +215,7 @@ class _GateData(_CheckData[_Status]):
     answer_witnesses_omitted_count: int
     actual_activity: dict[str, int]
     evaluation_complete: Literal[True]
+    all_turns_skipped: NotRequired[bool]
 
 class _RecordedGap(TypedDict):
     code: str

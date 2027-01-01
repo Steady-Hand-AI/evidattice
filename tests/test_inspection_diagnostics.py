@@ -483,3 +483,64 @@ def test_doctor_reports_unanswered_decision_and_respects_refuse_defer_and_turn_s
                    for item in inspect.diagnose(path, run_id, turn_id=turn1_id)["data"]["diagnostics"])
     t2_diag = inspect.diagnose(path, run_id, turn_id=turn2_id)
     assert [item["code"] for item in t2_diag["data"]["diagnostics"]] == ["unanswered_decision"]
+
+
+def test_doctor_observed_wording_empty_cutoff_path_and_unattributed_metadata(tmp_path):
+    from evidattice._inspect_text import render
+
+    path, run, turn, prep, request, _ = recording(tmp_path)
+    with closing(sqlite3.connect(path)) as connection:
+        details = json.loads(connection.execute("SELECT details_json FROM events WHERE event_id=?", (request,)).fetchone()[0])
+        details["unresolved_answers"] = [{"pointer": "/messages/0/content", "reason": "binding_key_missing"}]
+        details["insertion_diagnostics"] = [{"pointer": "/messages/0/content", "reason": "insertion_unavailable"}]
+        details["message_identity_unavailable"] = [{"message_index": 0, "reason": "unresolved_bindings"}]
+        connection.execute("UPDATE events SET details_json=? WHERE event_id=?", (json.dumps(details), request))
+        connection.commit()
+
+    full = inspect.diagnose(path, run)
+    by_code = {item["code"]: item["observed"] for item in full["data"]["diagnostics"]}
+    assert by_code["unknown_binding"] == "The request records unresolved answers."
+    assert by_code["preparation_unavailable"] == "The request records unresolved insertion diagnostics."
+    assert by_code["message_identity_unavailable"] == "The request records unavailable message identity."
+    full_text = render(full)
+    assert "unresolved unresolved" not in full_text
+
+    # Empty-path event_limit cutoff omits ' at ""' in text while keeping JSON cutoffs intact.
+    limited = inspect.diagnose(path, run, limit=1)
+    assert any(c["code"] == "event_limit" and c["path"] == "" for c in limited["cutoffs"])
+    limited_text = render(limited)
+    assert 'CUTOFF: "event_limit"\n' in limited_text
+    assert ' at ""' not in limited_text
+
+    # Non-empty cutoff path stays rendered with ' at "<path>"'.
+    mutate(path, "UPDATE runs SET started_at=?", ("x" * 600,))
+    long_res = inspect.diagnose(path, run, limit=1)
+    assert any(c["code"] == "string_limit" and c["path"] == "/run/started_at" for c in long_res["cutoffs"])
+    long_text = render(long_res)
+    assert 'CUTOFF: "string_limit" at "/run/started_at"' in long_text
+    assert 'CUTOFF: "event_limit"\n' in long_text and ' at ""' not in long_text
+
+    # Unattributed proxy operation includes operation name and status alongside operation_id and event_id.
+    proxy_path = tmp_path / "proxy-meta.sqlite"
+    proxy_rec = Recorder(
+        proxy_path, capture="metadata",
+        coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False},
+    )
+    try:
+        op1 = proxy_rec.start_operation(scope=proxy_rec.capture_scope(), client_id="c", method="tools/call", name="search", arguments={})
+        assert op1.status == "accepted"
+        assert proxy_rec.finish_operation(op1.ticket, status="tool_error", result="boom").status == "accepted"
+        op2 = proxy_rec.start_operation(scope=proxy_rec.capture_scope(), client_id="c", method="tools/call", name="missing_row", arguments={})
+        assert op2.status == "accepted"
+        assert proxy_rec.finish_operation(op2.ticket, status="ok", result="ok").status == "accepted"
+    finally:
+        assert proxy_rec.close().portable
+    mutate(proxy_path, "DELETE FROM operations WHERE operation_id=?", (op2.operation_id,))
+    proxy_diag = inspect.diagnose(proxy_path)
+    unattr = [item for item in proxy_diag["data"]["diagnostics"] if item["code"] == "unattributed_operation"]
+    assert len(unattr) == 2
+    loc1, loc2 = unattr[0]["location"], unattr[1]["location"]
+    assert loc1["event_id"] == op1.event_id and loc1["operation_id"] == op1.operation_id
+    assert loc1["name"] == "search" and loc1["status"] == "tool_error"
+    assert loc2["event_id"] == op2.event_id and loc2["operation_id"] == op2.operation_id
+    assert "name" not in loc2 and "status" not in loc2

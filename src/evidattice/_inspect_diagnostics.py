@@ -3,7 +3,7 @@
 This is deliberately not an integrity gate. A displayed page cannot establish
 that a run is complete, or identify an unobserved host call.
 """
-from ._inspect_common import InspectionError, encode, error_envelope, json_object, json_value, run_read, validate_int
+from ._inspect_common import InspectionError, display, encode, error_envelope, json_object, json_value, run_read, validate_int
 from ._inspect_records import event_complete, run_record
 from ._inspect_relations import (
     _slot_pointer_state, answer_rows, artifact_row,
@@ -19,6 +19,11 @@ _BINDING_HINTS = {
     "binding_conflict": "Use a distinct key for a different selected invocation; a conflicting association cannot overwrite the earlier binding.",
     "binding_limit": "Reduce retained history bindings or raise the appropriate conversation bound; refused bindings remain unknown.",
     "capture_unavailable": "Check the selected invocation's capture receipt and health. An earlier accepted retry cannot stand in for the selected result.",
+}
+_REQUEST_DIAGNOSTIC_OBSERVED = {
+    "unresolved_answers": "The request records unresolved answers.",
+    "insertion_diagnostics": "The request records unresolved insertion diagnostics.",
+    "message_identity_unavailable": "The request records unavailable message identity.",
 }
 
 
@@ -217,7 +222,7 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
                             if hint:
                                 location["recorded_reason"] = recorded_reason
                             add("unknown_binding" if field == "unresolved_answers" else "preparation_unavailable" if field == "insertion_diagnostics" else "message_identity_unavailable",
-                                "The request records unresolved " + field.replace("_", " ") + ".",
+                                _REQUEST_DIAGNOSTIC_OBSERVED[field],
                                 hint or "Bind the host-selected invocation and check supported prepared text and message-key configuration. Check live diagnostics; a missing binding does not prove which call was omitted.", event, **location)
                     if details.get(field + "_omitted_count", 0):
                         add("recorded_diagnostics_omitted", "Capture omitted additional request diagnostics.", "Inspect live health and increase only the relevant configured bound; omitted reasons cannot be recovered from this page.", event)
@@ -232,9 +237,18 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
                     else:
                         data["preparations"].append(_preparation(ctx, selected_run, insertion))
             if event["kind"] == "mcp.request" and event["method"] == "tools/call":
-                operation = ctx.connection.execute("SELECT link_basis FROM operations WHERE run_id=? AND operation_id=?", (selected_run, event["operation_id"])).fetchone()
+                operation = ctx.connection.execute(
+                    "SELECT link_basis, name, status FROM operations WHERE run_id=? AND operation_id=?",
+                    (selected_run, event["operation_id"]),
+                ).fetchone()
                 if operation is None or operation["link_basis"] == "none":
-                    add("unattributed_operation", "This tool invocation has no recorded model/host selection attribution.", "Record the host's selected choice or explicit host-initiated invocation. Do not infer a choice from equal text, tool name or timing.", event, operation_id=event["operation_id"])
+                    op_location = {"operation_id": event["operation_id"]}
+                    if operation is not None:
+                        if operation["name"] is not None:
+                            op_location["name"] = display(operation["name"], ctx, "")
+                        if operation["status"] is not None:
+                            op_location["status"] = display(operation["status"], ctx, "")
+                    add("unattributed_operation", "This tool invocation has no recorded model/host selection attribution.", "Record the host's selected choice or explicit host-initiated invocation. Do not infer a choice from equal text, tool name or timing.", event, **op_location)
         if data["diagnostics_omitted"] or data["preparations_omitted"]:
             ctx.cutoff("item_limit", "", count=data["diagnostics_omitted"] + data["preparations_omitted"])
 

@@ -84,6 +84,8 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
             if any(item["failed"] + item["unknown"] > len(item["witnesses"]) for item in data["items"]):
                 lines.append("CUTOFF: witness detail omitted; full counts and status retained.")
         elif result["operation"] == "gate":
+            if data.get("all_turns_skipped"):
+                lines.append("Note: all recorded host turns were skipped (0 executed turn outcomes).")
             passed = {item["id"] for item in data["items"] if item["status"] == "pass"}
             if {"model", "host"} <= set(data["expectations"]["boundaries"]) and not {"coverage.model", "coverage.host"} <= passed:
                 # Shown when the policy expects model and host coverage unless both are known to pass.
@@ -149,15 +151,26 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 ])
             for index, item in enumerate(data["items"], 1):
                 turn = item["turn"]
-                lines.append("Turn " + str(index) + " (page label) " + _label(turn["turn_id"]) +
-                             "  started=" + _label(turn["started_at"]) + "  capture=" + _label(turn["capture_state"]))
+                turn_header = ("Turn " + str(index) + " (page label) " + _label(turn["turn_id"]) +
+                               "  started=" + _label(turn["started_at"]) + "  capture=" + _label(turn["capture_state"]))
+                if turn.get("host_outcome") is not None:
+                    turn_header += "  outcome=" + _label(turn["host_outcome"])
+                if turn.get("dataset_item_id") is not None:
+                    turn_header += "  dataset_item=" + _label(turn["dataset_item_id"])
+                lines.append(turn_header)
                 lines.append("  Counts " + _label(item["counts"]) + "  Flags " + _label(item["flags"]))
             if not data["items"] and not data.get("proxy_operations"):
                 lines.append("No matching recorded turns.")
             if data["has_more"]:
                 lines.append("CUTOFF: more turns exist; continue with --cursor " + _label(data["next_cursor"]))
         elif result["operation"] == "explain":
-            lines.append("Turn " + _label(data["turn"]["turn_id"]) + "  capture=" + _label(data["turn"]["capture_state"]))
+            turn = data["turn"]
+            turn_header = "Turn " + _label(turn["turn_id"]) + "  capture=" + _label(turn["capture_state"])
+            if turn.get("host_outcome") is not None:
+                turn_header += "  outcome=" + _label(turn["host_outcome"])
+            if turn.get("dataset_item_id") is not None:
+                turn_header += "  dataset_item=" + _label(turn["dataset_item_id"])
+            lines.append(turn_header)
             lines.append("Counts " + _label(data["counts"]) + "  Flags " + _label(data["flags"]))
             for index, call in enumerate(data["calls"], 1):
                 # A detail view holds one call; label it with its overview position when that is known.
@@ -165,7 +178,15 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 lines.append("Model call " + ("" if number is None else str(number) + " ") + _label(call["model_call_id"])
                              + "  complete=" + _label(call["complete"]))
             detail = data["detail"]
-            if detail is not None:
+            if detail is None:
+                for ev in data.get("host_events", ()):
+                    line = ("Host event " + _label(ev["event_id"]) + " " + _label(ev["kind"])
+                            + " name=" + _label(ev["name"]) + " state=" + _label(ev["state"]))
+                    for field in ("reason", "error_type", "unit", "duration_ms"):
+                        if ev.get(field) is not None:
+                            line += " " + field + "=" + _label(ev[field])
+                    lines.append(line)
+            else:
                 for event in detail["events"]:
                     lines.append("  " + str(event["sequence"]) + " " + _label(event["kind"]) + " " + _label(event["event_id"]))
                 for answer in detail["input_answers"]:
@@ -176,7 +197,7 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 for link in detail["links"]:
                     lines.append("  " + _label(link["relation"]) + " " + _label(link["source_event_id"]) + " -> " + _label(link["target_event_id"]))
             lines.append("Use --model-call ID for call detail; doctor --turn ID explains recorded gaps and preparation."
-                         if detail is None else "Use doctor --turn ID to explain recorded gaps and preparation.")
+                         if detail is None and data["calls"] else "Use doctor --turn ID to explain recorded gaps and preparation.")
         shown = set()
         for item in result["unknowns"]:
             line = "UNKNOWN: " + _label(item["code"]) + " " + _label(item["ids"])
@@ -185,7 +206,7 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 shown.add(line)
                 lines.append(line)
         for item in result["cutoffs"]:
-            lines.append("CUTOFF: " + _label(item["code"]) + " at " + _label(item["path"]))
+            lines.append("CUTOFF: " + _label(item["code"]) + (" at " + _label(item["path"]) if item["path"] else ""))
         if any(result["diagnostics_omitted"].values()):
             lines.append("CUTOFF: additional reader diagnostics omitted " + _label(result["diagnostics_omitted"]))
     text = "\n".join(lines) + "\n"

@@ -4,7 +4,7 @@ Low-level adapters for core [`Recorder`](capture.md). Each wraps a host-owned ca
 
 | Module in `evidattice.integrations` | Entry point | Extra |
 |---|---|---|
-| `openai_chat` | `wrap_model(recorder, native_create, *, instance_id, retention_policy=None, record_usage=False)` | `openai-chat` (`openai>=3.35.1`) |
+| `openai_chat` | `wrap_model(recorder, native_create, *, instance_id, retention_policy=None, record_usage=False)` (`AsyncOpenAI` async-only; use `AgentRecorder` for sync `OpenAI`) | `openai-chat` (`openai>=3.35.1`) |
 | `anyllm_ollama` | `wrap_model(recorder, native_acompletion, *, instance_id, retention_policy=None)` | `anyllm-ollama` (`any-llm-sdk[ollama]>=1.29.0`, `ollama>=0.6.3`, `openai>=1.75.0`) |
 | `mcp_client` | `wrap_mcp(recorder, native_client, *, client_id, server_key=None, retention_policy=None)` | `mcp` (`mcp>=2.3.0`, `mcp-types>=2.3.0`, `httpx2>=2.15.1`, `anyio>=4.0`) |
 | `mcp_session` | `wrap_session(recorder, native_session, *, client_id, server_key=None, retention_policy=None)` | `mcp-session` (`mcp>=2.3.0`, `mcp-types>=2.3.0`, `httpx2>=2.15.1`, `anyio>=4.0`) |
@@ -45,6 +45,7 @@ response = await create(
 
 Wrapped signature: `create(*, evidence=None, annotations=None, insertions=(), **sdk_kwargs)`.
 
+- **Async only (`AsyncOpenAI`):** `openai_chat.wrap_model` wraps the async `AsyncOpenAI.chat.completions.create` method. For synchronous `OpenAI` clients (normal or streaming), use [`AgentRecorder`](easy-integration.md#native-openai-chat) with `create=client.chat.completions.create`.
 - SDK arguments forward unchanged (`extra_headers`, `extra_query`, and `timeout` are excluded from the recorded request). Legacy function forms or overriding `extra_body` still reach the SDK but prevent an authoritative request record.
 - **Streams:** Returned proxies support iteration, context management, and close without prefetching or draining. Early close, error, and cancellation stay distinct. Bounds: 1 MiB raw chunks, 1 MiB pending tool fragments, 64 choices, 64 tool keys; exceeding a bound marks the aggregate partial while native streaming continues.
 - **`AgentRecorder` parity:** Supports both sync and async OpenAI `create=` callables (normal and streaming), exposes assembled `ModelDecision` metadata via `call.tool_calls`, and backfills partial streaming deltas in 1-arg `call.choice(delta)`.
@@ -113,7 +114,7 @@ wrapped.call_tool(name, arguments=None, read_timeout_seconds=None, progress_call
 
 - Each executed call writes `mcp.request` and `mcp.response`, keeping `ok`, `tool_error`, `protocol_error`, `timeout`, `transport_error`, `cancelled`, and `local_error` distinct.
 - MCP 2 input-required results record as incomplete. `resolution` stays `unknown` unless positively observed.
-- When using `AgentRecorder`, use `attempt.answer_mcp(result, transform=...)` to format and bind complete text-only MCP results without importing `mcp_types`.
+- When using `AgentRecorder`, use `attempt.answer_mcp(result, transform=...)` to format and bind complete MCP results containing nonempty text-only content blocks (including MCP 2.x results that also populate `structured_content` / `structuredContent`) without importing `mcp_types`.
 
 ## Retention callbacks
 

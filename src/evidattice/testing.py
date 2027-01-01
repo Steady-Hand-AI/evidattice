@@ -28,7 +28,7 @@ def _is_recorder(target):
     return False
 
 
-def assert_evidence(path="evidattice.sqlite", *, run=None, expect=None,
+def assert_evidence(path="evidattice.sqlite", *, run=None, run_id=None, expect=None,
                     min_activity=None, allow_local_tools=False):
     """Return the passing gate result for a recording path, directory, or recorder.
 
@@ -36,6 +36,9 @@ def assert_evidence(path="evidattice.sqlite", *, run=None, expect=None,
     recording), or a ``Recorder`` / ``AgentRecorder`` / ``BehaviorRecorder``
     instance (binding strictly to ``(recorder.path, recorder.run_id)``). Passing a
     disabled or unstarted recorder raises ``EvidenceReadError("recording_disabled", ...)``.
+    ``run_id`` is accepted as a keyword alias for ``run``; passing both with
+    conflicting values, or conflicting with a bound recorder's ``run_id``,
+    raises ``ValueError``.
     When expect and min_activity are omitted, inspect.gate infers the policy
     from the recording's producers. Supply explicit boundaries or minimum
     recorded activity to override the inferred profile.
@@ -45,6 +48,9 @@ def assert_evidence(path="evidattice.sqlite", *, run=None, expect=None,
     """
     if type(allow_local_tools) is not bool:
         raise EvidenceReadError("invalid_allow_local_tools", "allow_local_tools must be a boolean.")
+    if run is not None and run_id is not None and (type(run) is not type(run_id) or run != run_id):
+        raise ValueError("Conflicting run and run_id arguments.")
+    selected_run = run_id if run is None else run
     if _is_recorder(path):
         rec_path, rec_run_id = path.path, path.run_id
         if rec_path is None or rec_run_id is None:
@@ -52,10 +58,10 @@ def assert_evidence(path="evidattice.sqlite", *, run=None, expect=None,
                 "recording_disabled",
                 "The recorder is disabled or has not started a recording run.",
             )
-        if run is not None and (type(run) is not str or run != rec_run_id):
+        if selected_run is not None and (type(selected_run) is not str or selected_run != rec_run_id):
             raise ValueError("Explicit run conflicts with the recorder's run_id.")
-        path, run = rec_path, rec_run_id
-    result = inspect.gate(path, run_id=run, expect=expect, min_activity=min_activity,
+        path, selected_run = rec_path, rec_run_id
+    result = inspect.gate(path, run_id=selected_run, expect=expect, min_activity=min_activity,
                           answers="mcp" if allow_local_tools else "all")
     if not result["ok"]:
         error = result["error"]

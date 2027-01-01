@@ -468,3 +468,50 @@ def test_assert_evidence_preserves_path_parameter_name_and_keyword_calls(tmp_pat
     assert by_path_kw["data"]["status"] == "pass"
     assert by_rec_kw["scope"]["run_id"] == rec.run_id
     assert by_rec_pos["scope"]["run_id"] == rec.run_id
+
+
+def test_assert_evidence_run_id_alias_and_conflict_checks(tmp_path):
+    from evidattice import AgentRecorder
+
+    shared = tmp_path / "multi.sqlite"
+    with AgentRecorder(shared) as rec1:
+        conv = rec1.conversation("ok")
+        with conv.turn("hello"):
+            with conv.model_call({"messages": [{"role": "user", "content": "hello"}]}) as call:
+                call.done({"content": "world"})
+    with AgentRecorder(shared) as rec2:
+        conv2 = rec2.conversation("fail")
+        with conv2.turn("drop"):
+            with conv2.model_call({"messages": [{"role": "user", "content": "go"}]}) as call2:
+                call2.done({"content": "call"})
+                call2.choice("unanswered", {})
+
+    assert rec1.run_id and rec2.run_id and rec1.run_id != rec2.run_id
+
+    # run_id= selects an explicit run identically to run=.
+    assert assert_evidence(shared, run_id=rec1.run_id)["scope"]["run_id"] == rec1.run_id
+    assert assert_evidence(shared, run=rec1.run_id, run_id=rec1.run_id)["scope"]["run_id"] == rec1.run_id
+    with pytest.raises(AssertionError, match="VERDICT: FAIL"):
+        assert_evidence(shared, run_id=rec2.run_id)
+
+    # Conflicting run= and run_id= raise ValueError in either order.
+    with pytest.raises(ValueError, match="Conflicting run and run_id"):
+        assert_evidence(shared, run=rec1.run_id, run_id=rec2.run_id)
+    with pytest.raises(ValueError, match="Conflicting run and run_id"):
+        assert_evidence(shared, run=rec2.run_id, run_id=rec1.run_id)
+
+    # Non-string run_id on a file path preserves inspect.gate invalid_run_id error.
+    with pytest.raises(EvidenceReadError) as bad_type:
+        assert_evidence(shared, run_id=7)
+    assert bad_type.value.reason == "invalid_run_id"
+
+    # Bound recorder accepts matching run_id=, rejects mismatched run_id= or conflicting pair, and disabled stays recording_disabled.
+    assert assert_evidence(rec1, run_id=rec1.run_id)["scope"]["run_id"] == rec1.run_id
+    assert assert_evidence(rec1, run=rec1.run_id, run_id=rec1.run_id)["scope"]["run_id"] == rec1.run_id
+    for kwargs in ({"run_id": rec2.run_id}, {"run_id": 7}, {"run": rec1.run_id, "run_id": rec2.run_id}):
+        with pytest.raises(ValueError):
+            assert_evidence(rec1, **kwargs)
+    disabled = AgentRecorder(shared, enabled=False)
+    with pytest.raises(EvidenceReadError) as disabled_err:
+        assert_evidence(disabled, run_id=rec1.run_id)
+    assert disabled_err.value.reason == "recording_disabled"

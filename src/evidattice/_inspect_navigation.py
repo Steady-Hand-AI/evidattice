@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import math
 
 from . import __version__
 from ._inspect_common import (
@@ -20,6 +21,7 @@ ERROR_STATUSES = {"tool_error", "protocol_error", "transport_error", "timeout", 
 FLAG_NAMES = ("tool_error", "text_mismatch", "unattributed_operation", "forwarded_change")
 STRING_FILTERS = {"condition_key", "host_outcome", "capture_state"}
 DETAIL_ARRAYS = ("events", "operations", "links", "artifacts", "members", "input_answers", "produced_answers", "dispatches")
+HOST_EVENT_KINDS = ("host.operation", "host.measurement", "host.check")
 
 
 def rows(ctx, sql, params):
@@ -275,22 +277,26 @@ def find_turns(path, run_id=None, *, filters=None, limit=50, cursor=None, max_ou
             run = ctx.connection.execute("SELECT coverage_json FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
             if is_proxy_coverage(json_object(run["coverage_json"])):
                 data["proxy_scope"] = True
-                if not last and cursor is None and not normalized:
-                    return _proxy_operations(ctx, ctx.run_id, limit, data)
+                if cursor is None and not normalized:
+                    return _proxy_operations(ctx, ctx.run_id, 1 if last else limit, data, last=last)
         return data, shrink
     return run_read("find_turns", path, {"run_id": run_id}, work, max_output_bytes=max_output_bytes,
                     no_content=no_content, timeout=timeout, validate=validate)
 
 
-def _proxy_operations(ctx, run_id, limit, data):
+def _proxy_operations(ctx, run_id, limit, data, *, last=False):
     fields = ("operation_id", "method", "name", "status", "started_at", "ended_at",
               "start_event_id", "end_event_id")
-    raw = rows(ctx, "SELECT " + ",".join(fields) + " FROM operations WHERE run_id=? "
-                    "ORDER BY started_at,operation_id LIMIT ?", (run_id, limit + 1))
+    if last:
+        raw = rows(ctx, "SELECT " + ",".join(fields) + " FROM operations WHERE run_id=? "
+                        "ORDER BY started_at DESC,operation_id DESC LIMIT 1", (run_id,))
+    else:
+        raw = rows(ctx, "SELECT " + ",".join(fields) + " FROM operations WHERE run_id=? "
+                        "ORDER BY started_at,operation_id LIMIT ?", (run_id, limit + 1))
     operations = [project(ctx, row, fields, f"/proxy_operations/{index}")
                   for index, row in enumerate(raw[:limit])]
     data["proxy_operations"] = operations
-    if len(raw) > limit:
+    if not last and len(raw) > limit:
         ctx.cutoff("item_limit", "/proxy_operations", count=None)
 
     def shrink():
@@ -400,6 +406,33 @@ def _call_detail(ctx, run_id, call_id, facts):
     return arrays
 
 
+def _host_event_record(ctx, row, path):
+    record = {
+        "event_id": display(row["event_id"], ctx, path + "/event_id", identity=True),
+        "sequence": row["sequence"],
+        "kind": display(row["kind"], ctx, path + "/kind", identity=False),
+        "name": display(row["name"], ctx, path + "/name", identity=False),
+        "state": display(row["state"], ctx, path + "/state", identity=False),
+        "complete": event_complete(row),
+        "payload_ref": display(row["payload_ref"], ctx, path + "/payload_ref", identity=True),
+    }
+    details = json_object(row["details_json"])
+    duration = details.get("duration_ms")
+    if type(duration) in (int, float) and math.isfinite(duration):
+        record["duration_ms"] = duration
+    error_type = details.get("error_type")
+    if type(error_type) is str:
+        record["error_type"] = display(error_type, ctx, path + "/error_type", identity=False)
+    rerun = details.get("rerun")
+    if type(rerun) is bool:
+        record["rerun"] = rerun
+    for key in ("unit", "value_type", "reason"):
+        value = details.get(key)
+        if type(value) is str:
+            record[key] = display(value, ctx, path + "/" + key, identity=False)
+    return record
+
+
 def explain(path, run_id=None, turn_id=None, model_call_id=None, *, max_output_bytes=65536, no_content=False, timeout=10.0):
     scope = {"run_id": run_id}
     if turn_id is not None:
@@ -435,11 +468,15 @@ def explain(path, run_id=None, turn_id=None, model_call_id=None, *, max_output_b
         unassigned = [operation_record(ctx, row) for row in facts["operations"] if row["operation_id"] not in assigned_ids]
         if len(unassigned) > 200:
             ctx.cutoff("item_limit", "/unassigned_operations", count=len(unassigned) - 200)
+        host_rows = [row for row in facts["observed"] if row["kind"] in HOST_EVENT_KINDS]
+        host_events = [_host_event_record(ctx, row, f"/host_events/{index}") for index, row in enumerate(host_rows[:200])]
+        if len(host_rows) > 200:
+            ctx.cutoff("item_limit", "/host_events", count=len(host_rows) - 200)
         if model_call_id is None and len(summaries) > 50:
             ctx.cutoff("item_limit", "/calls", count=len(summaries) - 50)
         selected = [row for row in summaries if row["model_call_id"] == model_call_id] if model_call_id is not None else summaries[:50]
         data = {"turn": turn_record(ctx, turn, "/turn"), "counts": facts["counts"], "flags": facts["flags"],
-                "calls": selected, "unassigned_operations": unassigned[:200],
+                "calls": selected, "host_events": host_events, "unassigned_operations": unassigned[:200],
                 "detail": _call_detail(ctx, ctx.run_id, model_call_id, facts) if model_call_id is not None else None}
 
         def shrink():
@@ -448,6 +485,9 @@ def explain(path, run_id=None, turn_id=None, model_call_id=None, *, max_output_b
                     if data["detail"][name]:
                         data["detail"][name].pop()
                         return True
+            if data["host_events"]:
+                data["host_events"].pop()
+                return True
             if data["unassigned_operations"]:
                 data["unassigned_operations"].pop()
                 return True
