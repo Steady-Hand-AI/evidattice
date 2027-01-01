@@ -420,9 +420,11 @@ def test_native_stream_lazy_identity_positions_and_eof(recording_factory, run_sd
                     MODEL, [{"role": "user", "content": PROMPT}], stream=True, tools=TOOLS, evidence=evidence)
                 check.equal(requests, [], msg="Awaiting the native create preserves its lazy HTTP boundary.")
                 check.equal(wire.reads, [], msg="Returning a stream must not prefetch native chunks.")
-                for method in ("response", "close", "__aenter__", "__aexit__"):
-                    check.is_false(hasattr(stream, method),
-                                   msg=f"The AnyLLM facade must not inherit unsupported OpenAI {method} behavior.")
+                check.is_false(hasattr(stream, "response"),
+                               msg="The AnyLLM facade must not inherit unsupported OpenAI response behavior.")
+                for method in ("close", "__aenter__", "__aexit__"):
+                    check.is_true(callable(getattr(stream, method, None)),
+                                  msg=f"The AnyLLM facade exposes async cleanup method {method}.")
                 ledger = seen["iterators"][0]
                 consumed = []
                 for index in range(len(frames)):
@@ -1213,3 +1215,97 @@ def test_normal_ollama_stop_tool_call_gates_pass_and_empty_choices_loss(evidence
     check.equal(ev_empty.losses, ("empty_choices",))
     check.equal(ev_length.losses, ("partial_tool_call",))
     check.equal([event["state"] for event in edge_responses], ["partial", "partial"])
+
+
+def test_native_stream_async_context_close_usage_and_credential_stripping(recording_factory, run_sdk_async):
+    recorder, path = recording_factory()
+    requests = []
+    frames = [ollama_frame(content="part1", done=False, finish=None),
+              ollama_frame(content="part2", done=True, finish="stop")]
+
+    async def scenario():
+        # Non-bool record_usage is rejected cleanly.
+        p_check = native_provider(requests)
+        try:
+            for bad_val in (1, None, "true"):
+                with pytest.raises(ValueError, match="record_usage must be a boolean"):
+                    wrap_model(recorder, p_check.acompletion, instance_id="ollama", record_usage=bad_val)
+        finally:
+            await p_check.client._client.aclose()
+
+        # 1. async with normal EOF -> complete.
+        p1 = native_provider(requests, wire=WireBytes(frames))
+        try:
+            async with await wrap_model(recorder, p1.acompletion, instance_id="ollama")(
+                MODEL, [{"role": "user", "content": PROMPT}], stream=True,
+                api_key="sk-never-persist", headers={"Authorization": "Bearer secret"},
+            ) as s1:
+                items = [chunk async for chunk in s1]
+                check.equal(len(items), 2)
+        finally:
+            await p1.client._client.aclose()
+
+        # 2. async with early break -> partial.
+        p2 = native_provider(requests, wire=WireBytes(frames))
+        try:
+            async with await wrap_model(recorder, p2.acompletion, instance_id="ollama")(
+                MODEL, [{"role": "user", "content": PROMPT}], stream=True,
+            ) as s2:
+                await s2.__anext__()
+        finally:
+            await p2.client._client.aclose()
+
+        # 3. async with error -> error.
+        p3 = native_provider(requests, wire=WireBytes(frames))
+        try:
+            with pytest.raises(RuntimeError, match="consumer-error"):
+                async with await wrap_model(recorder, p3.acompletion, instance_id="ollama")(
+                    MODEL, [{"role": "user", "content": PROMPT}], stream=True,
+                ) as s3:
+                    await s3.__anext__()
+                    raise RuntimeError("consumer-error")
+        finally:
+            await p3.client._client.aclose()
+
+        # 4. async with CancelledError -> cancelled.
+        p4 = native_provider(requests, wire=WireBytes(frames))
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                async with await wrap_model(recorder, p4.acompletion, instance_id="ollama")(
+                    MODEL, [{"role": "user", "content": PROMPT}], stream=True,
+                ) as s4:
+                    await s4.__anext__()
+                    raise asyncio.CancelledError("stop")
+        finally:
+            await p4.client._client.aclose()
+
+        # 5. close() alias -> partial.
+        p5 = native_provider(requests, wire=WireBytes(frames))
+        try:
+            s5 = await wrap_model(recorder, p5.acompletion, instance_id="ollama")(
+                MODEL, [{"role": "user", "content": PROMPT}], stream=True,
+            )
+            await s5.__anext__()
+            await s5.close()
+        finally:
+            await p5.client._client.aclose()
+
+        # 6. record_usage=True on normal completion records prompt_tokens=5.
+        p6 = native_provider(requests, body=ollama_frame(content="used"))
+        try:
+            await wrap_model(recorder, p6.acompletion, instance_id="ollama", record_usage=True)(
+                MODEL, [{"role": "user", "content": PROMPT}], stream=False,
+            )
+        finally:
+            await p6.client._client.aclose()
+
+    run_sdk_async(scenario())
+    events, artifacts, _, _ = persisted(recorder, path)
+    responses = [e for e in events if e["kind"] == "model.response"]
+    check.equal([r["state"] for r in responses], ["complete", "partial", "error", "cancelled", "partial", "complete"])
+    check.equal(responses[-1]["details"]["usage"], {
+        "prompt_tokens": 5, "cached_tokens": None, "cache_write_tokens": None,
+    })
+    blob = json.dumps(artifacts, ensure_ascii=False)
+    check.is_not_in("sk-never-persist", blob)
+    check.is_not_in("Bearer secret", blob)

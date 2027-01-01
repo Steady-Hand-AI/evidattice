@@ -11,7 +11,22 @@ from ._common import EvidenceBase, capture_call, copy_json, policy_retention
 
 MAX_DECISIONS = 64
 TRANSPORT_OPTIONS = frozenset(("extra_headers", "extra_query", "timeout"))
-ANYLLM_NON_BODY = frozenset(("timeout", "session_label"))
+ANYLLM_NON_BODY = frozenset((
+    "api_key", "api_base", "base_url", "headers", "extra_headers",
+    "extra_query", "timeout", "session_label", "client_args", "provider",
+))
+ANYLLM_OLLAMA_OPTIONS = frozenset((
+    "num_keep", "seed", "num_predict", "top_k", "top_p", "min_p", "typical_p",
+    "repeat_last_n", "temperature", "repeat_penalty", "presence_penalty",
+    "frequency_penalty", "stop", "num_ctx", "num_batch",
+))
+ANYLLM_BODY_KEYS = frozenset((
+    "model", "messages", "tools", "tool_choice", "temperature", "top_p",
+    "max_tokens", "response_format", "stream", "n", "stop", "presence_penalty",
+    "frequency_penalty", "seed", "user", "parallel_tool_calls", "logprobs",
+    "top_logprobs", "logit_bias", "stream_options", "max_completion_tokens",
+    "reasoning_effort", "prompt_cache_key", "service_tier",
+)) | ANYLLM_OLLAMA_OPTIONS
 
 
 class ModelEvidence(EvidenceBase):
@@ -91,9 +106,14 @@ def omitted(value):
 
 
 def submitted_anyllm_body(kwargs):
-    """Copy submitted sync AnyLLM body kwargs excluding transport-only options."""
-    body = {key: value for key, value in kwargs.items()
-            if key not in ANYLLM_NON_BODY and not omitted(value)}
+    """Copy submitted sync AnyLLM body kwargs excluding credential/transport options."""
+    body = {}
+    for key, value in kwargs.items():
+        if key in ANYLLM_NON_BODY or omitted(value):
+            continue
+        if key not in ANYLLM_BODY_KEYS:
+            raise ValueError("Unknown AnyLLM request option cannot be captured")
+        body[key] = value
     body = copy_json(body)
     if type(body.get("messages")) is not list:
         raise ValueError("messages must expose an ordered ordinary JSON array")

@@ -4,7 +4,7 @@ Only ordinary JSON and the named native SDK adapters are supported. Importing
 this module starts no writer and imports no optional SDK.
 """
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 import functools
@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import weakref
 
 from . import MISSING, Recorder
@@ -189,6 +190,24 @@ def _format_mcp_answer(result, *, tool_call_id=None, transform=None):
     return message
 
 
+def _is_closeable_async_iterator(native):
+    try:
+        return isinstance(native, AsyncIterator) and callable(getattr(native, "aclose", None))
+    except Exception:
+        return False
+
+
+def _content_key(message):
+    if type(message) is not dict or "content" not in message:
+        return (False, None)
+    content = message["content"]
+    try:
+        return (True, json.dumps(copy_json(content), sort_keys=True,
+                                 ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+    except (ValueError, TypeError, RecursionError):
+        return (False, id(content))
+
+
 class _ObservedSyncStream:
     """Delegate synchronous stream reads and cleanup to StreamCapture."""
     def __init__(self, native, call, *, representation="openai_chat_stream/1",
@@ -222,10 +241,10 @@ class _ObservedSyncStream:
         self._capture.consume(chunk)
         return chunk
 
-    def close(self):
+    def _close_native(self, *, state="partial"):
         closer = getattr(self._native, "close", None)
         if not callable(closer):
-            self._capture.finish("partial")
+            self._capture.finish(state)
             return None
         try:
             result = closer()
@@ -235,8 +254,11 @@ class _ObservedSyncStream:
         except BaseException:
             self._capture.finish("error")
             raise
-        self._capture.finish("partial")
+        self._capture.finish(state)
         return result
+
+    def close(self):
+        return self._close_native(state="partial")
 
     def __enter__(self):
         enter = getattr(self._native, "__enter__", None)
@@ -253,10 +275,15 @@ class _ObservedSyncStream:
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        state = "cancelled" if isinstance(exc, asyncio.CancelledError) else "partial"
+        state = (
+            "cancelled"
+            if isinstance(exc, asyncio.CancelledError)
+            or (exc_type is not None and issubclass(exc_type, asyncio.CancelledError))
+            else "partial"
+        )
         exit_fn = getattr(self._native, "__exit__", None)
         if not callable(exit_fn):
-            self.close()
+            self._close_native(state=state)
             return None
         try:
             result = exit_fn(exc_type, exc, traceback)
@@ -268,6 +295,61 @@ class _ObservedSyncStream:
             raise
         self._capture.finish(state)
         return result
+
+
+class _ObservedAsyncIterator:
+    """Delegate closeable async iterator reads and cleanup to StreamCapture."""
+    def __init__(self, native, call, *, representation="openai_chat_stream/1",
+                 tool_terminal_reasons=frozenset(("tool_calls",))):
+        from .integrations._model_stream import StreamCapture
+        self._native = native
+        self._capture = StreamCapture(
+            call, representation=representation,
+            tool_terminal_reasons=tool_terminal_reasons,
+        )
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        from .integrations._model_stream import read_chunk
+        return await read_chunk(self._native, self._capture)
+
+    async def aclose(self):
+        from .integrations._model_stream import cleanup_stream
+        return await cleanup_stream(self._capture, self._native.aclose)
+
+    async def close(self):
+        return await self.aclose()
+
+    async def __aenter__(self):
+        enter = getattr(self._native, "__aenter__", None)
+        if not callable(enter):
+            return self
+        try:
+            await enter()
+        except asyncio.CancelledError:
+            self._capture.finish("cancelled")
+            raise
+        except BaseException:
+            self._capture.finish("error")
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        from .integrations._model_stream import cleanup_stream
+        if isinstance(exc, asyncio.CancelledError) or (
+            exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+        ):
+            state = "cancelled"
+        elif exc_type is not None:
+            state = "error"
+        else:
+            state = "partial"
+        exit_fn = getattr(self._native, "__aexit__", None)
+        if callable(exit_fn):
+            return await cleanup_stream(self._capture, exit_fn, exc_type, exc, traceback, state=state)
+        return await cleanup_stream(self._capture, self._native.aclose, state=state)
 
 
 class IntegrationError(ValueError):
@@ -439,8 +521,17 @@ class AgentRecorder:
             return None
         if self._retention_policy is not None and payload is not MISSING:
             evidence = EvidenceBase()
-            facts["retention"] = policy_retention(evidence, self._retention_policy,
-                                                   kind, payload, {})
+            context = {field: facts[field] for field in ("name", "provider_ref", "instance_id")
+                       if facts.get(field) is not None}
+            request_paths = (
+                (facts["message_path"], facts.get("field_paths", []))
+                if kind == "model.request" and facts.get("message_path") is not None
+                else None
+            )
+            facts["retention"] = policy_retention(
+                evidence, self._retention_policy, kind, payload, context,
+                request_paths=request_paths,
+            )
             if evidence.losses:
                 self._note("retention_unavailable", "Correct the retention callback; failed policy capture omits content.")
         receipt = self._recorder.observe(kind, scope=scope, payload=payload, facts=facts)
@@ -645,6 +736,8 @@ class Conversation:
                 self.owner._note("binding_conflict", "Use a distinct stable key or message object for each selected occurrence.", misuse=True)
             return message
         if self.binding_count >= self.owner.binding_limit:
+            if auto_tc is not None and ("tool_call_id", auto_tc) in self._bindings:
+                self._bindings[("tool_call_id", auto_tc)] = _Binding(None, None, None, reason="binding_limit")
             self.owner._note("binding_limit", "Close completed conversations or increase binding_limit; new answers remain unknown.", misuse=True)
             return message
         if prepared:
@@ -691,7 +784,9 @@ class Conversation:
             self.owner._note("binding_keys_invalid", "message_keys must have one entry per submitted message.", misuse=True)
             keys = [False] * len(messages)
         valid = self._valid()
-        annotations, insertions = [], []
+        use_tc_fallback = valid and keys is None and self._key is None
+        resolved = []
+        claimed_tc = {}
         for index, message in enumerate(messages):
             reason = None
             tool_message = type(message) is dict and message.get("role") == "tool"
@@ -705,10 +800,30 @@ class Conversation:
             address = self._address(message, MISSING if keys is None else keys[index],
                                     require_key=tool_message)
             entry = self._bindings.get(address) if valid and address is not None else None
-            if entry is None and valid and keys is None and self._key is None and tool_message and type(message) is dict:
-                tc_id = message.get("tool_call_id")
-                if self._valid_key(tc_id):
-                    entry = self._bindings.get(("tool_call_id", tc_id))
+            tc_id = None
+            if use_tc_fallback and type(message) is dict:
+                candidate_tc = message.get("tool_call_id")
+                if self._valid_key(candidate_tc):
+                    if entry is not None:
+                        claimed_tc.setdefault(candidate_tc, set()).add(_content_key(message))
+                    elif tool_message:
+                        tc_id = candidate_tc
+            resolved.append((index, message, reason, tool_message, address, entry, tc_id))
+        annotations, insertions = [], []
+        for index, message, reason, tool_message, address, entry, tc_id in resolved:
+            if entry is None and tc_id is not None:
+                fallback = self._bindings.get(("tool_call_id", tc_id))
+                if fallback is not None:
+                    if fallback.reason is not None:
+                        entry = fallback
+                    else:
+                        content_key = _content_key(message)
+                        prior_contents = claimed_tc.get(tc_id)
+                        if prior_contents and any(other != content_key for other in prior_contents):
+                            reason = reason or "binding_conflict"
+                        else:
+                            claimed_tc.setdefault(tc_id, set()).add(content_key)
+                            entry = fallback
             annotation = {"bindings": [], "unresolved": [], "complete": True}
             if entry is not None:
                 reason = reason or entry.reason
@@ -834,6 +949,13 @@ class _Model:
         self._terminal(response, "complete")
         return response
 
+    def _note_model_losses(self, receipt=None):
+        if self.evidence is not None and (self.evidence.losses or not _accepted(receipt)):
+            self.conv.owner._note(
+                "capture_unavailable",
+                "Native model work completed or raised independently; inspect health and model diagnostics for capture loss.",
+            )
+
     def create(self):
         """Invoke or return the awaitable native call with its SDK response or stream."""
         if self.native is None:
@@ -859,14 +981,17 @@ class _Model:
                     self.evidence = ModelEvidence()
                     annotations, insertions = self.conv._annotations(payload, self.keys)
                     scope = self.scope if self._turn is not None and not self._turn.closed else None
-                    create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
+                    create = wrap_model(_Scoped(rec, scope, on_terminal=self._note_model_losses),
+                                        self.native, instance_id=self.name,
+                                        record_usage=self.record_usage,
                                         retention_policy=self.conv.owner._retention_policy)
                 else:
                     from .integrations.openai_chat import ModelEvidence, wrap_model
                     self.evidence = ModelEvidence()
                     annotations, insertions = self.conv._annotations(payload, self.keys)
                     scope = self.scope if self._turn is not None and not self._turn.closed else None
-                    create = wrap_model(_Scoped(rec, scope), self.native, instance_id=self.name,
+                    create = wrap_model(_Scoped(rec, scope, on_terminal=self._note_model_losses),
+                                        self.native, instance_id=self.name,
                                         record_usage=self.record_usage,
                                         retention_policy=self.conv.owner._retention_policy)
                 result = await create(evidence=self.evidence, annotations=annotations,
@@ -878,7 +1003,7 @@ class _Model:
         if not self.conv._valid():
             return self.native(**payload)
         stream_type = None
-        if not is_anyllm:
+        if not is_anyllm and sys.modules.get("openai") is not None:
             try:
                 from openai import Stream as stream_type
             except ImportError:
@@ -908,7 +1033,8 @@ class _Model:
         self.evidence._claimed = True
         annotations, insertions = self.conv._annotations(payload, self.keys)
         scope = self.scope if self._turn is not None and not self._turn.closed else None
-        call = ModelCall(_Scoped(rec, scope), scope, self.name, self.evidence,
+        call = ModelCall(_Scoped(rec, scope, on_terminal=self._note_model_losses),
+                         scope, self.name, self.evidence,
                          retention_policy=self.conv.owner._retention_policy,
                          record_usage=self.record_usage)
         call.request(payload, annotations, insertions, body_builder=body_builder)
@@ -920,6 +1046,45 @@ class _Model:
         except BaseException:
             call.terminal(state="error")
             raise
+        if inspect.isawaitable(native):
+            async def finish_awaitable():
+                try:
+                    resolved = await native
+                except asyncio.CancelledError:
+                    call.terminal(state="cancelled")
+                    raise
+                except BaseException:
+                    call.terminal(state="error")
+                    raise
+                async_stream_type = None
+                if not is_anyllm and sys.modules.get("openai") is not None:
+                    try:
+                        from openai import AsyncStream as async_stream_type
+                    except ImportError:
+                        async_stream_type = None
+                if async_stream_type is not None and isinstance(resolved, async_stream_type):
+                    from .integrations._model_stream import ObservedStream
+                    self._streaming = True
+                    return ObservedStream(resolved, call)
+                resolved_mod = getattr(type(resolved), "__module__", None)
+                resolved_anyllm = is_anyllm or (
+                    isinstance(resolved_mod, str)
+                    and (resolved_mod == "any_llm" or resolved_mod.startswith("any_llm."))
+                )
+                resolved_reasons = (
+                    frozenset(("stop", "tool_calls")) if resolved_anyllm else tool_terminal_reasons
+                )
+                resolved_repr = "anyllm_ollama_stream/1" if resolved_anyllm else stream_repr
+                if _is_closeable_async_iterator(resolved):
+                    self._streaming = True
+                    return _ObservedAsyncIterator(
+                        resolved, call,
+                        representation=resolved_repr,
+                        tool_terminal_reasons=resolved_reasons,
+                    )
+                call.normal(resolved, tool_terminal_reasons=resolved_reasons)
+                return resolved
+            return finish_awaitable()
         if ((stream_type is not None and isinstance(native, stream_type))
                 or (is_anyllm and isinstance(native, Iterator))):
             self._streaming = True
@@ -1040,9 +1205,14 @@ class _Model:
                     payload = {"arguments": fn_args}
                     if raw is not None:
                         payload["raw"] = raw
+                    facts = {
+                        "name": fn_name,
+                        "model_call_id": self.request.model_call_id if _accepted(self.request) else None,
+                    }
+                    if provider_ref is not None:
+                        facts["provider_ref"] = provider_ref
                     receipt = self.conv.owner._observe(
-                        "model.tool_call", self.scope, payload, name=fn_name,
-                        model_call_id=self.request.model_call_id if _accepted(self.request) else None,
+                        "model.tool_call", self.scope, payload, **facts,
                     )
             return _Choice(self.conv, fn_name, fn_args, receipt, self.scope,
                            turn=self._turn, provider_ref=provider_ref)
@@ -1064,8 +1234,13 @@ class _Model:
             payload = {"arguments": arguments}
             if raw is not None:
                 payload["raw"] = raw
-            receipt = self.conv.owner._observe("model.tool_call", self.scope, payload, name=name,
-                       model_call_id=self.request.model_call_id if _accepted(self.request) else None)
+            facts = {
+                "name": name,
+                "model_call_id": self.request.model_call_id if _accepted(self.request) else None,
+            }
+            if provider_ref is not None:
+                facts["provider_ref"] = provider_ref
+            receipt = self.conv.owner._observe("model.tool_call", self.scope, payload, **facts)
         return _Choice(self.conv, name, arguments, receipt, self.scope,
                        turn=self._turn, provider_ref=provider_ref)
 
@@ -1082,6 +1257,43 @@ class _Choice:
     def run(self, *, local=False):
         """Return an invocation context. Set ``local=True`` for local tools."""
         return _Attempt(self, local)
+
+    def _disposition(self, action):
+        conv, rec = self.conv, self.conv.owner._recorder
+        current = _TURN.get() is self.turn and self.turn is not None and not self.turn.closed
+        if not current:
+            conv.owner._note(
+                "attempt_context_unavailable",
+                "Refuse or defer the choice in its originating live turn; late work remains unattributed.",
+            )
+            return None
+        if not conv._valid() or rec is None or self.scope is None:
+            return None
+        with rec.dispatch(
+            action=action,
+            name=self.name,
+            arguments=self.arguments,
+            decision_event_ids=[self.receipt.event_id] if _accepted(self.receipt) else [],
+            complete=True,
+        ) as entered:
+            receipt = entered.receipt
+        if not _accepted(receipt):
+            misuse = receipt.reason in ("invalid_input", "unavailable_boundary") or (
+                receipt.reason == "invalid_scope" and not self.scope._disabled)
+            conv.owner._note(
+                "capture_unavailable",
+                "Inspect recorder health and integration diagnostics; a rejected observation cannot identify a selected result.",
+                misuse=misuse,
+            )
+        return receipt
+
+    def refuse(self):
+        """Record an explicit refusal for this tool choice within its originating live turn."""
+        return self._disposition("refuse")
+
+    def defer(self):
+        """Record an explicit deferral for this tool choice within its originating live turn."""
+        return self._disposition("defer")
 
     def _invoked(self, attempt):
         self._count = min(2, self._count + 1)
@@ -1186,11 +1398,21 @@ class _Attempt:
 
 class _Scoped:
     """A fixed recorder scope for existing lazy SDK adapters."""
-    def __init__(self, recorder, scope):
+    def __init__(self, recorder, scope, *, on_terminal=None):
         self._recorder, self._scope = recorder, scope
+        self._on_terminal = on_terminal
 
     def capture_scope(self):
         return self._scope
+
+    def observe(self, kind, *args, **kwargs):
+        receipt = None
+        try:
+            receipt = self._recorder.observe(kind, *args, **kwargs)
+            return receipt
+        finally:
+            if kind == "model.response" and self._on_terminal is not None:
+                self._on_terminal(receipt)
 
     def __getattr__(self, name):
         return getattr(self._recorder, name)

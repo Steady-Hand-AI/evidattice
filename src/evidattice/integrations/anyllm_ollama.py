@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Coroutine
 from functools import wraps
 import inspect
+from types import TracebackType
 from typing import Any, Generic, Literal, Protocol, Self, TYPE_CHECKING, TypeVar, overload
 
 from .. import Recorder
@@ -19,6 +20,7 @@ try:
     import any_llm as _any_llm
     from ._model_capture import (
         ANYLLM_NON_BODY as _NON_BODY,
+        ANYLLM_OLLAMA_OPTIONS as _OLLAMA_OPTIONS,
         ModelCall,
         ModelDecision,
         ModelEvidence,
@@ -37,11 +39,6 @@ if TYPE_CHECKING:
 
 __all__ = ["ModelEvidence", "ModelDecision", "wrap_model"]
 
-_OLLAMA_OPTIONS = frozenset((
-    "num_keep", "seed", "num_predict", "top_k", "top_p", "min_p", "typical_p",
-    "repeat_last_n", "temperature", "repeat_penalty", "presence_penalty",
-    "frequency_penalty", "stop", "num_ctx", "num_batch",
-))
 _TOOL_TERMINAL_REASONS = frozenset(("stop", "tool_calls"))
 
 _Chunk = TypeVar("_Chunk")
@@ -77,7 +74,7 @@ def _supplied_body(bound):
 
 
 class _ObservedIterator(Generic[_ChunkCo]):
-    """The native AnyLLM iterator protocol, without OpenAI-only conveniences."""
+    """The native AnyLLM iterator protocol with async context-manager cleanup."""
     def __init__(self, native: _CloseableIterator[_ChunkCo], call: ModelCall) -> None:
         self._native = native
         self._capture = StreamCapture(
@@ -96,6 +93,31 @@ class _ObservedIterator(Generic[_ChunkCo]):
     async def aclose(self) -> None:
         """Close the native iterator and record the terminal observation."""
         return await cleanup_stream(self._capture, self._native.aclose)
+
+    async def close(self) -> None:
+        """Close the native iterator asynchronously (alias for ``aclose``)."""
+        return await self.aclose()
+
+    async def __aenter__(self) -> Self:
+        """Enter the observed iterator context."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the native iterator and record why observation ended."""
+        if isinstance(exc, asyncio.CancelledError) or (
+            exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+        ):
+            state = "cancelled"
+        elif exc_type is not None:
+            state = "error"
+        else:
+            state = "partial"
+        return await cleanup_stream(self._capture, self._native.aclose, state=state)
 
 
 def _is_closeable_iterator(native):
@@ -137,9 +159,12 @@ class _RecordedOllamaCreate(Protocol[_NativeResultCo, _ChunkCo]):
 
 
 def wrap_model(recorder: Recorder, native_acompletion: _NativeOllamaCreate[_NativeResult, _Chunk], *,
-               instance_id: str, retention_policy: _RetentionPolicy | None = None
+               instance_id: str, retention_policy: _RetentionPolicy | None = None,
+               record_usage: bool = False
                ) -> _RecordedOllamaCreate[_NativeResult, _Chunk]:
     """Wrap a bound provider method, forwarding native values and closeable streams."""
+    if type(record_usage) is not bool:
+        raise ValueError("record_usage must be a boolean")
     validate_label(instance_id, "instance_id")
     validate_retention_policy(retention_policy)
     signature = inspect.signature(native_acompletion)
@@ -154,7 +179,8 @@ def wrap_model(recorder: Recorder, native_acompletion: _NativeOllamaCreate[_Nati
 
         async def execute():
             call = ModelCall(recorder, scope, instance_id, evidence,
-                             retention_policy=retention_policy)
+                             retention_policy=retention_policy,
+                             record_usage=record_usage)
             call.request(bound, annotations, insertions, body_builder=_supplied_body)
             try:
                 native = await native_acompletion(*native_args, **native_kwargs)

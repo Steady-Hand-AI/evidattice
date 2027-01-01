@@ -1307,3 +1307,264 @@ def test_agent_recorder_run_id_lifecycle(tmp_path):
     with null_rec:
         assert null_rec.run_id is None
     assert null_rec.run_id is None
+
+
+def test_autobind_binding_limit_poisoning_and_unbound_reuse_protection(tmp_path):
+    from evidattice.testing import assert_evidence
+
+    # 1. Hitting binding_limit while reusing an existing tool_call_id poisons the fallback alias.
+    limit_path = tmp_path / 'limit-same-tc.sqlite'
+    with AgentRecorder(limit_path, binding_limit=1) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('overflow'):
+            m1, _ = selected(conv, value='one',
+                             message={'role': 'tool', 'tool_call_id': 'tc_same', 'content': 'one'})
+            m2, _ = selected(conv, value='two',
+                             message={'role': 'tool', 'tool_call_id': 'tc_same', 'content': 'two'})
+            assert conv.binding_count == 1
+            replay(conv, [m1, m2])
+            replay(conv, [dict(m1), dict(m2)])
+        assert any(note['reason'] == 'binding_limit' for note in rec.diagnostics)
+    requests = [json.loads(e['details_json']) for e in rows(limit_path) if e['kind'] == 'model.request']
+    assert requests[-2]['unresolved_answers'] == [
+        {'pointer': '/messages/1/content', 'reason': 'binding_limit'},
+    ]
+    assert requests[-1]['unresolved_answers'] == [
+        {'pointer': '/messages/0/content', 'reason': 'binding_limit'},
+        {'pointer': '/messages/1/content', 'reason': 'binding_limit'},
+    ]
+    assert len([link for link in rows(limit_path, 'links') if link['relation'] == 'answers']) == 1
+
+    # 2. Unbound message sharing tool_call_id with differing content cannot steal a binding in either order.
+    for order in ('bound_first', 'unbound_first'):
+        steal_path = tmp_path / f'steal-{order}.sqlite'
+        with AgentRecorder(steal_path, strict=True) as rec:
+            conv = rec.conversation('chat')
+            with conv.turn('collision'):
+                m1, _ = selected(conv, value='alpha',
+                                 message={'role': 'tool', 'tool_call_id': 'tc_shared', 'content': 'alpha'})
+                unbound = {'role': 'tool', 'tool_call_id': 'tc_shared', 'content': 'unrelated'}
+                msgs = [m1, unbound] if order == 'bound_first' else [unbound, m1]
+                replay(conv, msgs)
+        req = [json.loads(e['details_json']) for e in rows(steal_path) if e['kind'] == 'model.request'][-1]
+        expected_ptr = '/messages/1/content' if order == 'bound_first' else '/messages/0/content'
+        assert req['unresolved_answers'] == [{'pointer': expected_ptr, 'reason': 'binding_conflict'}]
+        assert len([link for link in rows(steal_path, 'links') if link['relation'] == 'answers']) == 1
+
+    # 3. Identical duplicates, single shallow copy, and single tampered copy keep existing behavior.
+    dup_ok = tmp_path / 'identical-dup.sqlite'
+    with AgentRecorder(dup_ok, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('dup'):
+            m1, _ = selected(conv, value='alpha',
+                             message={'role': 'tool', 'tool_call_id': 'tc_dup', 'content': 'alpha'})
+            replay(conv, [dict(m1), dict(m1)])
+    assert assert_evidence(dup_ok)['data']['status'] == 'pass'
+
+    tamper_path = tmp_path / 'single-tamper.sqlite'
+    with AgentRecorder(tamper_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('tamper'):
+            m1, _ = selected(conv, value='alpha',
+                             message={'role': 'tool', 'tool_call_id': 'tc_tamper', 'content': 'alpha'})
+            tampered = dict(m1)
+            tampered['content'] = 'tampered'
+            replay(conv, [{'role': 'user', 'content': 'tamper'}, tampered])
+    with pytest.raises(AssertionError, match='VERDICT: FAIL'):
+        assert_evidence(tamper_path)
+
+
+def test_manual_choice_provider_ref_retention_context_and_safe_degradation(tmp_path):
+    # 1. Manual 1-arg and 2-arg call.choice forward provider_ref into model.tool_call and retention context.
+    seen_contexts = []
+
+    def ok_policy(kind, payload, context):
+        seen_contexts.append((kind, dict(context)))
+        return {'policy_id': 'keep', 'retained': payload}
+
+    ref_path = tmp_path / 'manual-ref.sqlite'
+    with AgentRecorder(ref_path, retention_policy=ok_policy, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('manual choices'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}]}) as call:
+                call.done({'ok': True})
+            c1 = call.choice({'id': 'call_one', 'function': {'name': 'echo', 'arguments': '{"x": 1}'}})
+            c2 = call.choice('echo', {'x': 2}, tool_call_id='call_two')
+            assert c1.name == 'echo' and c1.arguments == {'x': 1}
+            assert c2.name == 'echo' and c2.arguments == {'x': 2}
+    decisions = [json.loads(e['details_json']) for e in rows(ref_path) if e['kind'] == 'model.tool_call']
+    assert [d['provider_ref'] for d in decisions] == ['call_one', 'call_two']
+    decision_contexts = [ctx for kind, ctx in seen_contexts if kind == 'model.tool_call']
+    assert decision_contexts == [
+        {'name': 'echo', 'provider_ref': 'call_one'},
+        {'name': 'echo', 'provider_ref': 'call_two'},
+    ]
+
+    # 2. Invalid retention callback on manual model.request degrades safely instead of dropping the event.
+    bad_path = tmp_path / 'manual-bad-retention.sqlite'
+
+    def bad_policy(kind, payload, context):
+        if kind == 'model.request':
+            return {'policy_id': 'broken', 'retained': {'dropped_messages': True}}
+        return {'policy_id': 'keep', 'retained': payload}
+
+    with AgentRecorder(bad_path, retention_policy=bad_policy, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('bad retention'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'secret-text'}]}) as call:
+                call.done({'content': 'ok'})
+        assert any(note['reason'] == 'retention_unavailable' for note in rec.diagnostics)
+    req_event, = [e for e in rows(bad_path) if e['kind'] == 'model.request']
+    assert req_event['payload_ref'] is not None
+    artifacts = rows(bad_path, 'artifacts')
+    assert all('secret-text' not in (row['body_text'] or '') for row in artifacts)
+    assert any(row['omitted_reason'] == 'retention_policy_failed' for row in artifacts)
+
+
+def test_choice_refuse_and_defer_record_dispatches_and_pass_gate(tmp_path):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    # 1. Refused and deferred tool choices pass decision_accountability and gate.
+    for action in ('refuse', 'defer'):
+        path = tmp_path / f'choice-{action}.sqlite'
+        with AgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation('chat')
+            with conv.turn(f'handle {action}'):
+                with conv.model_call({'messages': [{'role': 'user', 'content': 'delete everything'}]}) as call:
+                    call.done({'tool_calls': [{'name': 'rm', 'arguments': {'target': '/'}}]})
+                ch = call.choice('rm', {'target': '/'}, tool_call_id='call_rm')
+                receipt = ch.refuse() if action == 'refuse' else ch.defer()
+                assert receipt is not None and receipt.status == 'accepted'
+        dispatches = [e for e in rows(path) if e['kind'] == 'host.dispatch']
+        assert len(dispatches) == 1
+        assert dispatches[0]['state'] == action
+        assert dispatches[0]['name'] == 'rm'
+        details = json.loads(dispatches[0]['details_json'])
+        assert details['complete'] is True and len(details['decision_event_ids']) == 1
+        assert assert_evidence(path)['data']['status'] == 'pass'
+        assert ev_inspect.explain(path)['data']['flags']['forwarded_change'] is False
+
+    # 2. Outside originating live turn -> notes attempt_context_unavailable, records no dispatch, returns None.
+    late_path = tmp_path / 'choice-late-refuse.sqlite'
+    with AgentRecorder(late_path, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('one'):
+            ch = choice(conv)
+        assert ch.refuse() is None
+        with conv.turn('two'):
+            assert ch.defer() is None
+        assert any(note['reason'] == 'attempt_context_unavailable' for note in rec.diagnostics)
+    assert not [e for e in rows(late_path) if e['kind'] == 'host.dispatch']
+
+    # 3. Disabled recorder returns None silently.
+    with AgentRecorder(None) as disabled:
+        conv = disabled.conversation('chat')
+        with conv.turn('one'):
+            ch = conv.host_call('rm', {})
+            assert ch.refuse() is None and ch.defer() is None
+        assert disabled.diagnostics == ()
+
+
+def test_sync_anyllm_credential_hygiene_allowlist_and_cancelled_sync_stream(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'openai', None)
+    seen = []
+    secret_key = 'sk-secret-api-key-never-persist'
+    secret_header = 'Bearer secret-header-token-never-persist'
+    unknown_secret = 'unknown-custom-secret-never-persist'
+
+    def sync_completion(model, messages, **kwargs):
+        seen.append({'model': model, 'messages': messages, **kwargs})
+        return {'id': 'dummy'}
+
+    sync_completion.__module__ = 'any_llm.api'
+
+    # 1. Credential & transport kwargs are stripped while allowed body keys are preserved.
+    cred_path = tmp_path / 'sync-anyllm-creds.sqlite'
+    with AgentRecorder(cred_path) as rec:
+        conv = rec.conversation('sync-creds')
+        with conv.turn('strip secrets'):
+            with conv.model_call(
+                {
+                    'model': 'ollama:qwen',
+                    'messages': [{'role': 'user', 'content': 'hello'}],
+                    'temperature': 0.2,
+                    'num_ctx': 2048,
+                    'api_key': secret_key,
+                    'api_base': 'http://127.0.0.1:11434',
+                    'base_url': 'http://127.0.0.1:11434/v1',
+                    'headers': {'Authorization': secret_header},
+                    'extra_headers': {'X-Secret': secret_header},
+                    'extra_query': {'token': secret_key},
+                    'timeout': 15,
+                    'session_label': 'private-session',
+                    'client_args': {'verify': False},
+                    'provider': 'ollama',
+                },
+                create=sync_completion,
+            ) as call:
+                assert call.create() == {'id': 'dummy'}
+            assert 'request_unavailable' not in call.evidence.losses
+            # projection_failed loss is forwarded onto rec.diagnostics.
+            assert 'projection_failed' in call.evidence.losses
+        assert any(note['reason'] == 'capture_unavailable' for note in rec.diagnostics)
+
+    assert seen[0]['api_key'] == secret_key and seen[0]['headers'] == {'Authorization': secret_header}
+    artifacts = rows(cred_path, 'artifacts')
+    blob = json.dumps(artifacts, ensure_ascii=False)
+    for forbidden in (secret_key, secret_header, 'api_key', 'api_base', 'base_url',
+                      'headers', 'extra_headers', 'extra_query', 'timeout',
+                      'session_label', 'client_args', 'provider'):
+        assert forbidden not in blob
+    req_event, = [e for e in rows(cred_path) if e['kind'] == 'model.request']
+    artifact_map = {a['artifact_id']: a for a in artifacts}
+    manifest = json.loads(artifact_map[req_event['payload_ref']]['body_text'])
+    template = json.loads(artifact_map[manifest['template_ref']]['body_text'])
+    assert template['model'] == 'ollama:qwen' and template['temperature'] == 0.2 and template['num_ctx'] == 2048
+
+    # 2. Unknown kwargs are rejected by the allowlist so secrets never enter SQLite.
+    unknown_path = tmp_path / 'sync-anyllm-unknown.sqlite'
+    with AgentRecorder(unknown_path) as rec:
+        conv = rec.conversation('sync-unknown')
+        with conv.turn('reject unknown'):
+            with conv.model_call(
+                {
+                    'model': 'ollama:qwen',
+                    'messages': [{'role': 'user', 'content': 'hello'}],
+                    'custom_auth_token': unknown_secret,
+                },
+                create=sync_completion,
+            ) as call:
+                assert call.create() == {'id': 'dummy'}
+            assert 'request_unavailable' in call.evidence.losses
+        assert any(note['reason'] == 'capture_unavailable' for note in rec.diagnostics)
+    assert unknown_secret not in json.dumps(rows(unknown_path, 'artifacts'), ensure_ascii=False)
+
+    # 3. _ObservedSyncStream.__exit__ preserves 'cancelled' state when native lacks __exit__.
+    closed_native = []
+
+    class _NoExitStream:
+        def __iter__(self):
+            return self
+        def __next__(self):
+            return {'chunk': 1}
+        def close(self):
+            closed_native.append(True)
+
+    def sync_stream_completion(model, messages, *, stream=None, **kwargs):
+        return _NoExitStream()
+
+    sync_stream_completion.__module__ = 'any_llm.api'
+    cancel_path = tmp_path / 'sync-stream-cancel.sqlite'
+    with AgentRecorder(cancel_path) as rec:
+        conv = rec.conversation('sync-cancel')
+        with conv.turn('cancel stream'):
+            with pytest.raises(asyncio.CancelledError):
+                with conv.model_call(
+                    {'model': 'ollama:qwen', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True},
+                    create=sync_stream_completion,
+                ) as call:
+                    with call.create():
+                        raise asyncio.CancelledError('stop')
+    assert closed_native == [True]
+    resp, = [e for e in rows(cancel_path) if e['kind'] == 'model.response']
+    assert resp['state'] == 'cancelled'

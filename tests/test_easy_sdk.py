@@ -1756,3 +1756,300 @@ def test_two_arg_tool_call_id_ambiguity_and_validation(tmp_path, run_sdk_async):
                             call.choice("echo", {"text": "a"}, tool_call_id=bad)
 
     run_sdk_async(exercise())
+
+
+def test_awaitable_factory_create_streaming_losses_refuse_and_autobind_interaction(tmp_path, run_sdk_async):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    final_reply = {"id": "final", "object": "chat.completion", "created": 0, "model": "fixture-model",
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]}
+
+    # 1. Sync lambda returning an Awaitable emitting two tool calls: call 1 answered, call 2 refused.
+    async def run_awaitable_and_refuse(path, *, stream_first=False, add_unbound_collision=False):
+        specs = [("call_alpha", "echo", {"text": "alpha"}), ("call_beta", "echo", {"text": "beta"})]
+        frames = AsyncChunkFrames(_tool_stream_chunks(specs))
+        req_num = 0
+
+        async def provider(request):
+            nonlocal req_num
+            req_num += 1
+            if req_num == 1:
+                if stream_first:
+                    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=frames)
+                return httpx2.Response(200, json=COMPLETION)
+            return httpx2.Response(200, json=final_reply)
+
+        with AgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("awaitable-refuse")
+            async with AsyncOpenAI(api_key="fixture-only", base_url="https://fixture.invalid/v1", max_retries=0,
+                    http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(provider), trust_env=False)) as model:
+                with conv.turn("Answer one, refuse the other"):
+                    messages = [{"role": "user", "content": "Run alpha, refuse beta"}]
+                    payload = {"model": "fixture-model", "messages": messages}
+                    if stream_first:
+                        payload["stream"] = True
+                    # Plain sync lambda returning an Awaitable (not an async def).
+                    with conv.model_call(
+                        payload,
+                        create=lambda **kw: model.chat.completions.create(**kw),
+                    ) as call:
+                        if stream_first:
+                            stream = await call.create()
+                            async for _ in stream:
+                                pass
+                        else:
+                            resp = await call.create()
+                            assert resp.id == "completion"
+
+                    tcs = [tc for tc in call.tool_calls if tc.choice_index == 0]
+                    assert len(tcs) == 2
+                    chosen_1 = call.choice(tcs[0])
+                    chosen_2 = call.choice(tcs[1])
+                    assert chosen_1.name == "echo" and chosen_1.arguments == {"text": "alpha"}
+                    assert chosen_2.name == "echo" and chosen_2.arguments == {"text": "beta"}
+
+                    # Refuse all unselected alternative-choice decisions too if non-streaming (choice_index=1).
+                    for extra_tc in call.tool_calls:
+                        if extra_tc.choice_index != 0:
+                            r = call.choice(extra_tc).refuse()
+                            assert r is not None and r.status == "accepted"
+
+                    with chosen_1.run(local=True) as attempt:
+                        out = attempt.call(lambda: "alpha")
+                    bound_msg = attempt.answer({"role": "tool", "tool_call_id": tcs[0].id, "content": out})
+                    refused_receipt = chosen_2.refuse()
+                    assert refused_receipt is not None and refused_receipt.status == "accepted"
+
+                    messages.append({
+                        "role": "assistant", "content": None,
+                        "tool_calls": [
+                            {"id": tc.id, "type": "function",
+                             "function": {"name": tc.name, "arguments": tc.arguments_raw}}
+                            for tc in tcs
+                        ],
+                    })
+                    messages.append(bound_msg)
+                    if add_unbound_collision:
+                        messages.append({"role": "tool", "tool_call_id": tcs[0].id, "content": "different-unbound"})
+
+                    with conv.model_call(
+                        {"model": "fixture-model", "messages": messages},
+                        create=lambda **kw: model.chat.completions.create(**kw),
+                    ) as followup:
+                        done = await followup.create()
+                        assert done.id == "final"
+
+    for stream_first in (False, True):
+        ok_path = tmp_path / f"awaitable-refuse-{stream_first}.sqlite"
+        run_sdk_async(run_awaitable_and_refuse(ok_path, stream_first=stream_first))
+        assert assert_evidence(ok_path)["data"]["status"] == "pass"
+        assert ev_inspect.explain(ok_path)["data"]["flags"]["forwarded_change"] is False
+
+    coll_path = tmp_path / "awaitable-refuse-collision.sqlite"
+    run_sdk_async(run_awaitable_and_refuse(coll_path, stream_first=False, add_unbound_collision=True))
+    events, links = persisted(coll_path)
+    last_req = [e for e in events if e["kind"] == "model.request"][-1]
+    assert last_req["details"]["unresolved_answers"] == [
+        {"pointer": "/messages/3/content", "reason": "binding_conflict"},
+    ]
+    assert len([link for link in links if link["relation"] == "answers"]) == 1
+
+    # 2. Closeable async iterator returned by awaitable lambda + native model loss diagnostic forwarding.
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    chunk_models = [ChatCompletionChunk.model_validate(c)
+                    for c in _tool_stream_chunks([("call_it", "echo", {"text": "ok"})])]
+
+    class _CloseableIter:
+        def __init__(self, items):
+            self._items = list(items)
+            self.closed = False
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            if not self._items:
+                raise StopAsyncIteration
+            return self._items.pop(0)
+        async def aclose(self):
+            self.closed = True
+
+    async def _make_iter(**kw):
+        return _CloseableIter(chunk_models)
+
+    async def _empty_choices(**kw):
+        return ChatCompletion.model_validate({
+            "id": "empty", "object": "chat.completion", "created": 0,
+            "model": "fixture-model", "choices": [],
+        })
+
+    async def run_iter_and_loss(path):
+        with AgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("iter-loss")
+            with conv.turn("stream and empty choices"):
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    create=lambda **kw: _make_iter(**kw),
+                ) as s_call:
+                    stream = await s_call.create()
+                    async with stream:
+                        async for _ in stream:
+                            pass
+                assert len(s_call.tool_calls) == 1 and s_call.tool_calls[0].id == "call_it"
+                assert s_call.choice(s_call.tool_calls[0]).defer().status == "accepted"
+
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "empty"}]},
+                    create=lambda **kw: _empty_choices(**kw),
+                ) as e_call:
+                    await e_call.create()
+                assert e_call.evidence.losses == ("empty_choices",)
+            assert any(note["reason"] == "capture_unavailable" for note in rec.diagnostics)
+
+    iter_path = tmp_path / "awaitable-iter-loss.sqlite"
+    run_sdk_async(run_iter_and_loss(iter_path))
+    iter_events, _ = persisted(iter_path)
+    responses = [e for e in iter_events if e["kind"] == "model.response"]
+    assert [r["state"] for r in responses] == ["complete", "partial"]
+
+
+def test_async_anyllm_stream_context_manager_close_usage_and_strict_stubs(tmp_path, run_sdk_async, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import subprocess
+    import sys
+    import types as py_types
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    stubbed = "any_llm" not in sys.modules and importlib.util.find_spec("any_llm") is None
+    if stubbed:
+        monkeypatch.setitem(sys.modules, "any_llm", py_types.ModuleType("any_llm"))
+    try:
+        from evidattice.integrations import anyllm_ollama
+
+        class _NativeAsyncIter:
+            def __init__(self, items):
+                self._items = list(items)
+                self.closes = 0
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if not self._items:
+                    raise StopAsyncIteration
+                return self._items.pop(0)
+            async def aclose(self):
+                self.closes += 1
+
+        chunk_a = ChatCompletionChunk.model_validate({
+            "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "ollama-model",
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}],
+        })
+        chunk_b = ChatCompletionChunk.model_validate({
+            "id": "c2", "object": "chat.completion.chunk", "created": 0, "model": "ollama-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        })
+        usage_reply = ChatCompletion.model_validate({
+            "id": "u1", "object": "chat.completion", "created": 0, "model": "ollama-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15,
+                      "prompt_tokens_details": {"cached_tokens": 3}},
+        })
+
+        async def exercise():
+            # Invalid record_usage raises ValueError.
+            bad_rec = Recorder(tmp_path / "bad-usage.sqlite", capture="content",
+                               coverage={"producers": {"model": "m", "host": "h", "mcp": None}})
+            try:
+                async def dummy(model, messages, *, stream=None, **kwargs):
+                    return usage_reply
+                for bad_val in (1, None, "yes"):
+                    with pytest.raises(ValueError, match="record_usage must be a boolean"):
+                        anyllm_ollama.wrap_model(bad_rec, dummy, instance_id="ollama", record_usage=bad_val)
+            finally:
+                bad_rec.close()
+
+            # async with (partial, error, cancelled), close(), and record_usage=True through AgentRecorder.
+            created_iters = []
+
+            async def acompletion(model, messages, *, stream=None, **kwargs):
+                if stream:
+                    it = _NativeAsyncIter([chunk_a, chunk_b])
+                    created_iters.append(it)
+                    return it
+                return usage_reply
+
+            acompletion.__module__ = "any_llm.api"
+
+            path = tmp_path / "anyllm-parity.sqlite"
+            with AgentRecorder(path, strict=True) as rec:
+                conv = rec.conversation("anyllm-parity")
+                with conv.turn("parity"):
+                    # 1. close() alias records partial.
+                    with conv.model_call({"model": "ollama-model", "messages": [], "stream": True},
+                                         create=acompletion) as c1:
+                        s1 = await c1.create()
+                        await s1.__anext__()
+                        await s1.close()
+                    # 2. async with raising RuntimeError records error.
+                    with pytest.raises(RuntimeError, match="host-boom"):
+                        with conv.model_call({"model": "ollama-model", "messages": [], "stream": True},
+                                             create=acompletion) as c2:
+                            async with await c2.create() as s2:
+                                await s2.__anext__()
+                                raise RuntimeError("host-boom")
+                    # 3. async with raising CancelledError records cancelled.
+                    with pytest.raises(asyncio.CancelledError):
+                        with conv.model_call({"model": "ollama-model", "messages": [], "stream": True},
+                                             create=acompletion) as c3:
+                            async with await c3.create() as s3:
+                                await s3.__anext__()
+                                raise asyncio.CancelledError("stop")
+                    # 4. record_usage=True records normalized usage on model.response.
+                    with conv.model_call({"model": "ollama-model", "messages": [], "stream": False,
+                                          "api_key": "sk-never-store"},
+                                         create=acompletion, record_usage=True) as c4:
+                        res = await c4.create()
+                        assert res is usage_reply
+            assert all(it.closes == 1 for it in created_iters)
+            return path
+
+        path = run_sdk_async(exercise())
+        events, _ = persisted(path)
+        responses = [e for e in events if e["kind"] == "model.response"]
+        assert [r["state"] for r in responses] == ["partial", "error", "cancelled", "complete"]
+        assert responses[-1]["details"]["usage"] == {
+            "prompt_tokens": 11, "cached_tokens": 3, "cache_write_tokens": None,
+        }
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            all_bodies = [row[0] for row in db.execute("SELECT body_text FROM artifacts WHERE body_text IS NOT NULL")]
+        assert all("sk-never-store" not in body for body in all_bodies)
+    finally:
+        if stubbed:
+            sys.modules.pop("evidattice.integrations.anyllm_ollama", None)
+
+    # Strict mypy check on easy.pyi _Choice.name/.arguments/.refuse()/.defer().
+    if importlib.util.find_spec("mypy") is not None:
+        caller_file = tmp_path / "strict_caller.py"
+        caller_file.write_text(
+            "from evidattice._types import CaptureResult\n"
+            "from evidattice.easy import AgentRecorder\n"
+            "def check_stubs() -> None:\n"
+            "    with AgentRecorder(None) as rec:\n"
+            "        conv = rec.conversation('typed')\n"
+            "        with conv.turn('t'):\n"
+            "            ch = conv.host_call('echo', {'x': 1})\n"
+            "            name: str | None = ch.name\n"
+            "            args: object = ch.arguments\n"
+            "            r1: CaptureResult | None = ch.refuse()\n"
+            "            r2: CaptureResult | None = ch.defer()\n"
+            "            _ = (name, args, r1, r2)\n",
+            encoding="utf-8",
+        )
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        completed = subprocess.run(
+            [sys.executable, "-B", "-m", "mypy", "--strict", "--follow-imports=silent",
+             "--no-incremental", "--cache-dir", str(tmp_path / "mypy-cache"), str(caller_file)],
+            cwd=tmp_path,
+            env={**__import__("os").environ, "MYPYPATH": src_dir, "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
