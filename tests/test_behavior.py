@@ -234,3 +234,21 @@ def test_retired_schema7_file_is_refused_untouched_by_writer_and_readers(tmp_pat
     assert (result["error"]["code"], result["error"]["reason"]) == ("incompatible_schema", "schema_application_id")
     assert retired.read_bytes() == before
     assert _no_sidecars(retired)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"capture": "bad"},
+    {"mode": "bad"},
+    {"environment": object()},
+    {"environment": {"bad": "\ud800"}},
+], ids=["bad-capture", "bad-mode", "nonjson-env", "surrogate-env"])
+def test_invalid_constructor_options_leave_trailing_slash_directory_uncreated(tmp_path, kwargs):
+    missing_dir = tmp_path / "should_not_exist"
+    with pytest.raises(ValueError):
+        BehaviorRecorder(str(missing_dir) + os.sep, **kwargs)
+    assert not missing_dir.exists()
+
+    valid_dir = tmp_path / "valid_dir"
+    with BehaviorRecorder(str(valid_dir) + os.sep) as recorder:
+        assert recorder.path == (valid_dir / "evidattice.sqlite").resolve()
+    assert valid_dir.is_dir() and (valid_dir / "evidattice.sqlite").is_file() and _no_sidecars(valid_dir / "evidattice.sqlite")

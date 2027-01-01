@@ -341,6 +341,8 @@ class Writer:
             raise FileExistsError("The recording destination must be a regular file")
         if any(os.path.islink(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
             raise FileExistsError("The recording destination has a symbolic link SQLite sidecar")
+        if mode == "overwrite" and any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise FileExistsError("Cannot overwrite a recording while SQLite sidecar files exist")
         if st.st_size < 100:
             raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
         with path.open("rb") as handle:
@@ -356,6 +358,8 @@ class Writer:
             raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database") from error
         if not canonical:
             raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+        if mode == "overwrite" and any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise FileExistsError("Cannot overwrite a recording while SQLite sidecar files exist")
         self._enable_wal(busy_timeout_ms)
         self.connection.execute("BEGIN IMMEDIATE")
         if not _is_canonical_v6(self.connection):
@@ -450,8 +454,9 @@ class Writer:
                     successful.append(bundle)
                 except LogicalRejection as error:
                     if bundle.identities or bundle.kind == "turn.start":
-                        discarded = batch[index:]
-                        rec._prerequisite_failure(discarded)
+                        suffix = batch[index:]
+                        rec._prerequisite_failure(suffix)
+                        discarded.extend(suffix)
                         keep_running = False
                         break
                     rec._discard_bundle(bundle, error.reason)
@@ -540,7 +545,8 @@ class Writer:
         rec = self.recorder
         if not rec._in_creator_process():
             return
-        deadline = rec._shutdown_deadline or (time.monotonic() + 5.0)
+        with rec._condition:
+            deadline = rec._shutdown_deadline or (time.monotonic() + 5.0)
         reason = "storage_error"
         if self.connection is not None:
             if self.connection.in_transaction:

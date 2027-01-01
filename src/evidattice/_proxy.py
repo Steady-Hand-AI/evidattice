@@ -7,6 +7,8 @@ import queue
 import select
 import selectors
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -57,11 +59,34 @@ class _Diagnostics:
             if reason is None:
                 return
             try:
-                # Do not hold Python's buffered stderr lock: an inherited full
-                # pipe may block this daemon beyond interpreter shutdown.
-                os.write(sys.stderr.fileno(), ("evidattice proxy: " + reason + "\n").encode("ascii"))
+                fd = sys.stderr.fileno()
             except (OSError, ValueError):
                 return
+            data = ("evidattice proxy: " + reason + "\n").encode("ascii", errors="replace")
+            view = memoryview(data)
+            deadline = time.monotonic() + 0.25
+            while view:
+                try:
+                    # Do not hold Python's buffered stderr lock: an inherited full
+                    # pipe may block this daemon beyond interpreter shutdown.
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wait_start = time.monotonic()
+                    try:
+                        _, ready, _ = select.select([], [fd], [], min(0.02, remaining))
+                    except (OSError, ValueError):
+                        ready = True
+                    if ready and time.monotonic() - wait_start < 0.005:
+                        time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                    continue
+                except (OSError, ValueError):
+                    return
+                if written <= 0:
+                    break
+                view = view[written:]
 
     def close(self):
         try:
@@ -139,6 +164,7 @@ class _Observer:
         self.pending = queue.Queue(maxsize=QUEUE_ITEMS)
         self.gap = threading.Event()
         self.stopping = threading.Event()
+        self.aborted = threading.Event()
         self.ready = threading.Event()
         self.initialized = False
         self.frames = {"client": bytearray(), "server": bytearray()}
@@ -309,6 +335,9 @@ class _Observer:
                         self._disable("capture_failed")
             if any(self.frames.values()):
                 self.diagnostics.note("incomplete_frame")
+            if self.aborted.is_set():
+                with self.recorder._condition:
+                    self.recorder._mark_loss(None)
             health = self.recorder.health()
             if health.dropped_events or health.writer_errors:
                 self.diagnostics.note("recorder_loss")
@@ -324,6 +353,9 @@ class _Observer:
                         self.diagnostics.note("recording_incomplete")
                 except Exception:
                     self.diagnostics.note("capture_close_failed")
+
+    def abort(self):
+        self.aborted.set()
 
     def close(self):
         self.stopping.set()
@@ -343,76 +375,100 @@ def _bridge(child, observer, diagnostics, interrupted):
     failed = False
     for fd in (child_in, child_out):
         os.set_blocking(fd, False)
-    while True:
-        now = time.monotonic()
-        if interrupted[0] or child.poll() is not None:
-            input_open = False
-            if deadline is None:
-                deadline = now + SHUTDOWN_GRACE
-        if not input_open and not to_child and not child.stdin.closed:
-            child.stdin.close()
-            if deadline is None:
-                deadline = now + SHUTDOWN_GRACE
-        if child.poll() is not None and not output_open and not to_client:
-            break
-        if deadline is not None and now >= deadline:
-            if child.poll() is None:
-                diagnostics.note("child_shutdown_timeout")
-            if to_child or to_client:
-                diagnostics.note("transport_not_drained")
-            break
-        # SelectSelector supports ordinary redirected files as well as pipes
-        # on POSIX. Reads never exceed the receiving buffer's free space.
-        with selectors.SelectSelector() as selector:
-            if input_open and not child.stdin.closed and len(to_child) < BUFFER_BYTES:
-                selector.register(stdin, selectors.EVENT_READ, "input")
-            if output_open and len(to_client) < BUFFER_BYTES:
-                selector.register(child_out, selectors.EVENT_READ, "output")
-            if to_child and not child.stdin.closed:
-                selector.register(child_in, selectors.EVENT_WRITE, "child")
-            if to_client and sink_open:
-                selector.register(stdout, selectors.EVENT_WRITE, "client")
-            for key, _ in selector.select(timeout=0.05):
-                try:
-                    if key.data in ("input", "output"):
-                        target = to_child if key.data == "input" else to_client
-                        data = os.read(key.fd, min(CHUNK_BYTES, BUFFER_BYTES - len(target)))
-                        if data:
-                            target.extend(data)
-                            if observer is not None:
-                                observer.offer("client" if key.data == "input" else "server", data)
-                        elif key.data == "input":
-                            input_open = False
-                            if deadline is None:
-                                deadline = time.monotonic() + SHUTDOWN_GRACE
+    client_socket = None
+    client_chunk = select.PIPE_BUF
+    if hasattr(socket, "MSG_DONTWAIT"):
+        try:
+            if stat.S_ISSOCK(os.fstat(stdout).st_mode):
+                client_socket = socket.socket(fileno=stdout)
+                if sys.platform == "darwin":
+                    try:
+                        lowat = client_socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDLOWAT)
+                        if type(lowat) is int and 0 < lowat < client_chunk:
+                            client_chunk = lowat
+                    except OSError:
+                        pass
+        except OSError:
+            if client_socket is not None:
+                client_socket.detach()
+                client_socket = None
+    try:
+        while True:
+            now = time.monotonic()
+            if interrupted[0] or child.poll() is not None:
+                input_open = False
+                if deadline is None:
+                    deadline = now + SHUTDOWN_GRACE
+            if not input_open and not to_child and not child.stdin.closed:
+                child.stdin.close()
+                if deadline is None:
+                    deadline = now + SHUTDOWN_GRACE
+            if child.poll() is not None and not output_open and not to_client:
+                break
+            if deadline is not None and now >= deadline:
+                if child.poll() is None:
+                    diagnostics.note("child_shutdown_timeout")
+                if to_child or to_client:
+                    diagnostics.note("transport_not_drained")
+                break
+            # SelectSelector supports ordinary redirected files as well as pipes
+            # on POSIX. Reads never exceed the receiving buffer's free space.
+            with selectors.SelectSelector() as selector:
+                if input_open and not child.stdin.closed and len(to_child) < BUFFER_BYTES:
+                    selector.register(stdin, selectors.EVENT_READ, "input")
+                if output_open and len(to_client) < BUFFER_BYTES:
+                    selector.register(child_out, selectors.EVENT_READ, "output")
+                if to_child and not child.stdin.closed:
+                    selector.register(child_in, selectors.EVENT_WRITE, "child")
+                if to_client and sink_open:
+                    selector.register(stdout, selectors.EVENT_WRITE, "client")
+                for key, _ in selector.select(timeout=0.05):
+                    try:
+                        if key.data in ("input", "output"):
+                            target = to_child if key.data == "input" else to_client
+                            data = os.read(key.fd, min(CHUNK_BYTES, BUFFER_BYTES - len(target)))
+                            if data:
+                                target.extend(data)
+                                if observer is not None:
+                                    observer.offer("client" if key.data == "input" else "server", data)
+                            elif key.data == "input":
+                                input_open = False
+                                if deadline is None:
+                                    deadline = time.monotonic() + SHUTDOWN_GRACE
+                            else:
+                                output_open = input_open = False
+                                if deadline is None:
+                                    deadline = time.monotonic() + SHUTDOWN_GRACE
                         else:
-                            output_open = input_open = False
-                            if deadline is None:
-                                deadline = time.monotonic() + SHUTDOWN_GRACE
-                    else:
-                        target = to_child if key.data == "child" else to_client
-                        if key.data == "client":
-                            with memoryview(target) as view:
-                                written = os.write(key.fd, view[:select.PIPE_BUF])
-                        else:
-                            written = os.write(key.fd, target)
-                        del target[:written]
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    failed = True
-                    diagnostics.note("transport_failed")
-                    input_open = False
-                    if key.data == "child":
-                        child.stdin.close()
-                        to_child.clear()
-                    elif key.data == "client":
-                        sink_open = output_open = False
-                        to_client.clear()
-                    elif key.data == "output":
-                        output_open = False
-                    if deadline is None:
-                        deadline = time.monotonic() + SHUTDOWN_GRACE
+                            target = to_child if key.data == "child" else to_client
+                            if key.data == "client":
+                                with memoryview(target) as view:
+                                    if client_socket is not None:
+                                        written = client_socket.send(view[:client_chunk], socket.MSG_DONTWAIT)
+                                    else:
+                                        written = os.write(key.fd, view[:select.PIPE_BUF])
+                            else:
+                                written = os.write(key.fd, target)
+                            del target[:written]
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        failed = True
+                        diagnostics.note("transport_failed")
+                        input_open = False
+                        if key.data == "child":
+                            child.stdin.close()
+                            to_child.clear()
+                        elif key.data == "client":
+                            sink_open = output_open = False
+                            to_client.clear()
+                        elif key.data == "output":
+                            output_open = False
+                        if deadline is None:
+                            deadline = time.monotonic() + SHUTDOWN_GRACE
+    finally:
+        if client_socket is not None:
+            client_socket.detach()
     return failed
 
 
@@ -435,6 +491,7 @@ def run(command, *, record=None, capture="content", require_recording=False):
             while not observer.ready.wait(timeout=0.05) and not interrupted[0]:
                 pass
             if interrupted[0] or not observer.initialized:
+                observer.abort()
                 return 128 + interrupted[0] if interrupted[0] else 1
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=None, bufsize=0, shell=False)
@@ -442,6 +499,8 @@ def run(command, *, record=None, capture="content", require_recording=False):
             observer = _Observer(record, capture, diagnostics)
         failed = _bridge(child, observer, diagnostics, interrupted)
     except (OSError, ValueError):
+        if observer is not None and child is None:
+            observer.abort()
         diagnostics.note("transport_unavailable")
         failed = True
     finally:

@@ -311,3 +311,33 @@ def test_foreign_target_refused_and_recorder_interleaving(tmp_path: Path) -> Non
             producers = [json.loads(c)["producers"]["host"] for (c,) in db.execute("SELECT coverage_json FROM runs ORDER BY rowid")]
             assert producers == (["core", "evidattice.pytest"] if order == "recorder_first" else ["evidattice.pytest", "core"])
             assert db.execute("SELECT close_state FROM runs").fetchall() == [("clean",), ("clean",)]
+
+
+def test_surrogate_nodeid_and_observe_call_kwarg_parity(tmp_path: Path) -> None:
+    suite, rec_dir = tmp_path / "suite", tmp_path / "rec"
+    rec_dir.mkdir()
+    _write_suite(suite, "test_surrogate.py", """
+        import pytest
+
+        def target_fn(*, name, fn):
+            return (name, fn)
+
+        @pytest.mark.parametrize("val", ["\\ud800"], ids=["surrogate-\\ud800"])
+        def test_surrogate_and_kwargs(evidattice_scenario, val):
+            assert len(val) == 1
+            result = evidattice_scenario.observe_call("kwarg-safe", target_fn, name="x", fn="y")
+            assert result == ("x", "y")
+    """)
+    recording = rec_dir / "surrogate.sqlite"
+    res = _run_pytest(suite, f"--evidattice-recording={recording}", "test_surrogate.py")
+    assert res.returncode == 0, res.stdout + res.stderr
+    with _open_v6(recording) as db:
+        assert db.execute("SELECT close_state, dropped_events, writer_errors FROM runs").fetchall() == [("clean", 0, 0)]
+        turns = db.execute("SELECT dataset_item_id, host_outcome, capture_state FROM turns").fetchall()
+        assert len(turns) == 1
+        assert turns[0][1:] == ("passed", "complete")
+        assert turns[0][0].encode("utf-8")
+        ops = db.execute(
+            "SELECT name, state FROM events WHERE kind='host.operation' ORDER BY sequence"
+        ).fetchall()
+        assert ("kwarg-safe", "ok") in ops and ("pytest.call", "ok") in ops

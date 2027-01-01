@@ -942,3 +942,106 @@ def test_default_content_capture_passes_auto_gate_and_preserves_exit_codes(tmp_p
     conflict.write_bytes(b"not sqlite")
     startup = run([CLI, "proxy", "--record", str(conflict), "--require-recording", "--", *child], b"", tmp_path)
     assert startup.returncode == 1 and conflict.read_bytes() == b"not sqlite"
+
+
+@pytest.mark.parametrize("sent,expected", [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+@pytest.mark.parametrize("lowat", [None, 1], ids=["default-lowat", "lowat-1"])
+def test_socketpair_saturated_stdout_signal_exits_bounded_without_mutating_blocking(tmp_path, sent, expected, lowat):
+    import socket
+
+    client_sock, proxy_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    if lowat is not None:
+        proxy_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDLOWAT, lowat)
+    child = [
+        sys.executable, "-I", "-B", "-c",
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+        "sys.stdout.buffer.write(b'S' * 131072); sys.stdout.buffer.flush(); time.sleep(30)",
+    ]
+    blocking_violations = []
+    stop_poll = threading.Event()
+    proxy_fd = proxy_sock.fileno()
+    assert os.get_blocking(proxy_fd) is True
+
+    def poll_blocking():
+        while not stop_poll.is_set():
+            try:
+                if not os.get_blocking(proxy_fd):
+                    blocking_violations.append(False)
+                    return
+            except OSError:
+                return
+            time.sleep(0.005)
+
+    poller = threading.Thread(target=poll_blocking, daemon=True)
+    poller.start()
+    process = None
+    try:
+        process = subprocess.Popen(
+            [CLI, "proxy", "--", *child], cwd=tmp_path,
+            stdin=proxy_sock, stdout=proxy_sock, stderr=subprocess.PIPE,
+        )
+        time.sleep(0.3)
+        started = time.monotonic()
+        process.send_signal(sent)
+        rc = process.wait(timeout=6.0)
+        elapsed = time.monotonic() - started
+        assert rc == expected and elapsed < 6.0
+        assert os.get_blocking(proxy_fd) is True
+    finally:
+        stop_poll.set()
+        poller.join(timeout=2)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        if process is not None and process.stderr is not None:
+            process.stderr.close()
+        proxy_sock.close()
+        client_sock.close()
+    assert blocking_violations == []
+
+
+def test_diagnostics_retries_blocking_io_error_without_killing_worker(monkeypatch):
+    from evidattice import _proxy
+
+    written = []
+    attempts = {"count": 0}
+
+    def flaky_write(fd, data):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise BlockingIOError("temporarily full")
+        payload = bytes(data)
+        written.append(payload)
+        return len(payload)
+
+    monkeypatch.setattr(os, "write", flaky_write)
+    diag = _proxy._Diagnostics()
+    try:
+        diag.note("first_notice")
+        wait_for(lambda: any(b"first_notice" in item for item in written), "first diagnostic delivered after retry")
+        assert diag.worker.is_alive()
+        diag.note("second_notice")
+        wait_for(lambda: any(b"second_notice" in item for item in written), "second diagnostic delivered on same worker")
+        assert attempts["count"] >= 4
+    finally:
+        diag.close()
+
+
+def test_require_recording_aborted_child_launch_marks_run_incomplete_preserving_sibling(tmp_path):
+    path = tmp_path / "aborted-launch.sqlite"
+    data, response = wire(request(1, "healthy")), wire(answer(1, "ok"))
+    child, observed, pid = fixture(tmp_path / "healthy", response)
+    first = run(proxy(child, path, require_recording=True), data, tmp_path)
+    assert first.returncode == 0 and first.stdout == response and observed.read_bytes() == data and gone(pid)
+    assert_portable(path)
+
+    missing_binary = str(tmp_path / "no-such-mcp-server-binary")
+    second = run([CLI, "proxy", "--record", str(path), "--require-recording", "--", missing_binary], b"", tmp_path)
+    assert second.returncode == 127
+    assert b"transport_unavailable" in second.stderr
+    assert b"recording_incomplete" in second.stderr
+    assert_portable(path)
+    recorded = rows(path, "SELECT close_state FROM runs ORDER BY rowid")
+    assert [row["close_state"] for row in recorded] == ["clean", "incomplete"]
+    assert len(operations(path)) == 1

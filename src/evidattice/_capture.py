@@ -269,16 +269,19 @@ class Preparation:
         state = facts.get("state", "complete")
         if state not in ("complete", "partial", "error", "cancelled"):
             raise InvalidInput("unsupported model response state")
+        if state != "complete":
+            complete = False
         _, losses = self._reference("model", facts.get("model_call_id"))
         event.update(model_call_id=facts.get("model_call_id"), state=state)
         details = json.loads(event["details_json"])
+        details["complete"] = complete
         if losses:
             details["unavailable_context"] = "model_request_unavailable"
         if "usage" in facts:
             details["usage"] = facts["usage"]
         event["details_json"] = json_text(details)
         return self._simple(event, payload, facts.get("retention"),
-                            losses=losses, partial=not complete or state != "complete")
+                            losses=losses, partial=not complete)
 
     def _prepared_result(self, event, payload, facts, complete):
         sources = facts.get("sources", [])

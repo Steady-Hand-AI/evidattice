@@ -341,3 +341,44 @@ with closing(sqlite3.connect(sys.argv[1],uri=True)) as db:
             if path.exists():
                 path.chmod(0o644)
             rec.close()
+
+
+def test_retry_close_refreshes_expired_shutdown_deadline_while_writer_alive(tmp_path, monkeypatch):
+    path = tmp_path / "retry-deadline.sqlite"
+    rec = Recorder(path, capture="content", coverage=COVERAGE, limits={"batch_items": 1})
+    release = block_writer(rec, monkeypatch)
+    retry_results = []
+    retry_thread = None
+    try:
+        timed_out = rec.close(timeout=0.01)
+        assert not timed_out.writer_stopped and not timed_out.portable and timed_out.reason == "timeout"
+        time.sleep(0.03)
+        with rec._condition:
+            expired_deadline = rec._shutdown_deadline
+        assert expired_deadline is not None and expired_deadline <= time.monotonic()
+
+        def retry_close():
+            retry_results.append(rec.close(timeout=5.0))
+
+        retry_thread = threading.Thread(target=retry_close)
+        retry_thread.start()
+        deadline_wait = time.monotonic() + 2.0
+        refreshed = False
+        while time.monotonic() < deadline_wait:
+            with rec._condition:
+                if rec._shutdown_deadline is not None and rec._shutdown_deadline > expired_deadline:
+                    refreshed = True
+                    break
+            time.sleep(0.005)
+        assert refreshed, "Retry close() while writer is alive must refresh an expired shutdown deadline."
+    finally:
+        release.set()
+        if retry_thread is not None:
+            retry_thread.join(timeout=5.0)
+        rec.close(timeout=5.0)
+    assert len(retry_results) == 1
+    result = retry_results[0]
+    assert result.writer_stopped and result.portable and result.reason is None and result.run_close_state == "clean"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert reader.execute("SELECT count(*) FROM events").fetchone() == (1,)

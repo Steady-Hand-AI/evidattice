@@ -14,7 +14,6 @@ from types import TracebackType
 from typing import Any, Literal
 
 from ._recorder import Recorder
-from ._storage import resolve_recording_path
 from ._types import CaptureResult, CaptureScope, CloseResult, Health, _CaptureMode, _JSONValue
 from ._values import MISSING, _Missing, validate_control
 
@@ -34,7 +33,9 @@ def _canonical_decimal(value: Decimal) -> str:
 
 def _bounded_control(text: str) -> str:
     encoded = text.encode("utf-8", errors="replace")
-    return text if len(encoded) <= 256 else encoded[:256].decode("utf-8", errors="ignore")
+    if len(encoded) > 256:
+        encoded = encoded[:256]
+    return encoded.decode("utf-8", errors="ignore")
 
 
 class BehaviorRecorder:
@@ -43,9 +44,8 @@ class BehaviorRecorder:
     def __init__(self, path: str | os.PathLike[str], *, capture: _CaptureMode = "content",
                  mode: Literal["append", "exclusive", "overwrite"] = "append",
                  environment: _JSONValue = None) -> None:
-        resolved = resolve_recording_path(path)
         self._recorder = Recorder(
-            resolved, capture=capture,
+            path, capture=capture,
             coverage={"producers": {"model": None, "host": "evidattice.behavior", "mcp": None}},
             environment=environment, mode=mode,
         )

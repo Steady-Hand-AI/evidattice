@@ -632,3 +632,106 @@ def test_recorder_exposes_path_run_id_and_resolves_directories(tmp_path):
     with pytest.raises(FileNotFoundError):
         Recorder(str(missing_leaf) + os.sep, capture='content', coverage=COVERAGE)
     assert not (tmp_path / 'missing_parent').exists()
+
+
+def test_overwrite_refuses_active_wal_and_orphan_sidecars_without_modifying_live_db(tmp_path):
+    path = tmp_path / 'live.sqlite'
+    live = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with live.turn('active-turn') as turn:
+            assert turn.receipt.status == 'accepted'
+            assert live.observe('cache.served', scope=turn.scope, facts={'owner': 'host'}).status == 'accepted'
+        live_run = live.run_id
+        with pytest.raises(FileExistsError):
+            Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite')
+        assert live.observe('cache.served', scope=live.capture_scope(), facts={'owner': 'host'}).status == 'accepted'
+    finally:
+        closed = live.close()
+    assert closed.writer_stopped and closed.portable and closed.run_close_state == 'clean'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT run_id FROM runs').fetchall() == [(live_run,)]
+        assert db.execute('SELECT count(*) FROM events').fetchone() == (2,)
+
+    original_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    original_inode = (path.stat().st_dev, path.stat().st_ino)
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = Path(str(path) + suffix)
+        sidecar.write_bytes(b'orphan-sidecar')
+        try:
+            with pytest.raises(FileExistsError):
+                Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite')
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == original_digest
+            assert sidecar.read_bytes() == b'orphan-sidecar'
+        finally:
+            sidecar.unlink()
+
+    replacement = Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite')
+    replacement_run = replacement.run_id
+    assert replacement.close().portable
+    assert (path.stat().st_dev, path.stat().st_ino) == original_inode
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT run_id FROM runs').fetchall() == [(replacement_run,)]
+
+
+def test_model_response_noncomplete_state_forces_details_complete_false(tmp_path):
+    path = tmp_path / 'response-states.sqlite'
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    recorded = []
+    try:
+        for state in ('complete', 'partial', 'error', 'cancelled'):
+            with rec.turn(f'turn-{state}') as turn:
+                req = rec.observe('model.request', scope=turn.scope, payload={'messages': []})
+                resp = rec.observe('model.response', scope=turn.scope, payload={'state': state},
+                                   facts={'model_call_id': req.model_call_id, 'state': state, 'complete': True})
+                assert resp.status == 'accepted'
+                recorded.append((state, turn.receipt.turn_id, req.model_call_id, resp.event_id))
+    finally:
+        assert rec.close().portable
+
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        for state, turn_id, model_call_id, event_id in recorded:
+            row = db.execute('SELECT state, details_json FROM events WHERE event_id = ?', (event_id,)).fetchone()
+            assert row[0] == state
+            details = json.loads(row[1])
+            expected_complete = state == 'complete'
+            assert details['complete'] is expected_complete
+            explained = inspect.explain(path, rec.run_id, turn_id)
+            assert explained['ok'] is True
+            call = next(item for item in explained['data']['calls'] if item['model_call_id'] == model_call_id)
+            assert call['complete'] is expected_complete
+
+
+def test_writer_transaction_mixed_rejection_and_commit_failure_does_not_double_release(tmp_path, monkeypatch):
+    from evidattice._types import LogicalRejection
+
+    path = tmp_path / 'mixed-tx.sqlite'
+    rec = Recorder(path, capture='content', coverage=COVERAGE, limits={'batch_items': 6, 'batch_delay_ms': 10000})
+    original_persist = rec._persist_bundle
+
+    def mixed_persist(connection, bundle):
+        if bundle.kind == 'turn.end':
+            raise LogicalRejection('turn_update_lost')
+        if bundle.kind == 'model.request':
+            raise LogicalRejection('prerequisite_lost')
+        return original_persist(connection, bundle)
+
+    def failing_commit(connection):
+        raise sqlite3.OperationalError('forced outer commit failure')
+
+    monkeypatch.setattr(rec, '_persist_bundle', mixed_persist)
+    monkeypatch.setattr(rec, '_commit_batch', failing_commit)
+    with rec.turn('mixed') as turn:
+        assert turn.receipt.status == 'accepted'
+        assert rec.observe('cache.served', scope=turn.scope, facts={'owner': 'host'}).status == 'accepted'
+    assert rec.observe('model.request', scope=rec.capture_scope(), payload={'messages': []}).status == 'accepted'
+    assert rec.observe('cache.served', scope=rec.capture_scope(), facts={'owner': 'host'}).status == 'accepted'
+
+    closed = rec.close(timeout=5)
+    assert closed.writer_stopped and closed.run_close_state == 'incomplete'
+    health = rec.health()
+    assert health.state == 'failed'
+    assert health.writer_errors == 1
+    assert (health.ordinary.used_slots, health.ordinary.used_bytes,
+            health.completion.used_slots, health.completion.used_bytes) == (0, 0, 0, 0)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM events').fetchone() == (0,)

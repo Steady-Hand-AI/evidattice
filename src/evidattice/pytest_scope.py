@@ -41,7 +41,9 @@ def _worker_id(node: Any) -> str:
 
 def _bounded_control(text: str) -> str:
     encoded = text.encode("utf-8", errors="replace")
-    return text if len(encoded) <= 256 else encoded[:256].decode("utf-8", errors="ignore")
+    if len(encoded) > 256:
+        encoded = encoded[:256]
+    return encoded.decode("utf-8", errors="ignore")
 
 
 class _ScenarioProxy:
@@ -83,7 +85,7 @@ class _ScenarioProxy:
                 facts["error_type"] = error_type
             self._stage("host.operation", payload, facts)
 
-    def observe_call(self, name: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def observe_call(self, name: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         with self.operation(name):
             return fn(*args, **kwargs)
 
@@ -147,8 +149,10 @@ class _ControllerRecorder:
     def _start_attempt(self, worker_id: str, nodeid: str) -> _Attempt:
         attempt_index = self._attempts.get(nodeid, 0)
         self._attempts[nodeid] = attempt_index + 1
+        safe_nodeid = nodeid.encode("utf-8", errors="replace").decode("utf-8")
+        safe_worker = worker_id.encode("utf-8", errors="replace").decode("utf-8")
         receipt = self._recorder._enter_turn(
-            nodeid, None, {"worker": worker_id}, _bounded_control(nodeid), attempt_index,
+            safe_nodeid, None, {"worker": safe_worker}, _bounded_control(safe_nodeid), attempt_index,
         )
         scope = self._recorder._issue_scope(receipt.turn_id, None) if receipt.status == "accepted" else None
         return _Attempt(scope=scope)

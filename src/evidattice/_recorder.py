@@ -204,6 +204,12 @@ class Recorder:
         self._mode = mode
         self._coverage, self._environment, self._limits = constructor_config(
             capture, coverage, comparisons, environment, limits)
+        self._comparisons = comparisons
+        self._policy = {"capture": capture, "comparisons": comparisons, "limits": self._limits,
+                        "projection_max_bytes": 1_048_576, "sqlite": {"journal_mode": "wal", "synchronous": "FULL"}}
+        encode(self._environment)
+        encode(self._coverage)
+        encode(self._policy)
         try:
             resolved = _storage.resolve_recording_path(path, default_name="evidattice.sqlite")
             self._path = Path(resolved).absolute()
@@ -211,14 +217,8 @@ class Recorder:
             raise ValueError("path must name a new local recording") from error
         if not self._path.parent.is_dir():
             raise ValueError("the recording parent directory must already exist")
-        self._comparisons = comparisons
         self._key, self._run_id = os.urandom(32), "r_" + uuid.uuid4().hex[:24]
         self._started_at = self._utc_now()
-        self._policy = {"capture": capture, "comparisons": comparisons, "limits": self._limits,
-                        "projection_max_bytes": 1_048_576, "sqlite": {"journal_mode": "wal", "synchronous": "FULL"}}
-        encode(self._environment)
-        encode(self._coverage)
-        encode(self._policy)
         self._condition = threading.Condition(threading.RLock())
         self._queue, self._pending, self._committed = deque(), {}, OrderedDict()
         self._tickets, self._ticket_owner = {}, object()
@@ -786,7 +786,9 @@ class Recorder:
         with self._condition:
             if self._state == "accepting":
                 self._state, self._stop_reason = "stopped", "closed"
-            if self._shutdown_deadline is None:
+            if self._shutdown_deadline is None or (
+                self._writer_thread.is_alive() and deadline > self._shutdown_deadline
+            ):
                 self._shutdown_deadline = deadline
             self._condition.notify_all()
 
