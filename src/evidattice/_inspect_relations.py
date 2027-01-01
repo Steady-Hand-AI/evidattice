@@ -847,6 +847,24 @@ def refused_or_deferred_decisions(ctx, run_id):
     return result
 
 
+def incomplete_refused_or_deferred_decisions(ctx, run_id, *, refused=None):
+    """Return event_ids of decisions linked to incomplete or non-pass refuse/defer dispatches."""
+    complete = refused_or_deferred_decisions(ctx, run_id) if refused is None else refused
+    result = set()
+    sql = """SELECT l.* FROM links l
+        JOIN events d ON d.run_id=l.run_id AND d.event_id=l.target_event_id
+        WHERE l.run_id=? AND l.relation='dispatch_source'
+          AND d.kind='host.dispatch' AND d.boundary='host'
+          AND d.state IN ('refuse', 'defer')
+        ORDER BY l.link_id"""
+    for link in ctx.connection.execute(sql, (run_id,)):
+        ctx.check_deadline()
+        source_id = link["source_event_id"]
+        if source_id not in complete:
+            result.add(source_id)
+    return result
+
+
 def decision_has_answer(ctx, run_id, decision_event_id):
     """Return True when at least one valid linked answers occurrence references this decision."""
     member_selection = (

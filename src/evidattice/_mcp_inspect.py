@@ -47,7 +47,7 @@ _FILTERS = {
     "description": "Optional conditions; a turn must match every one given. Null applies none.",
     "properties": {
         "condition_key": _doc(_ID, "Exact condition key recorded for the turn."),
-        "host_outcome": _doc(_ID, "Exact host outcome recorded when the turn ended: returned, error or cancelled."),
+        "host_outcome": _doc(_ID, "Exact host outcome recorded when the turn ended: returned, error, cancelled, passed, failed, skipped or rerun."),
         "capture_state": {"enum": ["complete", "partial", "unknown"],
                           "description": "Recorded capture completeness of the turn."},
         **{name: {"type": "boolean",
@@ -62,8 +62,10 @@ _TOOLS = {
     "gate": (
         "gate", "Get the verdict",
         "Start here. Evaluate the whole run and return the verdict in data.status: pass, fail or unknown. "
-        "With no arguments the policy is inferred from the recording's producers (host+model: at least one "
-        "answer occurrence; mcp-only proxy: at least one tool call; host-only behavior/pytest: at least one turn). "
+        "With no arguments the policy is inferred from the recording's producers (host+model: model_responses>=1 "
+        "with 0 tool decisions, or answer_occurrences>=1 plus decision_accountability when answerable tool "
+        "decisions exist; mcp-only proxy: tool_calls>=1; host-only behavior/pytest: turns>=1). "
+        "Live open WAL runs without contradictions return unknown (run_open). "
         "data.expectations states the policy that was applied; data.answer_witnesses name the events to inspect.",
         {"run_id": _doc(_NULL_ID, _RUN),
          "expect": {"type": ["array", "null"], "items": {"enum": list(_EXPECT)}, "default": None,
@@ -79,8 +81,9 @@ _TOOLS = {
     "summarize_problems": (
         "diagnose", "Summarize recorded problems",
         "List recorded capture gaps for a run or one turn, such as rejected capture, an unclean close, "
-        "incomplete observations or unresolved bindings. It does not report text mismatches or tool errors "
-        "and gives no verdict: an empty result is not a pass. Use gate for the verdict and find_turns for the flags.",
+        "incomplete observations, unresolved bindings or unanswered_decision. It does not report text mismatches "
+        "or tool errors and gives no verdict: an empty result is not a pass. Use gate for the verdict and "
+        "find_turns for the flags.",
         {"run_id": _doc(_NULL_ID, _RUN),
          "turn_id": _doc(_NULL_ID, _TURN[:-1] + "; null summarizes the whole run."),
          "limit": _doc(_LIMIT, "Maximum number of recorded events inspected and diagnostics returned.")}, []),
@@ -209,7 +212,7 @@ class _Recording:
                 # Name only this tool's own argument names; caller-supplied text is never echoed.
                 raise InspectionError("invalid_request", "invalid_arguments",
                                       "Unsupported argument. This tool accepts: " + ", ".join(accepted) + ".")
-            missing = [key for key in required if key not in arguments]
+            missing = [key for key in required if key not in arguments or arguments[key] is None]
             if missing:
                 raise InspectionError("invalid_request", "invalid_arguments",
                                       "Missing required argument: " + ", ".join(missing) + ".")

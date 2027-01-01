@@ -311,3 +311,17 @@ def test_snapshot_overwrite_refuses_concurrent_target_swap(closed_recording, tmp
     assert (result["error"]["code"], result["error"]["reason"]) == ("invalid_request", "foreign_destination")
     assert output.read_bytes() == foreign_payload
     assert not list(tmp_path.glob(".evidattice-snapshot-*"))
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_snapshot_refuses_trailing_separator_and_directory_targets(closed_recording, tmp_path, overwrite):
+    existing_dir = tmp_path / "existing-dir"
+    existing_dir.mkdir()
+    missing_dir = tmp_path / "new-dir"
+    for target in (str(missing_dir) + os.sep, str(missing_dir) + "/", str(existing_dir), str(existing_dir) + os.sep, ".", ".."):
+        result = inspect.snapshot(closed_recording, target, overwrite=overwrite)
+        assert not result["ok"], (target, overwrite, result)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("invalid_request", "unsafe_destination"), (target, result)
+    assert not missing_dir.exists()
+    assert existing_dir.is_dir() and list(existing_dir.iterdir()) == []
+    assert not list(tmp_path.glob(".evidattice-snapshot-*"))

@@ -561,3 +561,24 @@ def test_long_root_identity_and_no_content_metadata_policy(recording):
     check.equal(len(data["members"]), 2, msg="No-content policy does not disable structural membership inspection.")
     refused = reader.slice(path, symbols["R"], identity, max_output_bytes=1024)
     check.equal((refused["ok"], refused["error"]["code"]), (False, "limit_exceeded"), msg="An intact required identity that cannot fit is refused rather than truncated into a different event.")
+
+
+def test_slice_shrink_records_request_event_id_for_dropped_answers(recording):
+    path, symbols = recording
+    full = reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=1048576)
+    data = successful(full)
+    assert len(data["answers"]) == 2
+    answer_link_ids = {row["link_id"] for row in data["answers"]}
+    full_size = len(json.dumps(full, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    limited = reader.slice(path, symbols["R"], symbols["W3"], max_output_bytes=full_size - 50)
+    clipped = successful(limited)
+    assert len(clipped["answers"]) < 2
+    answer_frontier = [entry for entry in clipped["frontier"] if entry["kind"] == "answer" and entry["reason"] == "byte_limit"]
+    assert answer_frontier, clipped["frontier"]
+    for entry in answer_frontier:
+        check.equal(entry["id"], symbols["W3"])
+        check.is_not_in(entry["id"], answer_link_ids)
+    answer_cutoffs = [entry for entry in limited["cutoffs"] if entry["code"] == "byte_limit" and entry["ids"]]
+    assert answer_cutoffs
+    for entry in answer_cutoffs:
+        check.equal(entry["ids"].get("request_event_id"), symbols["W3"])

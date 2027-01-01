@@ -5,8 +5,20 @@ import math
 import re
 
 from ._inspect_common import invalid, json_object, run_read
+from ._inspect_diagnostics import _preparation
 from ._inspect_records import HEALTH_REASONS, LOSS_REASONS, event_complete, run_record
 from ._inspect_relations import MEMBERS_SQL, answer_rows, association_diagnostics_reason, dispatch_rows, event_row, relation_state, request_info, witnessed_binding_failures
+
+
+def _gate_relation(ctx, run_id, link):
+    state, reason = relation_state(ctx, run_id, link)
+    if link["relation"] == "inserted_into" and state == "unknown" and reason == "pointer_content_unavailable":
+        # Omitted member bodies alone cannot prove a pointer. Preparation's exact
+        # occurrence, source and original-token validation can establish it.
+        prepared = _preparation(ctx, run_id, link)
+        if prepared["state"] in {"matches", "differs"}:
+            return "pass", None
+    return state, reason
 
 
 def _item(identifier, unit):
@@ -202,7 +214,7 @@ def _stats(ctx):
     return result
 
 
-def _check(ctx, expect, *, dispatch_comparisons=True, link_validator=relation_state):
+def _check(ctx, expect, *, dispatch_comparisons=True, link_validator=_gate_relation):
     run = ctx.connection.execute("SELECT * FROM runs WHERE run_id=?", (ctx.run_id,)).fetchone()
     run_data = run_record(ctx, run, "/run")
     items = [_item("coverage." + name, "declaration") for name in ("model", "host", "mcp")]

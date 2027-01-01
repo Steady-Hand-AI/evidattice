@@ -395,12 +395,8 @@ def test_byte_limit_json_parsing_and_valid_endpoints(command, demo, tmp_path):
     for limit in (1024, 1048576):
         output = cli([*text_args, "--max-output-bytes", limit], tmp_path)
         assert output.stderr == "" and 0 < len(output.stdout.encode()) <= limit
-        if limit == 1024 and command != "gate":
-            # The required intact demo data exceeds this valid budget.
-            assert output.returncode == 1 and "limit_exceeded" in output.stdout
-        else:
-            assert output.returncode == 0
-            assert output.stdout.startswith("VERDICT: PASS" if command == "gate" else "Run ")
+        assert output.returncode == 0, (command, limit, output.stdout, output.stderr)
+        assert output.stdout.startswith("VERDICT: PASS" if command == "gate" else "Run ")
 
 
 def test_json_and_text_parity_and_mutual_exclusion_across_six_commands(demo, tmp_path):
@@ -512,6 +508,11 @@ def test_cli_help_describes_live_wal_and_gate_text_shows_close_state(demo, tmp_p
     recording, runs = demo
     top_help = cli(["--help"], tmp_path).stdout
     assert "live WAL" in top_help
+    assert "from evidattice import AgentRecorder" in top_help
+    assert "docs/agent-setup.md" in top_help
+    turns_help = command_help("turns", tmp_path)
+    for outcome in ("returned", "error", "cancelled", "passed", "failed", "skipped", "rerun"):
+        assert outcome in turns_help, outcome
     for command in ("runs", "gate", "check", "doctor"):
         help_text = command_help(command, tmp_path)
         assert "still-open" not in help_text, command

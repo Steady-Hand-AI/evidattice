@@ -940,3 +940,40 @@ def test_host_only_check_skips_model_complete_while_model_runs_still_require_it(
     broken = reader.check(behavior)
     check.equal(successful(broken)["status"], "unknown")
     check.equal(items(broken)["capture_health"]["witnesses"][0]["reason"], "turn_capture_incomplete")
+
+
+@pytest.mark.parametrize("comparisons,expected_status", [(True, "pass"), (False, "unknown")])
+def test_check_accepts_metadata_capture_prepared_insertion(tmp_path, comparisons, expected_status):
+    path = tmp_path / f"meta-prep-{comparisons}.sqlite"
+    recorder = Recorder(path, capture="metadata", coverage=COVERAGE, comparisons=comparisons)
+    run_id = recorder.capture_scope().run_id
+    try:
+        with recorder.turn("metadata prepared"):
+            first = observe(recorder, "model.request", {"messages": []}, messages=[])
+            decision = observe(recorder, "model.tool_call", {}, name="answer", model_call_id=first.model_call_id)
+            observe(recorder, "model.response", {}, model_call_id=first.model_call_id)
+            start = recorder.start_operation(
+                scope=recorder.capture_scope(), client_id="test", method="tools/call",
+                name="answer", arguments={}, link_basis="propagated", decision_id=decision.decision_id,
+            )
+            assert start.status == "accepted"
+            end = recorder.finish_operation(start.ticket, status="ok", result="42", text_paths=[""])
+            assert end.status == "accepted"
+            prep = observe(recorder, "host.tool_result", "Tool result: 42",
+                           sources=[{"event_id": end.event_id}], text_paths=[""])
+            msg = {"role": "tool", "content": "Tool result: 42"}
+            req2 = observe(
+                recorder, "model.request", {"messages": [msg]},
+                messages=[{"bindings": [{"decision_event_id": decision.event_id, "pointer": "/content",
+                                         "result_event_id": end.event_id, "text_paths": [""]}]}],
+                insertions=[{"source_event_id": prep.event_id, "target_pointer": "/messages/0/content",
+                             "content": "Tool result: 42"}],
+            )
+            observe(recorder, "model.response", {}, model_call_id=req2.model_call_id)
+    finally:
+        close(recorder)
+    result = reader.check(path, run_id)
+    data = successful(result)
+    check.equal([row["id"] for row in data["items"]], ITEM_IDS)
+    check.equal(data["status"], expected_status)
+    check.equal(items(result)["links"]["status"], expected_status)

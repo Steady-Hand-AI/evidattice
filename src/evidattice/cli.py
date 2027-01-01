@@ -9,7 +9,10 @@ from ._inspect_common import (DEFAULT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, RECORDING_
                               InspectionError, encode, error_envelope, select_recording,
                               validate_id, validate_int, validate_path, validate_timeout)
 from ._inspect_diagnostics import FORMAT as DIAGNOSTIC_FORMAT
+from ._inspect_gate import _VALID_BOUNDARY_SETS
+from ._inspect_query import _validate_params, _validate_sql
 from ._inspect_text import render
+from ._snapshot import _validate_output_target
 
 
 _HELP = "See evidattice --help."
@@ -34,10 +37,11 @@ _START = f"""Inspect a schema 6 recording
 
 Record
   evidattice proxy --record DIR/ -- SERVER_COMMAND ...   one MCP server, no code change
-  from evidattice.easy import AgentRecorder               your own host
+  from evidattice import AgentRecorder                    your own host
 
 Agents
   evidattice mcp FILE                    read-only MCP server (needs evidattice[mcp])
+  https://github.com/Steady-Hand-AI/evidattice/blob/{__version__}/docs/agent-setup.md
 
 runs, check, turns, explain, doctor, payload, slice, sql, gate and snapshot
 can select the newest recording from a directory and print its path on stderr.
@@ -168,7 +172,7 @@ def _parser():
                     text_help="Render readable labels and machine IDs.")
     turns.add_argument("--last", action="store_true", help="Select the latest matching recorded turn.")
     for name, text in (("condition-key", "Only turns with this exact condition key."),
-                       ("host-outcome", "Only turns with this host outcome: returned, error or cancelled."),
+                       ("host-outcome", "Only turns with this host outcome: returned, error, cancelled, passed, failed, skipped or rerun."),
                        ("capture-state", "Only turns with this capture state: complete, partial or unknown.")):
         turns.add_argument("--" + name, help=text)
     for name, text in (("tool-error", "a tool, protocol, transport, timeout or local error"),
@@ -310,17 +314,68 @@ def _filters(args):
     return result
 
 
-def _validate_scoped(args):
+def _is_text_mode(args):
+    return args is not None and (getattr(args, "text", False) or (args.command == "doctor" and not args.json))
+
+
+def _read_budget(args):
+    budget = args.max_output_bytes
+    if _is_text_mode(args):
+        return max(budget, DEFAULT_OUTPUT_BYTES)
+    return budget
+
+
+def _validate_args(args):
+    if args.command == "schema":
+        return
+    if args.command == "snapshot":
+        validate_timeout(args.timeout)
+        validate_path(args.database)
+        _validate_output_target(args.output)
+        return
+    validate_int(args.max_output_bytes, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
     validate_timeout(args.timeout)
     validate_path(args.database)
-    validate_int(args.max_output_bytes, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
+    if args.command == "runs":
+        validate_int(args.limit, 1, 200, "limit")
+        return
+    if args.command == "sql":
+        validate_int(args.limit, 1, 1000, "limit")
+        _validate_sql(args.sql)
+        _validate_params(_params(args.params))
+        if args.no_content:
+            raise InspectionError("content_disabled", "no_content",
+                                  "Explicit content access is disabled by this output policy.")
+        return
+    if args.command == "gate":
+        if args.run is not None:
+            validate_id(args.run, "run_id")
+        expect = _expect(args.expect)
+        if expect is not None and frozenset(expect) not in _VALID_BOUNDARY_SETS:
+            raise InspectionError(
+                "invalid_request", "invalid_expect",
+                "gate requires distinct expected boundaries forming a valid profile "
+                "(model+host[+mcp], mcp, or host). Omit expect to infer from the recording.",
+            )
+        names = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
+        minima = {name: getattr(args, "min_" + name) for name in names if getattr(args, "min_" + name) is not None}
+        if minima:
+            for value in minima.values():
+                validate_int(value, 0, 2**63 - 1, "min_activity")
+            if not any(value > 0 for value in minima.values()):
+                raise InspectionError("invalid_request", "invalid_activity",
+                                      "At least one activity minimum must be positive.")
+            if expect is not None and "model" in expect and not any(value > 0 for name, value in minima.items() if name != "turns"):
+                raise InspectionError("invalid_request", "invalid_activity",
+                                      "At least one non-turn activity minimum must be positive; for example --min-answer-occurrences 1.")
+        return
     if args.run is not None:
         validate_id(args.run, "run_id")
     if args.command == "turns":
         validate_int(args.limit, 1, 200, "limit")
-        _filters(args)
         if args.last and args.cursor is not None:
             raise InspectionError("invalid_request", "invalid_last", "--last cannot be combined with --cursor.")
+        _filters(args)
     elif args.command == "check":
         _expect(args.expect)
     elif args.command == "explain":
@@ -336,6 +391,9 @@ def _validate_scoped(args):
         validate_id(args.artifact_id, "artifact_id")
         validate_int(args.offset, 0, 2 ** 63 - 1, "offset")
         validate_int(args.max_bytes, 4, 65_536, "max_bytes")
+        if args.no_content:
+            raise InspectionError("content_disabled", "no_content",
+                                  "Explicit content access is disabled by this output policy.")
     elif args.command == "slice":
         validate_id(args.request_event_id, "request_event_id")
         validate_int(args.limit, 1, 1000, "limit")
@@ -343,7 +401,7 @@ def _validate_scoped(args):
 
 
 def _scoped(args, run_id):
-    common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content, "timeout": args.timeout}
+    common = {"max_output_bytes": _read_budget(args), "no_content": args.no_content, "timeout": args.timeout}
     if args.command == "check":
         return inspect.check(args.database, run_id, _expect(args.expect), **common)
     if args.command == "turns":
@@ -382,22 +440,16 @@ def _dispatch(args):
     if args.command == "gate":
         names = ("turns", "model_requests", "model_responses", "decisions", "tool_calls", "answer_occurrences")
         minima = {name: getattr(args, "min_" + name) for name in names if getattr(args, "min_" + name) is not None}
-        budget = args.max_output_bytes
-        if args.text:
-            validate_int(budget, 1024, MAX_OUTPUT_BYTES, "max_output_bytes")
-            # Fit the completed evaluator result separately from the text view.
-            budget = max(budget, DEFAULT_OUTPUT_BYTES)
         return inspect.gate(args.database, args.run, expect=_expect(args.expect),
                             min_activity=minima or None,
-                            answers=args.answers, timeout=args.timeout, max_output_bytes=budget)
-    common = {"max_output_bytes": args.max_output_bytes, "no_content": args.no_content}
+                            answers=args.answers, timeout=args.timeout, max_output_bytes=_read_budget(args))
+    common = {"max_output_bytes": _read_budget(args), "no_content": args.no_content}
     if args.command == "runs":
         return inspect.runs(args.database, limit=args.limit, cursor=args.cursor, timeout=args.timeout,
                             _text=args.text, **common)
     if args.command == "sql":
         return inspect.query(args.database, args.sql, _params(args.params), limit=args.limit,
                              timeout=args.timeout, **common)
-    _validate_scoped(args)
     if args.command == "payload" and args.no_content:
         return error_envelope("payload", "content_disabled", "no_content", "Explicit content access is disabled by this output policy.")
     return _scoped(args, args.run)
@@ -423,7 +475,7 @@ def _call_numbers(args, result):
     try:
         # The optional label uses one more bounded read with its own deadline.
         overview = inspect.explain(args.database, result["scope"]["run_id"], result["data"]["turn"]["turn_id"],
-                                   max_output_bytes=args.max_output_bytes, no_content=True, timeout=args.timeout)
+                                   max_output_bytes=_read_budget(args), no_content=True, timeout=args.timeout)
     except InspectionError as error:
         if error.code == "incompatible_schema":
             raise
@@ -470,6 +522,7 @@ def main():
                 from ._mcp_inspect import serve
                 serve(args.database, allow_content=args.allow_content)
                 return 0
+            _validate_args(args)
             if hasattr(args, "database"):
                 selected_path = _select_recording(args.database)
                 if selected_path is not None:
@@ -488,7 +541,7 @@ def main():
             return exit_status(result)
         if operation == "diagnose":
             result["format"] = DIAGNOSTIC_FORMAT
-        as_text = args is not None and (getattr(args, "text", False) or (args.command == "doctor" and not args.json))
+        as_text = _is_text_mode(args)
         if as_text:
             budget = args.max_output_bytes
             if not 1024 <= budget <= MAX_OUTPUT_BYTES:

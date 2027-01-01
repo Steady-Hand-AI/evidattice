@@ -227,6 +227,36 @@ def _publish_overwrite(staged, requested, destination, expected_id, ctx):
         )
 
 
+def _validate_output_target(output):
+    destination = validate_path(output)
+    raw = os.fspath(output)
+    separators = tuple(sep for sep in ("/", os.sep, os.altsep) if sep)
+    if (
+        raw.endswith(separators)
+        or raw in {".", ".."}
+        or any(raw.endswith(sep + dot) for sep in separators for dot in (".", ".."))
+    ):
+        raise InspectionError("invalid_request", "unsafe_destination",
+                              "The snapshot destination must be a file path, not a directory.")
+    requested = Path(raw).absolute()
+    try:
+        req_stat = requested.lstat()
+    except OSError:
+        req_stat = None
+    if req_stat is not None and stat.S_ISDIR(req_stat.st_mode):
+        raise InspectionError("invalid_request", "unsafe_destination",
+                              "The snapshot destination must be a file path, not a directory.")
+    if req_stat is None or not stat.S_ISLNK(req_stat.st_mode):
+        try:
+            dest_stat = destination.lstat()
+        except OSError:
+            dest_stat = None
+        if dest_stat is not None and stat.S_ISDIR(dest_stat.st_mode):
+            raise InspectionError("invalid_request", "unsafe_destination",
+                                  "The snapshot destination must be a file path, not a directory.")
+    return destination, requested
+
+
 def snapshot(path, output, *, timeout=10.0, overwrite=False):
     """Make a verified portable copy and publish it exclusively or safely replace it.
 
@@ -241,7 +271,8 @@ def snapshot(path, output, *, timeout=10.0, overwrite=False):
     try:
         timeout = validate_timeout(timeout)
         validate_bool(overwrite, "overwrite")
-        source, destination = validate_path(path), validate_path(output)
+        source = validate_path(path)
+        destination, requested = _validate_output_target(output)
         selected = select_recording(source)
         if selected is not None:
             source = selected
@@ -253,7 +284,6 @@ def snapshot(path, output, *, timeout=10.0, overwrite=False):
         open_read(ctx, source)
         # Force an actual source read before inspecting prospective output names.
         ctx.connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-        requested = Path(os.fspath(output)).absolute()
         paths = _destination_paths(destination)
         requested_paths = _destination_paths(requested)
         expected_id = None

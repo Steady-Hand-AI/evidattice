@@ -439,3 +439,23 @@ def test_clean_stdio_eof_exits_without_nonprotocol_output(recording, tmp_path):
     check.equal(child.stdout, "", msg="The idle server produces no banner or other nonprotocol stdout.")
     check.equal(child.stderr, "", msg="Clean shutdown has no traceback or cleanup error.")
     check.equal(inventory(path), before, msg="Even startup/shutdown alone cannot create SQLite sidecars.")
+
+
+def test_mcp_rejects_null_required_arguments_and_exposes_synced_metadata(recording):
+    from evidattice._mcp_inspect import _FILTERS, _TOOLS
+
+    path, _ = recording
+    handle = _Recording(path, allow_content=True)
+    for tool_name, field in (("explain_turn", "turn_id"), ("trace_back", "request_event_id"), ("read_payload", "artifact_id")):
+        result = handle.call(tool_name, {field: None})
+        assert result["ok"] is False and result["data"] is None, (tool_name, result)
+        assert (result["error"]["code"], result["error"]["reason"]) == ("invalid_request", "invalid_arguments"), (tool_name, result)
+        assert field in result["error"]["message"]
+
+    outcome_desc = _FILTERS["properties"]["host_outcome"]["description"]
+    for outcome in ("returned", "error", "cancelled", "passed", "failed", "skipped", "rerun"):
+        assert outcome in outcome_desc, outcome
+    gate_desc = _TOOLS["gate"][2]
+    for term in ("model_responses", "decision_accountability", "run_open"):
+        assert term in gate_desc, term
+    assert "unanswered_decision" in _TOOLS["summarize_problems"][2]

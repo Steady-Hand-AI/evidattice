@@ -8,6 +8,16 @@ from ._inspect_relations import answer_rows, artifact_row, association_diagnosti
 
 
 TABLES = ("runs", "turns", "events", "operations", "links", "artifacts", "members", "answers")
+_TABLE_IDENTITY_FIELD = {
+    "runs": "run_id",
+    "turns": "turn_id",
+    "events": "event_id",
+    "operations": "operation_id",
+    "links": "link_id",
+    "artifacts": "artifact_id",
+    "members": "request_event_id",
+    "answers": "request_event_id",
+}
 
 
 def _slice(ctx, request_event_id, limit, max_depth):
@@ -280,7 +290,7 @@ def _slice(ctx, request_event_id, limit, max_depth):
             candidates = [index for index, row in enumerate(rows) if table != "events" or row["event_id"] != request_event_id]
             if candidates:
                 row = rows.pop(candidates[-1])
-                identity = row.get("artifact_id") or row.get("operation_id") or row.get("event_id") or row.get("link_id") or row.get("request_event_id") or row.get("turn_id") or row["run_id"]
+                identity = row.get(_TABLE_IDENTITY_FIELD[table]) or row["run_id"]
                 problem(table.rstrip("s"), identity, 0, "byte_limit", cutoff=True)
                 return True
         if frontier:

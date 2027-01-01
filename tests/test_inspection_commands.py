@@ -657,3 +657,43 @@ print(json.dumps({"prefix":sys.prefix,"package":evidattice.__file__,"cli":evidat
     check.equal(observed["version"], "0.6.0", msg="The subprocess exercises this release version.")
     check.equal(importlib.metadata.version("evidattice"), observed["version"],
                 msg="The direct Python test and isolated CLI probe identify the same installed version.")
+
+
+@pytest.mark.parametrize("args,operation,expected_format", [
+    (["runs", "DIR", "--limit", "0"], "runs", "mfr.inspect/1"),
+    (["turns", "DIR", "--capture-state", "bogus"], "find_turns", "mfr.inspect/1"),
+    (["turns", "DIR", "--last", "--cursor", "abc"], "find_turns", "mfr.inspect/1"),
+    (["check", "DIR", "--expect", "model,invalid"], "check", "mfr.inspect/1"),
+    (["gate", "DIR", "--min-turns", "0"], "gate", "mfr.inspect/1"),
+    (["gate", "DIR", "--expect", "model"], "gate", "mfr.inspect/1"),
+    (["doctor", "DIR", "--limit", "0", "--json"], "diagnose", "mfr.diagnose/1"),
+    (["explain", "DIR", "--turn", ""], "explain", "mfr.inspect/1"),
+    (["payload", "DIR", "art", "--offset", "-1"], "payload", "mfr.inspect/1"),
+    (["slice", "DIR", "ev", "--max-depth", "13"], "slice", "mfr.inspect/1"),
+    (["sql", "DIR", "SELECT 1", "--params", "{"], "query", "mfr.inspect/1"),
+    (["snapshot", "DIR", "OUT", "--timeout", "0"], "snapshot", "mfr.inspect/1"),
+    (["snapshot", "DIR", "NEWDIR/"], "snapshot", "mfr.inspect/1"),
+])
+def test_cli_validates_scalar_flags_before_directory_selection(command_recording, args, operation, expected_format):
+    path, _, cwd = command_recording
+    empty_dir = cwd / "empty-dir"
+    empty_dir.mkdir()
+    valid_dir = cwd / "valid-dir"
+    valid_dir.mkdir()
+    shutil.copyfile(path, valid_dir / "rec.sqlite")
+    for folder in (empty_dir, valid_dir):
+        rewritten = [
+            str(folder) if token == "DIR"
+            else str(cwd / "out.sqlite") if token == "OUT"
+            else str(cwd / "new-dir") + os.sep if token == "NEWDIR/"
+            else token
+            for token in args
+        ]
+        process = _installed(cwd, *rewritten)
+        assert process.returncode == 1, (folder, rewritten, process.stdout, process.stderr)
+        assert process.stderr == "", (folder, rewritten, process.stderr)
+        result = json.loads(process.stdout)
+        assert result["ok"] is False and result["operation"] == operation
+        assert result["format"] == expected_format
+        assert result["error"]["code"] == "invalid_request"
+        assert not (cwd / "new-dir").exists()
