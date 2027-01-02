@@ -241,11 +241,30 @@ class _ControllerRecorder:
         self._attempts: dict[str, int] = {}
         self._closed = False
 
+    def _wait_for_capacity(self, recorder: Recorder) -> None:
+        if not recorder._in_creator_process():
+            return
+        raw: Any = recorder
+        item_hwm = max(1, raw._limits["ordinary_items"] // 2)
+        byte_hwm = max(1, raw._limits["ordinary_bytes"] // 2)
+        deadline = time.monotonic() + 30.0
+        with recorder._condition:
+            while (
+                recorder._state == "accepting"
+                and raw._ordinary_slots > 0
+                and (raw._ordinary_slots >= item_hwm or raw._ordinary_bytes >= byte_hwm)
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                recorder._condition.wait(min(0.25, remaining))
+
     def _start_attempt(self, recorder: Recorder, worker_id: str, nodeid: str) -> _Attempt:
         attempt_index = self._attempts.get(nodeid, 0)
         self._attempts[nodeid] = attempt_index + 1
         safe_nodeid = nodeid.encode("utf-8", errors="replace").decode("utf-8")
         safe_worker = worker_id.encode("utf-8", errors="replace").decode("utf-8")
+        self._wait_for_capacity(recorder)
         receipt = recorder._enter_turn(
             safe_nodeid, None, {"worker": safe_worker}, _bounded_control(safe_nodeid), attempt_index,
         )
@@ -261,6 +280,7 @@ class _ControllerRecorder:
                     kind = entry.get("kind")
                     if kind == "host.operation" or kind == "host.measurement" or kind == "host.check":
                         payload = entry.get("payload", MISSING) if entry.get("has_payload") else MISSING
+                        self._wait_for_capacity(recorder)
                         recorder.observe(kind, scope=scope, payload=payload, facts=entry.get("facts"))
 
     def _record_phase(self, recorder: Recorder, attempt: _Attempt, when: str, outcome: str, duration: float) -> None:
@@ -268,6 +288,7 @@ class _ControllerRecorder:
         if outcome == "rerun":
             attempt.is_rerun = True
             if attempt.scope is not None:
+                self._wait_for_capacity(recorder)
                 recorder.observe("host.operation", scope=attempt.scope, facts={
                     "name": f"pytest.{when}", "state": "skip", "rerun": True, "duration_ms": duration_ms,
                 })
@@ -277,6 +298,7 @@ class _ControllerRecorder:
         if (when == "call" or outcome in ("failed", "skipped")) and attempt.scope is not None:
             state = _PHASE_STATES.get(outcome)
             if state is not None:
+                self._wait_for_capacity(recorder)
                 recorder.observe("host.operation", scope=attempt.scope, facts={
                     "name": f"pytest.{when}", "state": state, "duration_ms": duration_ms,
                 })
@@ -288,6 +310,7 @@ class _ControllerRecorder:
             return
         host_outcome = ("rerun" if (attempt.is_rerun or outcome == "rerun")
                         else "failed" if attempt.failed else "skipped" if attempt.skipped else "passed")
+        self._wait_for_capacity(recorder)
         recorder._exit_turn(attempt.scope, host_outcome)
 
     def _process_report(
@@ -379,7 +402,7 @@ class _ControllerRecorder:
         self._active.clear()
         if self._recorder is not None:
             try:
-                self._recorder.close()
+                self._recorder.close(timeout=30.0)
             except Exception:
                 _logger.warning("Evidattice could not close the pytest recording.")
 
@@ -410,6 +433,7 @@ def pytest_configure(config: pytest.Config) -> None:
             capture="content",
             coverage={"producers": {"model": None, "host": "evidattice.pytest", "mcp": None}},
             environment={"runner": "pytest"},
+            limits={"ordinary_items": 4096, "batch_items": 256},
             mode="append",
         )
     )

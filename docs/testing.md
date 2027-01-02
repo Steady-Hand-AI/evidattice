@@ -28,7 +28,7 @@ Signature: `assert_evidence(path="evidattice.sqlite", *, run=None, run_id=None, 
 
 Evidattice registers a controller-only `pytest11` plugin (`evidattice.pytest_scope`) that remains inert unless `--evidattice-recording=PATH` is passed (accepting a `.sqlite` file or directory and appending runs by default). Under `pytest-xdist`, workers write zero SQLite files — staged events travel back to the single controller recorder via pytest's native `report.user_properties`.
 
-When `--evidattice-recording=DIR/` is used, `pytest_configure` validates the target path upfront and the plugin buffers session reports until `pytest_sessionfinish`, avoiding SQLite lock contention and verdict shadowing with in-test `AgentRecorder` or `BehaviorRecorder` instances targeting the same directory. Standalone `BehaviorRecorder()` defaults to `"evidattice.sqlite"`, resolves directories to `<dir>/evidattice.sqlite`, and accepts `path=None` or `enabled=False` as a zero-file no-op mode.
+When `--evidattice-recording=DIR/` is used, `pytest_configure` validates the target path upfront and the plugin buffers session reports until `pytest_sessionfinish`, avoiding SQLite lock contention and verdict shadowing with in-test `AgentRecorder` or `BehaviorRecorder` instances targeting the same directory. Standalone `BehaviorRecorder()` defaults to `"evidattice.sqlite"`, resolves directories to `<dir>/evidattice.sqlite`, accepts `path=None` or `enabled=False` as a zero-file no-op mode, and accepts optional `limits=` to override its buffered batch defaults.
 
 Request the built-in `evidattice_scenario` fixture in any test to record schema 6 host observations alongside pytest's own phase events:
 

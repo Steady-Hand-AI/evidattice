@@ -452,3 +452,94 @@ def test_eager_control_validation_rich_payloads_and_opaque_containment(tmp_path)
             assert c_res.status == "rejected" and c_res.reason == "invalid_input"
     assert body_ran
     assert _no_sidecars(opaque_path)
+
+
+def test_fast_loop_backpressure_explicit_limits_and_eager_validation(tmp_path):
+    from types import MappingProxyType
+    from evidattice import _config, assert_evidence
+
+    # Core DEFAULT_LIMITS remain untouched.
+    assert _config.DEFAULT_LIMITS["ordinary_items"] == 256
+    assert _config.DEFAULT_LIMITS["batch_items"] == 64
+
+    # 1. Default BehaviorRecorder tight 400-scenario loop records 100% cleanly via backpressure.
+    fast_path = tmp_path / "fast_loop.sqlite"
+    rec = BehaviorRecorder(fast_path)
+    for idx in range(400):
+        with rec.scenario(f"sc_{idx}") as sc:
+            assert sc.measure("step", idx).status == "accepted"
+            assert sc.check("ok", "pass", payload={"i": idx}).status == "accepted"
+    closed = rec.close()
+    assert closed is not None and closed.writer_stopped and closed.portable and closed.run_close_state == "clean"
+    health = rec.health()
+    assert health is not None
+    assert health.dropped_events == 0
+    assert health.reason_counts["capacity"] == 0
+    assert health.reason_counts["body_omitted"] == 0
+    assert health.reason_counts["turn_update_lost"] == 0
+    assert _no_sidecars(fast_path)
+
+    with _open_ro(fast_path) as db:
+        close_state, dropped, writer_errors, policy_json = db.execute(
+            "SELECT close_state, dropped_events, writer_errors, policy_json FROM runs"
+        ).fetchone()
+        policy = json.loads(policy_json)
+        assert (close_state, dropped, writer_errors) == ("clean", 0, 0)
+        assert policy["limits"]["ordinary_items"] == 4096
+        assert policy["limits"]["batch_items"] == 256
+        assert policy["health"]["reason_counts"]["capacity"] == 0
+        assert db.execute(
+            "SELECT count(*) FROM turns WHERE host_outcome='returned' AND capture_state='complete'"
+        ).fetchone() == (400,)
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (800,)
+        assert db.execute("SELECT count(*) FROM operations").fetchone() == (0,)
+
+    gated = assert_evidence(rec)
+    assert gated["scope"]["run_id"] == rec.run_id and gated["data"]["status"] == "pass"
+
+    # 2. Explicit limits= remains strictly non-blocking (both ordinary_bytes=1 and ordinary_items=1).
+    bytes_path = tmp_path / "explicit_bytes.sqlite"
+    with BehaviorRecorder(bytes_path, limits={"ordinary_bytes": 1}) as limited_bytes:
+        with limited_bytes.scenario("capped") as sc:
+            sc.check("ok", "pass")
+        lb_health = limited_bytes.health()
+        assert lb_health is not None
+        assert lb_health.ordinary.max_bytes == 1
+        assert lb_health.reason_counts["capacity"] > 0
+
+    items_path = tmp_path / "explicit_items.sqlite"
+    with BehaviorRecorder(items_path, limits={"ordinary_items": 1}) as limited_items:
+        with limited_items.scenario("capped-items") as sc:
+            for idx in range(64):
+                sc.check(f"c_{idx}", "pass")
+        li_health = limited_items.health()
+        assert li_health is not None
+        assert li_health.ordinary.max_slots == 1
+        assert li_health.reason_counts["capacity"] > 0
+
+    proxy_path = tmp_path / "explicit_proxy.sqlite"
+    with BehaviorRecorder(proxy_path, limits=MappingProxyType({"ordinary_items": 32})) as proxy_rec:
+        p_health = proxy_rec.health()
+        assert p_health is not None and p_health.ordinary.max_slots == 32
+        with proxy_rec.scenario("proxy") as sc:
+            assert sc.check("ok", "pass").status == "accepted"
+    assert assert_evidence(proxy_rec)["data"]["status"] == "pass"
+
+    # 3. Invalid limits= raises ValueError eagerly with zero directory creation in active and disabled modes.
+    missing_dir = tmp_path / "no_dir_created"
+    for bad_limits in (
+        {"ordinary_items": 0},
+        {"ordinary_items": -1},
+        {"ordinary_items": True},
+        {"ordinary_items": 1.5},
+        {"unsupported_key": 1},
+        "not-a-mapping",
+        [("ordinary_items", 1)],
+    ):
+        with pytest.raises(ValueError):
+            BehaviorRecorder(str(missing_dir) + os.sep, limits=bad_limits)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            BehaviorRecorder(str(missing_dir) + os.sep, limits=bad_limits, enabled=False)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            BehaviorRecorder(None, limits=bad_limits)  # type: ignore[arg-type]
+    assert not missing_dir.exists()

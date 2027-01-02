@@ -14,7 +14,7 @@ import time
 from types import TracebackType
 from typing import Any, Literal
 
-from ._config import boolean, choice, timeout_seconds
+from ._config import boolean, choice, limits_config, timeout_seconds
 from ._recorder import Recorder
 from ._types import CaptureResult, CaptureScope, CloseResult, Health, _CaptureMode, _JSONValue
 from ._values import (
@@ -60,11 +60,13 @@ class BehaviorRecorder:
         capture: _CaptureMode = "content",
         mode: Literal["append", "exclusive", "overwrite"] = "append",
         environment: _JSONValue = None,
+        limits: Mapping[str, int] | None = None,
         enabled: bool = True,
     ) -> None:
         boolean(enabled, "enabled")
         choice(capture, ("content", "metadata"), "capture mode")
         choice(mode, ("append", "exclusive", "overwrite"), "mode")
+        limits_config(limits)
         frozen_env = freeze({} if environment is None else environment)
         if frozen_env is MISSING:
             raise ValueError("environment must be declared JSON")
@@ -76,20 +78,43 @@ class BehaviorRecorder:
         self._lock = Lock()
         self._active_scenarios: int = 0
         self._closed: bool = False
+        self._backpressure: bool = limits is None
         self._recorder: Recorder | None
         self._path: Path | None
         if not enabled or path is None:
             self._recorder = None
             self._path = None
         else:
+            effective_limits: Mapping[str, int] = (
+                {"ordinary_items": 4096, "batch_items": 256} if limits is None else limits
+            )
             self._recorder = Recorder(
                 path,
                 capture=capture,
                 coverage={"producers": {"model": None, "host": "evidattice.behavior", "mcp": None}},
                 environment=frozen_env,
+                limits=effective_limits,
                 mode=mode,
             )
             self._path = self._recorder.path
+
+    def _wait_for_capacity(self, recorder: Recorder) -> None:
+        if not self._backpressure or not recorder._in_creator_process():
+            return
+        raw: Any = recorder
+        item_hwm = max(1, raw._limits["ordinary_items"] // 2)
+        byte_hwm = max(1, raw._limits["ordinary_bytes"] // 2)
+        deadline = time.monotonic() + 30.0
+        with recorder._condition:
+            while (
+                recorder._state == "accepting"
+                and raw._ordinary_slots > 0
+                and (raw._ordinary_slots >= item_hwm or raw._ordinary_bytes >= byte_hwm)
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                recorder._condition.wait(min(0.25, remaining))
 
     def _require_owner(self) -> None:
         if os.getpid() != self._pid:
@@ -146,6 +171,7 @@ class BehaviorRecorder:
                     with self._lock:
                         active._active = False
             else:
+                self._wait_for_capacity(self._recorder)
                 with self._recorder.turn(name, conditions=merged, dataset_item_id=name,
                                          repeat_index=repeat_index) as entered:
                     active = _Scenario(self, entered.scope, entered.receipt.turn_id)
@@ -154,6 +180,7 @@ class BehaviorRecorder:
                     finally:
                         with self._lock:
                             active._active = False
+                        self._wait_for_capacity(self._recorder)
         finally:
             with self._lock:
                 self._active_scenarios -= 1
@@ -210,6 +237,7 @@ class _Scenario:
         if recorder is None or self._scope is None:
             return CaptureResult("rejected", "recorder_closed", turn_id=None)
         try:
+            self._owner._wait_for_capacity(recorder)
             return recorder.observe(kind, scope=self._scope, payload=_prepare_payload(payload), facts=facts)
         except Exception:
             _logger.warning("Evidattice could not record behavior observation %r.", kind)

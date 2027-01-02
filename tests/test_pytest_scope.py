@@ -670,3 +670,146 @@ def test_behavior_recorder_shared_dir_inside_pytest_both_orders(tmp_path: Path) 
         assert outer_gate["data"]["status"] == ("fail" if mode_order == "pass_inner_fail_outer" else "pass")
         inner_gate = inspect.gate(rec_dir, run_id=inner_run_id)
         assert inner_gate["ok"] and inner_gate["data"]["status"] == inner_state
+
+
+def test_large_suite_and_high_volume_staged_checks_scale_without_drops(tmp_path: Path) -> None:
+    import types
+    from evidattice import _config, inspect
+    from evidattice.pytest_scope import _ControllerRecorder, _EVENTS_PROPERTY
+
+    # Core DEFAULT_LIMITS remain untouched.
+    assert _config.DEFAULT_LIMITS["ordinary_items"] == 256
+    assert _config.DEFAULT_LIMITS["batch_items"] == 64
+
+    # 1. Live pytest session targeting a shared directory with 300 parametrized tests,
+    #    1 test staging 300 checks, and 1 test running a 400-scenario BehaviorRecorder loop.
+    suite, rec_dir = tmp_path / "large_suite", tmp_path / "large_rec"
+    rec_dir.mkdir()
+    _write_suite(suite, "test_large_scale.py", f"""
+        import os
+        import pytest
+        from evidattice import BehaviorRecorder, assert_evidence
+
+        REC_DIR = {str(rec_dir)!r} + os.sep
+
+        @pytest.mark.parametrize("idx", range(300))
+        def test_many(idx):
+            assert idx >= 0
+
+        def test_many_staged_checks(evidattice_scenario):
+            for idx in range(300):
+                evidattice_scenario.check(f"chk_{{idx}}", "pass", payload={{"i": idx}})
+
+        def test_in_test_behavior_fast_loop():
+            with BehaviorRecorder(REC_DIR) as rec:
+                for idx in range(400):
+                    with rec.scenario(f"beh_{{idx}}") as sc:
+                        assert sc.check("ok", "pass", payload={{"i": idx}}).status == "accepted"
+            gated = assert_evidence(rec)
+            assert gated["scope"]["run_id"] == rec.run_id and gated["data"]["status"] == "pass"
+    """)
+    live_db = rec_dir / "evidattice.sqlite"
+    res = _run_pytest(suite, f"--evidattice-recording={rec_dir}{os.sep}", "test_large_scale.py")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    with _open_v6(live_db) as db:
+        runs = db.execute(
+            "SELECT run_id, close_state, dropped_events, writer_errors, coverage_json, policy_json "
+            "FROM runs ORDER BY rowid"
+        ).fetchall()
+        assert len(runs) == 2
+        assert [json.loads(r[4])["producers"]["host"] for r in runs] == ["evidattice.behavior", "evidattice.pytest"]
+        beh_run_id, pytest_run_id = runs[0][0], runs[1][0]
+        for _, close_state, dropped, writer_errors, _, policy_json in runs:
+            policy = json.loads(policy_json)
+            assert (close_state, dropped, writer_errors) == ("clean", 0, 0)
+            assert policy["limits"]["ordinary_items"] == 4096
+            assert policy["limits"]["batch_items"] == 256
+            reasons = policy["health"]["reason_counts"]
+            assert reasons["capacity"] == 0
+            assert reasons["partial"] == 0
+            assert reasons["turn_update_lost"] == 0
+        assert db.execute("SELECT count(*) FROM artifacts WHERE omitted_reason='capacity'").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM turns WHERE run_id=? AND host_outcome='returned' AND capture_state='complete'",
+            (beh_run_id,),
+        ).fetchone() == (400,)
+        assert db.execute(
+            "SELECT count(*) FROM turns WHERE run_id=? AND host_outcome='passed' AND capture_state='complete'",
+            (pytest_run_id,),
+        ).fetchone() == (302,)
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE run_id=? AND kind='host.operation'",
+            (pytest_run_id,),
+        ).fetchone() == (302,)
+        assert db.execute(
+            "SELECT count(*) FROM events e JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_id=e.payload_ref "
+            "WHERE e.run_id=? AND e.kind='host.check' AND a.body_text IS NOT NULL",
+            (pytest_run_id,),
+        ).fetchone() == (300,)
+
+    live_gate = inspect.gate(rec_dir)
+    assert live_gate["ok"] and live_gate["scope"]["run_id"] == pytest_run_id and live_gate["data"]["status"] == "pass"
+    beh_gate = inspect.gate(rec_dir, run_id=beh_run_id)
+    assert beh_gate["ok"] and beh_gate["data"]["status"] == "pass"
+
+    # 2. Direct _ControllerRecorder(rec) with default 256-slot Recorder over 350 tests + 300 staged checks.
+    direct_dir = tmp_path / "direct_rec"
+    direct_dir.mkdir()
+    direct_db = direct_dir / "direct_scale.sqlite"
+    rec = Recorder(
+        direct_db,
+        capture="content",
+        coverage={"producers": {"model": None, "host": "evidattice.pytest", "mcp": None}},
+    )
+    controller = _ControllerRecorder(rec)
+    for idx in range(350):
+        nodeid = f"test_direct.py::test_case[{idx}]"
+        for when in ("setup", "call", "teardown"):
+            controller.pytest_runtest_logreport(
+                types.SimpleNamespace(nodeid=nodeid, when=when, outcome="passed", duration=0.001, user_properties=[])
+            )
+    staged = [
+        {"kind": "host.check", "has_payload": True, "payload": {"i": idx}, "facts": {"name": f"chk_{idx}", "state": "pass"}}
+        for idx in range(300)
+    ]
+    for when, props in (
+        ("setup", []),
+        ("call", [(_EVENTS_PROPERTY, staged)]),
+        ("teardown", []),
+    ):
+        controller.pytest_runtest_logreport(
+            types.SimpleNamespace(
+                nodeid="test_direct.py::test_staged", when=when, outcome="passed", duration=0.001, user_properties=props,
+            )
+        )
+    controller.close()
+
+    health = rec.health()
+    assert health.dropped_events == 0
+    assert health.reason_counts["capacity"] == 0
+    assert health.reason_counts["partial"] == 0
+    assert health.reason_counts["turn_update_lost"] == 0
+
+    with _open_v6(direct_db) as db:
+        close_state, dropped, writer_errors, policy_json = db.execute(
+            "SELECT close_state, dropped_events, writer_errors, policy_json FROM runs"
+        ).fetchone()
+        policy = json.loads(policy_json)
+        assert (close_state, dropped, writer_errors) == ("clean", 0, 0)
+        assert policy["limits"] == _config.DEFAULT_LIMITS
+        assert policy["health"]["reason_counts"]["capacity"] == 0
+        assert policy["health"]["reason_counts"]["partial"] == 0
+        assert policy["health"]["reason_counts"]["turn_update_lost"] == 0
+        assert db.execute("SELECT count(*) FROM artifacts WHERE omitted_reason='capacity'").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM turns WHERE host_outcome='passed' AND capture_state='complete'"
+        ).fetchone() == (351,)
+        assert db.execute("SELECT count(*) FROM events WHERE kind='host.operation'").fetchone() == (351,)
+        assert db.execute(
+            "SELECT count(*) FROM events e JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_id=e.payload_ref "
+            "WHERE e.kind='host.check' AND a.body_text IS NOT NULL"
+        ).fetchone() == (300,)
+
+    direct_gate = inspect.gate(direct_db)
+    assert direct_gate["ok"] and direct_gate["data"]["status"] == "pass"
