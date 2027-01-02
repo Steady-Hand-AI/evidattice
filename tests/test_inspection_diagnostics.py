@@ -542,5 +542,32 @@ def test_doctor_observed_wording_empty_cutoff_path_and_unattributed_metadata(tmp
     loc1, loc2 = unattr[0]["location"], unattr[1]["location"]
     assert loc1["event_id"] == op1.event_id and loc1["operation_id"] == op1.operation_id
     assert loc1["name"] == "search" and loc1["status"] == "tool_error"
+    assert "payload_ref" not in loc1 and "result_payload_ref" not in loc1
     assert loc2["event_id"] == op2.event_id and loc2["operation_id"] == op2.operation_id
     assert "name" not in loc2 and "status" not in loc2
+    assert "payload_ref" not in loc2 and "result_payload_ref" not in loc2
+
+    # Content-retained 0-turn proxy recording exposes payload_ref and result_payload_ref metadata IDs without body leaks.
+    content_proxy = tmp_path / "proxy-content.sqlite"
+    req_secret = "PROXY_REQ_ARG_SECRET"
+    res_secret = "PROXY_RES_BODY_SECRET"
+    c_rec = Recorder(
+        content_proxy, capture="content",
+        coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False},
+    )
+    try:
+        op_c = c_rec.start_operation(scope=c_rec.capture_scope(), client_id="c", method="tools/call",
+                                     name="fetch", arguments={"token": req_secret})
+        assert op_c.status == "accepted"
+        assert c_rec.finish_operation(op_c.ticket, status="ok", result={"body": res_secret}).status == "accepted"
+    finally:
+        assert c_rec.close().portable
+    c_diag = inspect.diagnose(content_proxy)
+    assert c_diag["ok"]
+    assert req_secret not in json.dumps(c_diag) and res_secret not in json.dumps(c_diag)
+    c_loc = next(item["location"] for item in c_diag["data"]["diagnostics"] if item["code"] == "unattributed_operation")
+    assert "payload_ref" in c_loc and "result_payload_ref" in c_loc
+    req_payload = inspect.payload(content_proxy, artifact_id=c_loc["payload_ref"])
+    res_payload = inspect.payload(content_proxy, artifact_id=c_loc["result_payload_ref"])
+    assert req_payload["ok"] and req_secret in req_payload["data"]["text"]
+    assert res_payload["ok"] and res_secret in res_payload["data"]["text"]

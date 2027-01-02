@@ -178,6 +178,11 @@ def _slice(ctx, request_event_id, limit, max_depth):
                 problem("link", link["link_id"], depth, answer["association_state"])
             queue("event", link["source_event_id"], depth + 1, True)
             queue("event", link["witness_event_id"], depth + 1, False)
+            if answer.get("origin") == "local" and answer.get("origin_status") == "pass":
+                if answer.get("result_event_id") is not None:
+                    queue("event", answer["result_event_id"], depth + 1, True)
+                if answer.get("dispatch_event_id") is not None:
+                    queue("event", answer["dispatch_event_id"], depth + 1, True)
         # A failed explicit first-witness claim remains evidence even when its
         # handle no longer joins a member. This does not invent an answer row or
         # expand historical claims of a context-only witness request.

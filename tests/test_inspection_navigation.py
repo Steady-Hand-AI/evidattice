@@ -751,3 +751,65 @@ def test_explain_host_events_metadata_only_bounding_and_text_rendering(tmp_path)
     tight_data = success(tight, "explain")
     check.is_true(len(tight_data["host_events"]) < 200)
     check.is_true(any(c["code"] == "byte_limit" for c in tight["cutoffs"]))
+
+
+def test_explain_text_renders_value_type_rerun_payload_ref_and_unassigned_operations(tmp_path):
+    from decimal import Decimal
+    from evidattice import BehaviorRecorder
+    from evidattice._inspect_text import render
+
+    secret = "HOST_EVENT_SECRET_NEVER_IN_TEXT"
+    content_path = tmp_path / "host-content.sqlite"
+    with BehaviorRecorder(content_path, capture="content") as br:
+        with br.scenario("rich-host") as sc:
+            with sc.operation("op_with_payload", payload={"secret": secret}):
+                pass
+            sc.measure("price", Decimal("19.95"), unit="USD", value_type="decimal")
+            sc.check("bare_check", "pass")
+
+    # Add a rerun=True host.operation via core Recorder to test rerun=true rendering.
+    rerun_path = tmp_path / "host-rerun.sqlite"
+    rec = Recorder(rerun_path, capture="content", coverage={"producers": {"model": None, "host": "test.host", "mcp": None}})
+    try:
+        with rec.turn("rerun-turn"):
+            assert rec.observe("host.operation", scope=rec.capture_scope(), payload={"k": secret},
+                               facts={"name": "retry_step", "state": "ok", "rerun": True, "duration_ms": 1.25}).status == "accepted"
+            assert rec.observe("host.operation", scope=rec.capture_scope(),
+                               facts={"name": "normal_step", "state": "ok", "rerun": False}).status == "accepted"
+    finally:
+        assert rec.close().portable
+
+    # Metadata-only BehaviorRecorder omits bodies -> payload_retained=False and no payload_ref= in text.
+    meta_path = tmp_path / "host-meta.sqlite"
+    with BehaviorRecorder(meta_path, capture="metadata") as br:
+        with br.scenario("meta-host") as sc:
+            sc.measure("price", Decimal("19.95"), unit="USD", value_type="decimal")
+
+    c_exp = inspect.explain(content_path)
+    c_events = success(c_exp, "explain")["host_events"]
+    assert [ev["payload_retained"] for ev in c_events] == [True, True, False]
+    c_text = render(c_exp)
+    assert secret not in c_text
+    assert 'value_type="decimal"' in c_text
+    assert f'payload_ref="{c_events[0]["payload_ref"]}"' in c_text
+    assert f'payload_ref="{c_events[1]["payload_ref"]}"' in c_text
+    assert c_events[2]["payload_ref"] not in c_text
+
+    r_exp = inspect.explain(rerun_path)
+    r_events = success(r_exp, "explain")["host_events"]
+    assert [ev["payload_retained"] for ev in r_events] == [True, False]
+    r_text = render(r_exp)
+    assert secret not in r_text
+    assert 'name="retry_step" state="ok" duration_ms=1.25 rerun=true payload_ref=' in r_text
+    assert 'name="normal_step" state="ok"\n' in r_text
+
+    m_exp = inspect.explain(meta_path)
+    m_events = success(m_exp, "explain")["host_events"]
+    assert m_events[0]["payload_retained"] is False
+    m_text = render(m_exp)
+    assert 'value_type="decimal"' in m_text
+    assert "payload_ref=" not in m_text
+
+    # Unassigned operations render clearly in explain --text (canonical INTEGRATION T1 has O0 tools/list).
+    t1_text = render(inspect.explain(INTEGRATION, SYMBOLS["R"], SYMBOLS["T1"]))
+    assert f'Unassigned operation "{SYMBOLS["O0"]}" "tools/list" name=null status="ok"' in t1_text

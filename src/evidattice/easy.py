@@ -705,6 +705,7 @@ class _Binding:
     local: bool = False
     comparable: bool = False
     tool_call_id: str | None = None
+    disposition: bool = False
 
 
 class Conversation:
@@ -835,7 +836,8 @@ class Conversation:
         entry = _Binding(message if address[0] == "identity" else None, decision, result,
                          reason=reason, local=attempt.local,
                          comparable=not attempt.local or attempt._comparable,
-                         tool_call_id=auto_tc)
+                         tool_call_id=auto_tc,
+                         disposition=attempt._disposition)
         previous = self._bindings.get(address)
         if previous is not None:
             if previous.reason == "binding_conflict" or (previous.decision, previous.result) != (decision, result):
@@ -890,6 +892,7 @@ class Conversation:
                     prepared=entry.prepared, content=entry.content, byte_count=0,
                     reason=entry.reason, local=entry.local, comparable=entry.comparable,
                     tool_call_id=auto_tc,
+                    disposition=entry.disposition,
                 )
         return message
 
@@ -947,7 +950,13 @@ class Conversation:
                 reason = reason or entry.reason
                 if reason is None:
                     annotation["bindings"] = [{"decision_event_id": entry.decision.event_id,
-                        "result_event_id": entry.result.event_id if (entry.comparable or entry.prepared is not None) else None, "pointer": "/content",
+                        "result_event_id": (
+                            entry.result.event_id
+                            if (not entry.local or entry.comparable or entry.prepared is not None or entry.disposition)
+                            and _accepted(entry.result)
+                            else None
+                        ),
+                        "pointer": "/content",
                         "text_paths": _text_paths(message.get("content")) if type(message) is dict else None}]
                 if entry.prepared is not None:
                     insertions.append({"source_event_id": entry.prepared.event_id,
@@ -1606,6 +1615,7 @@ class _Choice:
         attempt = _Attempt(self, True)
         attempt.scope = self._disp_scope
         attempt._count = 1
+        attempt._disposition = True
         if _accepted(self._disp_receipt) and self._disp_scope is not None:
             if isinstance(message, Mapping) and "content" in message:
                 content = message["content"]
@@ -1707,6 +1717,7 @@ class _Attempt:
     def __init__(self, choice, local):
         self.choice, self.local, self.scope = choice, local, choice.scope
         self._count, self._single, self._comparable = 0, None, False
+        self._disposition = False
         self._token = self._context = None
         self._active = False
 

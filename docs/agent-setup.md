@@ -317,12 +317,13 @@ Run this sequence whenever `gate` returns `FAIL` (`2`) or `UNKNOWN` (`4`). Avoid
 evidattice gate "$FILE" --json
 evidattice doctor "$FILE" --json
 evidattice turns "$FILE" --json
+evidattice doctor "$FILE" --turn "$TURN_ID" --limit 200 --json
 evidattice explain "$FILE" --turn "$TURN_ID" --json
 evidattice explain "$FILE" --turn "$TURN_ID" --model-call "$CALL_ID" --json
 evidattice payload "$FILE" "$ARTIFACT_ID"
 ```
 
-Over MCP (`evidattice mcp "$FILE"`), the matching tool sequence is `gate` -> `summarize_problems` -> `find_turns` -> `explain_turn` -> `trace_back` -> `read_payload` (with `--allow-content`). For `BehaviorRecorder` and `pytest` recordings, `explain` and MCP `explain_turn` return metadata-only `data.host_events` (`host.operation`, `host.measurement`, `host.check`) and `turns --text` / `explain --text` print `outcome=` and `dataset_item=`. For proxy recordings, `evidattice turns "$FILE" --last --text` shows the latest MCP operation. See [Inspection](inspection.md#investigate-a-demo-recording) and [MCP inspection](mcp-inspection.md#investigate-over-mcp).
+Pass `--turn "$TURN_ID"` and `--limit 200` to `doctor` when the default 50-event summary hits `event_limit`. Over MCP (`evidattice mcp "$FILE"`), the matching tool sequence is `gate` -> `summarize_problems` -> `find_turns` -> `explain_turn` -> `trace_back` -> `read_payload` (with `--allow-content`). For `BehaviorRecorder` and `pytest` recordings, `explain` and MCP `explain_turn` return metadata-only `data.host_events` (`host.operation`, `host.measurement`, `host.check`) and `turns --text` / `explain --text` print `outcome=` and `dataset_item=`. For proxy recordings, `evidattice turns "$FILE" --last --text` shows the latest MCP operation. See [Inspection](inspection.md#investigate-a-demo-recording) and [MCP inspection](mcp-inspection.md#investigate-over-mcp).
 
 ### Recipe 6: Pure-Python behavior recording (Lane 3)
 

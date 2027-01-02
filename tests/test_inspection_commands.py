@@ -719,3 +719,45 @@ def test_cli_validates_scalar_flags_before_directory_selection(command_recording
         assert result["format"] == expected_format
         assert result["error"]["code"] == "invalid_request"
         assert not (cwd / "new-dir").exists()
+
+
+def test_directory_selection_deduplicates_selected_recording_in_text_mode(command_recording):
+    path, _, cwd = command_recording
+    folder = cwd / "text-dir"
+    folder.mkdir()
+    selected = folder / "rec.sqlite"
+    shutil.copyfile(path, selected)
+    expected_line = "Selected recording: " + json.dumps(str(selected.resolve()))
+
+    # Text mode commands print Selected recording: once on stdout and keep stderr clean.
+    for args in (
+        ["doctor", folder],
+        ["doctor", folder, "--text"],
+        ["gate", folder, "--text"],
+        ["check", folder, "--text"],
+        ["turns", folder, "--text"],
+        ["explain", folder, "--last", "--text"],
+        ["runs", folder, "--text"],
+    ):
+        proc = _installed(cwd, *args)
+        assert proc.stderr == "", (args, proc.stderr)
+        assert proc.stdout.count("Selected recording:") == 1, (args, proc.stdout)
+        assert expected_line in proc.stdout, (args, proc.stdout)
+
+    # JSON mode keeps Selected recording: on stderr and compact JSON on stdout.
+    for args in (["doctor", folder, "--json"], ["gate", folder]):
+        proc = _installed(cwd, *args)
+        assert proc.stderr == expected_line + "\n", (args, proc.stderr)
+        assert "Selected recording:" not in proc.stdout
+        assert json.loads(proc.stdout)["ok"] is True
+
+    # Error path in text mode (corrupt file in directory) still prints Selected recording: once on stdout and empty stderr.
+    bad_dir = cwd / "bad-text-dir"
+    bad_dir.mkdir()
+    bad_file = bad_dir / "broken.sqlite"
+    bad_file.write_bytes(b"not a recording")
+    bad_proc = _installed(cwd, "doctor", bad_dir)
+    assert bad_proc.returncode == 3
+    assert bad_proc.stderr == ""
+    assert bad_proc.stdout.count("Selected recording:") == 1
+    assert json.dumps(str(bad_file.resolve())) in bad_proc.stdout

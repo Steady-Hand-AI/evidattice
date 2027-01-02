@@ -2477,3 +2477,71 @@ def test_choice_refuse_defer_hardening_manual_indices_stream_response_and_close_
     sync_wrapper = _ObservedSyncStream(SimpleNamespace(response=sentinel_resp), dummy_call)
     async_wrapper = _ObservedAsyncIterator(SimpleNamespace(response=sentinel_resp), dummy_call)
     assert sync_wrapper.response is sentinel_resp and async_wrapper.response is sentinel_resp
+
+
+@pytest.mark.parametrize('action', ['refuse', 'defer'])
+@pytest.mark.parametrize('order', ['mcp_then_disp', 'disp_then_mcp'])
+def test_nontext_disposition_retains_local_origin_for_mcp_scope(tmp_path, action, order):
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    def run_mcp_call(rec, ch_mcp):
+        with ch_mcp.run() as att:
+            att._invoked()
+            start = rec._recorder.start_operation(
+                scope=att.scope, client_id='tools', method='tools/call',
+                name='remote_lookup', arguments={'q': 'a'},
+                link_basis='host_hook', decision_id=ch_mcp.receipt.decision_id,
+            )
+            assert start.status == 'accepted'
+            end = rec._recorder.finish_operation(start.ticket, status='ok', result='mcp-ok', text_paths=[''])
+            assert end.status == 'accepted'
+            att._finished(end)
+        return att.answer({'role': 'tool', 'tool_call_id': 'tc_mcp', 'content': 'mcp-ok'})
+
+    path = tmp_path / f'mixed-nontext-{action}-{order}.sqlite'
+    with AgentRecorder(path, strict=True) as rec:
+        conv = rec.conversation('mixed')
+        with conv.turn('mixed-turn'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}]}) as call:
+                call.done({'tool_calls': [
+                    {'id': 'tc_mcp', 'name': 'remote_lookup', 'arguments': {'q': 'a'}},
+                    {'id': 'tc_disp', 'name': 'blocked_op', 'arguments': {'x': 1}},
+                ]})
+            ch_mcp, ch_disp = call.choice(call.tool_calls[0]), call.choice(call.tool_calls[1])
+            nontext_reply = {'role': 'tool', 'tool_call_id': 'tc_disp', 'content': {'error': 'policy_blocked', 'code': 403}}
+            if order == 'mcp_then_disp':
+                m_mcp = run_mcp_call(rec, ch_mcp)
+                m_disp = getattr(ch_disp, action)(nontext_reply)
+                replies = [dict(m_mcp), dict(m_disp)]
+            else:
+                m_disp = getattr(ch_disp, action)(nontext_reply)
+                m_mcp = run_mcp_call(rec, ch_mcp)
+                replies = [dict(m_disp), dict(m_mcp)]
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}, *replies]}) as followup:
+                followup.done({'content': 'done'})
+
+    gate_all = ev_inspect.gate(path)
+    assert gate_all['ok'] and gate_all['data']['status'] == 'unknown'
+    disp_w = next(w for w in gate_all['data']['answer_witnesses'] if w['origin'] == 'local')
+    assert disp_w['ids']['result_event_id'] is not None
+    assert disp_w['ids']['dispatch_event_id'] is not None
+    assert disp_w['comparison_reason'] == 'text_paths_unavailable'
+
+    gate_mcp = assert_evidence(path, allow_local_tools=True)
+    assert gate_mcp['data']['status'] == 'pass'
+    assert gate_mcp['data']['excluded_count'] == 1
+    assert gate_mcp['data']['mcp_answer_count'] == 1
+
+    # Preserved control: un-prepared non-text local attempt.call(dict) keeps result_event_id=None.
+    unprep_path = tmp_path / f'unprep-ctrl-{action}-{order}.sqlite'
+    with AgentRecorder(unprep_path, strict=True) as rec:
+        conv = rec.conversation('ctrl')
+        with conv.turn('ctrl'):
+            ch = choice(conv)
+            with ch.run(local=True) as att:
+                att.call(lambda: {'raw': 1})
+            msg = att.answer({'role': 'tool', 'tool_call_id': 'tc_u', 'content': '{"raw": 1}'})
+            replay(conv, [dict(msg)])
+    unprep_gate = ev_inspect.gate(unprep_path)
+    assert unprep_gate['ok'] and unprep_gate['data']['status'] == 'unknown'
+    assert unprep_gate['data']['answer_witnesses'][0]['ids']['result_event_id'] is None

@@ -7,7 +7,8 @@ from ._inspect_common import InspectionError, display, encode, error_envelope, j
 from ._inspect_records import event_complete, run_record
 from ._inspect_relations import (
     _slot_pointer_state, answer_rows, artifact_row,
-    compare_tokens, decision_has_answer, event_row, later_conversation_requests, pointer_exists,
+    compare_tokens, decision_has_answer, event_row, incomplete_refused_or_deferred_decisions,
+    later_conversation_requests, pointer_exists,
     refused_or_deferred_decisions, relation_state, request_info,
     occurrence_uncertainty as _occurrence_uncertainty,
 )
@@ -188,6 +189,7 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
         if data["events_remaining"]:
             ctx.cutoff("event_limit", "", count=None)
         refused_decisions = None
+        incomplete_refused = None
         for event in events[:limit]:
             ctx.check_deadline()
             data["evaluated_events"] += 1
@@ -195,9 +197,13 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
             if event_complete(event) is not True:
                 add("observation_incomplete", "This observation is incomplete or has unknown completeness.", "Check native stream consumption/close and capture health; absence cannot identify a unique missing host call.", event)
             if event["kind"] == "model.tool_call":
-                if refused_decisions is None:
+                if refused_decisions is None or incomplete_refused is None:
                     refused_decisions = refused_or_deferred_decisions(ctx, selected_run)
+                    incomplete_refused = incomplete_refused_or_deferred_decisions(
+                        ctx, selected_run, refused=refused_decisions,
+                    )
                 if (event["event_id"] not in refused_decisions
+                        and event["event_id"] not in incomplete_refused
                         and not decision_has_answer(ctx, selected_run, event["event_id"])):
                     if run["close_state"] != "open" or later_conversation_requests(ctx, selected_run, event):
                         add("unanswered_decision",
@@ -238,7 +244,7 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
                         data["preparations"].append(_preparation(ctx, selected_run, insertion))
             if event["kind"] == "mcp.request" and event["method"] == "tools/call":
                 operation = ctx.connection.execute(
-                    "SELECT link_basis, name, status FROM operations WHERE run_id=? AND operation_id=?",
+                    "SELECT link_basis, name, status, end_event_id FROM operations WHERE run_id=? AND operation_id=?",
                     (selected_run, event["operation_id"]),
                 ).fetchone()
                 if operation is None or operation["link_basis"] == "none":
@@ -248,6 +254,16 @@ def diagnose(path, run_id=None, *, turn_id=None, limit=50, max_output_bytes=6553
                             op_location["name"] = display(operation["name"], ctx, "")
                         if operation["status"] is not None:
                             op_location["status"] = display(operation["status"], ctx, "")
+                    if event["payload_ref"] is not None:
+                        req_art = artifact_row(ctx, selected_run, event["payload_ref"])
+                        if req_art is not None and req_art["body_text"] is not None:
+                            op_location["payload_ref"] = display(event["payload_ref"], ctx, "", identity=True)
+                    if operation is not None and operation["end_event_id"] is not None:
+                        end_ev = event_row(ctx, selected_run, operation["end_event_id"], observed=True)
+                        if end_ev is not None and end_ev["payload_ref"] is not None:
+                            res_art = artifact_row(ctx, selected_run, end_ev["payload_ref"])
+                            if res_art is not None and res_art["body_text"] is not None:
+                                op_location["result_payload_ref"] = display(end_ev["payload_ref"], ctx, "", identity=True)
                     add("unattributed_operation", "This tool invocation has no recorded model/host selection attribution.", "Record the host's selected choice or explicit host-initiated invocation. Do not infer a choice from equal text, tool name or timing.", event, **op_location)
         if data["diagnostics_omitted"] or data["preparations_omitted"]:
             ctx.cutoff("item_limit", "", count=data["diagnostics_omitted"] + data["preparations_omitted"])

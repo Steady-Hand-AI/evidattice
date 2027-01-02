@@ -414,8 +414,16 @@ def test_agent_setup_links_anchors_ast_and_json():
         json.loads(body)
 
     for required in ("evidattice proxy", "AgentRecorder", "BehaviorRecorder", "--evidattice-recording",
-                     "Claude Code", "Codex", "Cursor", "Windsurf", "Cline", "VS Code", "untrusted data"):
+                     "Claude Code", "Codex", "Cursor", "Windsurf", "Cline", "VS Code", "untrusted data",
+                     "## Pre-tested recipes", "### Headless CI and shell agents",
+                     '--turn "$TURN_ID" --limit 200'):
         assert required in text, f"docs/agent-setup.md is missing expected content: {required}"
+    assert len(text.split()) <= 2350, f"docs/agent-setup.md exceeded word budget: {len(text.split())}"
+    assert "autonomous" not in text.lower(), "docs/agent-setup.md must not use forbidden filler wording"
+
+    testing_doc = (ROOT / "docs" / "testing.md").read_text(encoding="utf-8")
+    for token in ("BehaviorRecorder()", "evidattice.sqlite", "enabled=False", "pytest_sessionfinish", "verdict shadowing"):
+        assert token in testing_doc, f"docs/testing.md is missing expected note: {token}"
 
 
 def test_capture_architecture_and_inspection_docs_sync():

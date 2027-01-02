@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from os import PathLike
 from typing import Generic, Literal, NotRequired, TypeAlias, TypedDict, TypeVar, overload
 
@@ -6,7 +6,7 @@ __all__ = ["check", "diagnose", "gate", "find_turns", "explain", "payload", "sli
 
 _Path: TypeAlias = str | PathLike[str]
 _Boundary: TypeAlias = Literal["model", "host", "mcp"]
-_Expected: TypeAlias = list[_Boundary] | tuple[_Boundary, ...] | set[_Boundary] | frozenset[_Boundary]
+_Expected: TypeAlias = Sequence[_Boundary] | AbstractSet[_Boundary]
 _AnswerScope: TypeAlias = Literal["all", "mcp"]
 _Verdict: TypeAlias = Literal["pass", "fail", "unknown"]
 _CaptureState: TypeAlias = Literal["unknown", "complete", "partial"]
@@ -141,9 +141,25 @@ class _Detail(TypedDict):
     dispatches: list[_Record]
     totals: dict[str, int]
 
+class _HostEvent(TypedDict):
+    event_id: str
+    sequence: int
+    kind: Literal["host.operation", "host.measurement", "host.check"]
+    name: str | None
+    state: str | None
+    complete: bool | None
+    payload_ref: str | None
+    payload_retained: bool
+    duration_ms: NotRequired[int | float]
+    error_type: NotRequired[str]
+    rerun: NotRequired[bool]
+    unit: NotRequired[str]
+    value_type: NotRequired[str]
+    reason: NotRequired[str]
+
 class _Explain(_TurnItem):
     calls: list[_Call]
-    host_events: list[_Record]
+    host_events: list[_HostEvent]
     unassigned_operations: list[_Record]
     detail: _Detail | None
 
@@ -310,12 +326,24 @@ def explain(
     path: _Path, run_id: str | None = None, turn_id: str | None = None, model_call_id: str | None = None, *,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Explain]: ...
+@overload
 def payload(
-    path: _Path, run_id: str | None = None, artifact_id: str | None = None, offset: int = 0, max_bytes: int = 4096, *,
+    path: _Path, run_id: str | None, artifact_id: str, offset: int = 0, max_bytes: int = 4096, *,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Payload]: ...
+@overload
+def payload(
+    path: _Path, *, artifact_id: str, run_id: str | None = None, offset: int = 0, max_bytes: int = 4096,
+    max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
+) -> _Result[_Payload]: ...
+@overload
 def slice(
-    path: _Path, run_id: str | None = None, request_event_id: str | None = None, *, limit: int = 1000, max_depth: int = 12,
+    path: _Path, run_id: str | None, request_event_id: str, *, limit: int = 1000, max_depth: int = 12,
+    max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
+) -> _Result[_Slice]: ...
+@overload
+def slice(
+    path: _Path, *, request_event_id: str, run_id: str | None = None, limit: int = 1000, max_depth: int = 12,
     max_output_bytes: int = 65536, no_content: bool = False, timeout: float = 10.0,
 ) -> _Result[_Slice]: ...
 @overload

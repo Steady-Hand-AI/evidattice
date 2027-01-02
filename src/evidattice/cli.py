@@ -527,7 +527,8 @@ def main():
                 selected_path = _select_recording(args.database)
                 if selected_path is not None:
                     args.database = str(selected_path)
-                    sys.stderr.write("Selected recording: " + json.dumps(args.database) + "\n")
+                    if not _is_text_mode(args):
+                        sys.stderr.write("Selected recording: " + json.dumps(args.database) + "\n")
             result = _dispatch(args)
             if getattr(args, "text", False):
                 call_numbers = _call_numbers(args, result)

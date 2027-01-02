@@ -322,7 +322,11 @@ def _gate(ctx, expect, minimum, answers):
             answer_witnesses.append({"ids": ids, "origin": answer["origin"],
                 "origin_reason": answer["origin_reason"], "status": state, "reason": reason,
                 "text_equal": answer["text_equal"], "comparison_reason": answer["comparison_reason"],
-                "preparation": "matches" if state == "pass" and answer["text_equal"] is not True else "unknown"})
+                "preparation": (
+                    "matches" if state == "pass" and answer["text_equal"] is not True
+                    else "differs" if reason == "prepared_text_mismatch"
+                    else "unknown"
+                )})
     if answers == "mcp":
         scoped = _item("mcp_answer_scope", "answer_occurrence")
         items.append(scoped)

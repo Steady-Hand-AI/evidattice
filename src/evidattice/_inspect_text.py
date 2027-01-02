@@ -182,10 +182,19 @@ def render(result, max_output_bytes=65536, *, selected_path=None, call_numbers=N
                 for ev in data.get("host_events", ()):
                     line = ("Host event " + _label(ev["event_id"]) + " " + _label(ev["kind"])
                             + " name=" + _label(ev["name"]) + " state=" + _label(ev["state"]))
-                    for field in ("reason", "error_type", "unit", "duration_ms"):
+                    for field in ("reason", "error_type", "unit", "value_type", "duration_ms"):
                         if ev.get(field) is not None:
                             line += " " + field + "=" + _label(ev[field])
+                    if ev.get("rerun") is True:
+                        line += " rerun=true"
+                    if ev.get("payload_retained") and ev.get("payload_ref") is not None:
+                        line += " payload_ref=" + _label(ev["payload_ref"])
                     lines.append(line)
+                for op in data.get("unassigned_operations", ()):
+                    lines.append(
+                        "Unassigned operation " + _label(op["operation_id"]) + " " + _label(op["method"])
+                        + " name=" + _label(op["name"]) + " status=" + _label(op["status"])
+                    )
             else:
                 for event in detail["events"]:
                     lines.append("  " + str(event["sequence"]) + " " + _label(event["kind"]) + " " + _label(event["event_id"]))

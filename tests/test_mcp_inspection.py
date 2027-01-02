@@ -514,3 +514,83 @@ def test_mcp_explain_turn_returns_metadata_only_host_events(tmp_path):
         ("host.check", "limit", "fail"),
     ]
     assert host_events[2].get("reason") == "over_limit"
+
+
+def test_mcp_proxy_payload_refs_local_graph_and_instructions(tmp_path, run_sdk_async):
+    from evidattice import AgentRecorder
+    from evidattice._mcp_inspect import _INSTRUCTIONS, _TOOLS
+
+    # Verify proxy navigation note, tool call order, and <=2000 char bound.
+    assert "summarize_problems" in _TOOLS["find_turns"][2]
+    assert "payload_ref" in _INSTRUCTIONS and "result_payload_ref" in _INSTRUCTIONS
+    assert len(_INSTRUCTIONS) <= 2000
+    positions = [_INSTRUCTIONS.find(name) for name in ("gate", "find_turns", "explain_turn", "trace_back")]
+    assert all(pos >= 0 for pos in positions) and positions == sorted(positions)
+
+    # 1. 0-turn content proxy recording -> summarize_problems -> read_payload over live MCP server.
+    proxy_path = tmp_path / "proxy-live-mcp.sqlite"
+    req_secret = "MCP_PROXY_REQ_SECRET_91"
+    res_secret = "MCP_PROXY_RES_SECRET_92"
+    prec = Recorder(
+        proxy_path, capture="content",
+        coverage={"producers": {"model": None, "host": None, "mcp": "mfr.proxy"}, "model_complete": False},
+    )
+    try:
+        op = prec.start_operation(scope=prec.capture_scope(), client_id="proxy", method="tools/call",
+                                  name="lookup", arguments={"q": req_secret})
+        assert op.status == "accepted"
+        assert prec.finish_operation(op.ticket, status="ok", result={"value": res_secret}).status == "accepted"
+    finally:
+        assert prec.close().portable
+
+    # 2. Local tool + non-text refuse reply -> trace_back / explain_turn -> read_payload over live MCP server.
+    local_path = tmp_path / "local-refuse-mcp.sqlite"
+    local_secret = "MCP_LOCAL_RESULT_SECRET_93"
+    refuse_secret = "MCP_REFUSE_DICT_SECRET_94"
+    with AgentRecorder(local_path, capture="content", strict=True) as arec:
+        conv = arec.conversation("mcp-local")
+        with conv.turn("local-and-refuse"):
+            with conv.model_call({"messages": [{"role": "user", "content": "both"}]}) as c1:
+                c1.done({"tool_calls": [
+                    {"id": "tc_l", "name": "echo", "arguments": {"v": 1}},
+                    {"id": "tc_r", "name": "rm", "arguments": {"v": 2}},
+                ]})
+            ch_l, ch_r = c1.choice(c1.tool_calls[0]), c1.choice(c1.tool_calls[1])
+            with ch_l.run(local=True) as att:
+                att.call(lambda: local_secret)
+            m_l = att.answer({"role": "tool", "tool_call_id": "tc_l", "content": local_secret})
+            m_r = ch_r.refuse({"role": "tool", "tool_call_id": "tc_r", "content": {"denied": refuse_secret}})
+            with conv.model_call({"messages": [{"role": "user", "content": "both"}, dict(m_l), dict(m_r)]}) as c2:
+                c2.done({"content": "done"})
+
+    async def scenario():
+        async with client(proxy_path, tmp_path, allow_content=True) as native:
+            turns = await call(native, "find_turns")
+            assert turns["data"]["items"] == []
+            probs = await call(native, "summarize_problems")
+            assert req_secret not in json.dumps(probs) and res_secret not in json.dumps(probs)
+            loc = next(d["location"] for d in probs["data"]["diagnostics"] if d["code"] == "unattributed_operation")
+            req_p = await call(native, "read_payload", {"artifact_id": loc["payload_ref"]})
+            res_p = await call(native, "read_payload", {"artifact_id": loc["result_payload_ref"]})
+            assert req_secret in req_p["data"]["text"] and res_secret in res_p["data"]["text"]
+
+        async with client(local_path, tmp_path, allow_content=True) as native:
+            turns = await call(native, "find_turns")
+            turn_id = turns["data"]["items"][0]["turn"]["turn_id"]
+            overview = await call(native, "explain_turn", {"turn_id": turn_id})
+            call2 = overview["data"]["calls"][1]
+            detail = await call(native, "explain_turn", {"turn_id": turn_id, "model_call_id": call2["model_call_id"]})
+            traced = await call(native, "trace_back", {"request_event_id": call2["request_event_ids"][0]})
+            for payload_free in (detail, traced):
+                raw_json = json.dumps(payload_free)
+                assert local_secret not in raw_json and refuse_secret not in raw_json
+            traced_results = [e for e in traced["data"]["events"] if e["kind"] == "host.tool_result"]
+            traced_dispatches = [e for e in traced["data"]["events"] if e["kind"] == "host.dispatch"]
+            assert len(traced_results) == 2 and len(traced_dispatches) == 2
+            texts = [
+                (await call(native, "read_payload", {"artifact_id": ev["payload_ref"]}))["data"]["text"]
+                for ev in traced_results
+            ]
+            assert any(local_secret in t for t in texts) and any(refuse_secret in t for t in texts)
+
+    run_sdk_async(scenario())

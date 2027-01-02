@@ -14,7 +14,7 @@ from ._inspect_records import (
     artifact_record, event_complete, event_record, is_proxy_coverage, link_record, operation_record, project,
     run_record, turn_record,
 )
-from ._inspect_relations import _answer_summary, _member_count, answer_rows, dispatch_rows, member_rows, request_info, witnessed_binding_failures
+from ._inspect_relations import _answer_summary, _member_count, answer_rows, artifact_row, dispatch_rows, member_rows, request_info, witnessed_binding_failures
 
 
 ERROR_STATUSES = {"tool_error", "protocol_error", "transport_error", "timeout", "local_error"}
@@ -383,11 +383,18 @@ def _call_detail(ctx, run_id, call_id, facts):
     dispatches = list(dispatch_rows(ctx, run_id, decision_ids=decision_ids)) if decision_ids else []
     dispatch_ids = {row["dispatch_event_id"] for row in dispatches}
     operations = _related_operations(ctx, run_id, call_id, decisions, dispatch_ids)
-    events = _detail_events(ctx, run_id, call_id, operations, dispatch_ids)
-    links = _detail_links(ctx, run_id, {row["event_id"] for row in events})
     members = list(member_rows(ctx, run_id, request_ids=requests)) if requests else []
     inputs = list(answer_rows(ctx, run_id, request_ids=requests)) if requests else []
     produced = list(answer_rows(ctx, run_id, decision_ids=decision_ids)) if decision_ids else []
+    extra_event_ids = set(dispatch_ids)
+    for answer in inputs + produced:
+        if answer.get("origin") == "local" and answer.get("origin_status") == "pass":
+            if answer.get("result_event_id") is not None:
+                extra_event_ids.add(answer["result_event_id"])
+            if answer.get("dispatch_event_id") is not None:
+                extra_event_ids.add(answer["dispatch_event_id"])
+    events = _detail_events(ctx, run_id, call_id, operations, extra_event_ids)
+    links = _detail_links(ctx, run_id, {row["event_id"] for row in events})
     artifacts = _detail_artifacts(ctx, run_id, events, inputs + produced)
     arrays = {"events": [event_record(ctx, row) for row in events],
               "operations": [operation_record(ctx, row) for row in operations],
@@ -407,6 +414,7 @@ def _call_detail(ctx, run_id, call_id, facts):
 
 
 def _host_event_record(ctx, row, path):
+    art = artifact_row(ctx, ctx.run_id, row["payload_ref"]) if row["payload_ref"] is not None else None
     record = {
         "event_id": display(row["event_id"], ctx, path + "/event_id", identity=True),
         "sequence": row["sequence"],
@@ -415,6 +423,7 @@ def _host_event_record(ctx, row, path):
         "state": display(row["state"], ctx, path + "/state", identity=False),
         "complete": event_complete(row),
         "payload_ref": display(row["payload_ref"], ctx, path + "/payload_ref", identity=True),
+        "payload_retained": bool(art is not None and art["body_text"] is not None),
     }
     details = json_object(row["details_json"])
     duration = details.get("duration_ms")

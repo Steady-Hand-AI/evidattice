@@ -1700,3 +1700,65 @@ def test_host_gate_all_turns_skipped_flag_and_text_note(tmp_path):
     assert res2["ok"] and res2["data"]["status"] == "pass"
     assert "all_turns_skipped" not in res2["data"]
     assert "all recorded host turns were skipped" not in render(res2)
+
+
+@pytest.mark.parametrize("action", ["refuse", "defer"])
+def test_forged_dispatch_source_conflict_fails_gate_and_incomplete_refuse_omits_false_doctor_gap(tmp_path, action):
+    from evidattice._inspect_text import render
+
+    path = tmp_path / f"dispatch-conflict-{action}.sqlite"
+    rec = Recorder(path, capture="content", coverage={"producers": {"model": "m", "host": "h", "mcp": None}, "model_complete": True})
+    with rec.turn("refuse-check"):
+        r1 = observe(rec, "model.request", {"messages": []}, messages=[])
+        d1 = observe(rec, "model.tool_call", {"arguments": {}}, name="op", model_call_id=r1.model_call_id)
+        observe(rec, "model.response", {}, model_call_id=r1.model_call_id)
+        with rec.dispatch(action=action, name="op", arguments={}, decision_event_ids=[d1.event_id]) as d_ctx:
+            disp_id = d_ctx.receipt.event_id
+    assert rec.close().portable
+
+    # Working neighbor: intact refuse/defer passes gate and has 0 doctor diagnostics.
+    clean_gate = inspect.gate(path)
+    assert clean_gate["ok"] and clean_gate["data"]["status"] == "pass"
+    assert inspect.diagnose(path)["data"]["diagnostics"] == []
+
+    # Forged/contradictory dispatch_source on complete host.dispatch -> FAIL links + FAIL gate (not UNKNOWN).
+    conflict_path = tmp_path / f"forged-{action}.sqlite"
+    conflict_path.write_bytes(path.read_bytes())
+    details(conflict_path, disp_id, lambda d: d.update(decision_event_ids=[]))
+    conflict_check = inspect.check(conflict_path)
+    assert conflict_check["ok"] and conflict_check["data"]["status"] == "fail"
+    assert item(conflict_check, "links")["witnesses"][0]["reason"] == "dispatch_sources_conflict"
+    conflict_gate = inspect.gate(conflict_path)
+    assert conflict_gate["ok"] and conflict_gate["data"]["status"] == "fail"
+    assert "links" in conflict_gate["data"]["required_failures"]
+    assert item(conflict_gate, "links")["witnesses"][0]["reason"] == "dispatch_sources_conflict"
+
+    # Incomplete refuse/defer dispatch -> gate UNKNOWN (dispatch_incomplete), doctor reports observation_incomplete without false unanswered_decision.
+    inc_path = tmp_path / f"incomplete-{action}.sqlite"
+    inc_path.write_bytes(path.read_bytes())
+    details(inc_path, disp_id, lambda d: d.update(complete=False))
+    inc_gate = inspect.gate(inc_path)
+    assert inc_gate["ok"] and inc_gate["data"]["status"] == "unknown"
+    assert item(inc_gate, "decision_accountability")["witnesses"][0]["reason"] == "dispatch_incomplete"
+    inc_codes = [d["code"] for d in inspect.diagnose(inc_path)["data"]["diagnostics"]]
+    assert "observation_incomplete" in inc_codes
+    assert "unanswered_decision" not in inc_codes
+
+    # Gate answer_witnesses sets preparation='differs' on prepared_text_mismatch (and 'unknown' on raw text_mismatch).
+    prep_dir = tmp_path / f"prep-diff-{action}"
+    prep_dir.mkdir()
+    prep_diff_path, prep_run, _ = record(prep_dir, prepared=True, submitted="Changed text")
+    prep_diff_gate = gate(prep_diff_path, prep_run)
+    assert prep_diff_gate["ok"] and prep_diff_gate["data"]["status"] == "fail"
+    witness = prep_diff_gate["data"]["answer_witnesses"][0]
+    assert witness["reason"] == "prepared_text_mismatch"
+    assert witness["preparation"] == "differs"
+    assert "Preparation=differs;" in render(prep_diff_gate)
+
+    raw_dir = tmp_path / f"raw-diff-{action}"
+    raw_dir.mkdir()
+    raw_diff_path, raw_run, _ = record(raw_dir, prepared=False, submitted="Changed text")
+    raw_diff_gate = gate(raw_diff_path, raw_run)
+    assert raw_diff_gate["ok"] and raw_diff_gate["data"]["status"] == "fail"
+    assert raw_diff_gate["data"]["answer_witnesses"][0]["reason"] == "text_mismatch"
+    assert raw_diff_gate["data"]["answer_witnesses"][0]["preparation"] == "unknown"

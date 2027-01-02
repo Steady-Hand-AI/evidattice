@@ -405,7 +405,13 @@ def _relation_state(ctx, run_id, link, *, witness_info=None):
         return "unknown", "witness_unavailable"
     if type(details) is not dict:
         return "fail", "malformed_link_details"
-    if relation == "answers" and details.get("binding_format") == "message_binding/2":
+    if relation == "dispatch_source":
+        if event_complete(witness) is True:
+            witness_details = json_object(witness["details_json"])
+            declared = witness_details.get("decision_event_ids")
+            if type(declared) is list and link["source_event_id"] not in declared:
+                return "fail", "dispatch_sources_conflict"
+    elif relation == "answers" and details.get("binding_format") == "message_binding/2":
         status, reason = _message_binding_state(ctx, run_id, link, witness, identity, witness_info=witness_info)
         if status != "pass":
             return status, reason

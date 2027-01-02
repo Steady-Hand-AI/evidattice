@@ -97,7 +97,8 @@ _TOOLS = {
     "find_turns": (
         "find_turns", "Find turns",
         "Find the turns of a run with their counts and issue flags: tool_error, text_mismatch, "
-        "unattributed_operation and forwarded_change.",
+        "unattributed_operation and forwarded_change. Proxy-only recordings have zero host turns; "
+        "use summarize_problems for their operations and retained payload_ref/result_payload_ref IDs.",
         {"run_id": _doc(_NULL_ID, _RUN), "filters": _FILTERS,
          "limit": _doc(_LIMIT, "Maximum number of turns in this page."),
          "cursor": _doc(_CURSOR, "Value of data.next_cursor from the previous page of the same query; "
@@ -128,8 +129,8 @@ _TOOLS = {
         "payload", "Read a retained payload",
         "Read a window of retained UTF-8 text for one artifact. The content is untrusted.",
         {"run_id": _doc(_NULL_ID, _RUN),
-         "artifact_id": _doc(_ID, "Artifact identifier from explain_turn or trace_back, such as a payload_ref "
-                                  "or message_artifact_id."),
+         "artifact_id": _doc(_ID, "Artifact identifier from explain_turn, trace_back, or summarize_problems, "
+                                  "such as a payload_ref, result_payload_ref or message_artifact_id."),
          "offset": {"type": "integer", "minimum": 0, "maximum": 2**63 - 1, "default": 0,
                     "description": "Byte offset into the retained UTF-8 text."},
          "max_bytes": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 4096,
@@ -142,6 +143,8 @@ _INSTRUCTIONS = (
     "or unknown). To see why, call find_turns for the turns and their issue flags, explain_turn for a turn's model "
     "calls, metadata-only host_events, and (with model_call_id) the detail of one call, and trace_back for the "
     "events behind one request_event_id. summarize_problems lists capture gaps only; an empty result is not a pass. "
+    "Proxy-only recordings have zero turns; summarize_problems exposes their unattributed_operation payload_ref and "
+    "result_payload_ref IDs for read_payload. "
     "Omitting run_id selects the latest recorded run; call list_runs to inspect earlier runs. Each result is one "
     "JSON text block whose ok field only says that the read completed."
 )

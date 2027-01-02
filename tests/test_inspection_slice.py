@@ -582,3 +582,81 @@ def test_slice_shrink_records_request_event_id_for_dropped_answers(recording):
     assert answer_cutoffs
     for entry in answer_cutoffs:
         check.equal(entry["ids"].get("request_event_id"), symbols["W3"])
+
+
+@pytest.mark.parametrize("order", ["local_then_refuse", "refuse_then_local"])
+def test_slice_and_explain_include_local_and_refused_host_results_dispatches_and_artifacts(tmp_path, order):
+    from evidattice import AgentRecorder
+
+    path = tmp_path / f"local-graph-{order}.sqlite"
+    local_secret = "LOCAL_RESULT_SECRET_BODY"
+    refuse_secret = "REFUSE_DICT_SECRET_BODY"
+    with AgentRecorder(path, capture="content", strict=True) as rec:
+        conv = rec.conversation("local-graph")
+        with conv.turn("trace-local"):
+            with conv.model_call({"messages": [{"role": "user", "content": "run both"}]}) as c1:
+                c1.done({"tool_calls": [
+                    {"id": "tc_local", "name": "compute", "arguments": {"n": 1}},
+                    {"id": "tc_ref", "name": "danger", "arguments": {"n": 2}},
+                ]})
+            ch_local, ch_ref = c1.choice(c1.tool_calls[0]), c1.choice(c1.tool_calls[1])
+            ref_msg_input = {"role": "tool", "tool_call_id": "tc_ref", "content": {"blocked": refuse_secret}}
+            if order == "local_then_refuse":
+                with ch_local.run(local=True) as att:
+                    att.call(lambda: {"secret": local_secret})
+                m_local = att.answer({"role": "tool", "tool_call_id": "tc_local", "content": "prepared-ok"}, prepared=True)
+                m_ref = ch_ref.refuse(ref_msg_input)
+                replies = [dict(m_local), dict(m_ref)]
+            else:
+                m_ref = ch_ref.refuse(ref_msg_input)
+                with ch_local.run(local=True) as att:
+                    att.call(lambda: {"secret": local_secret})
+                m_local = att.answer({"role": "tool", "tool_call_id": "tc_local", "content": "prepared-ok"}, prepared=True)
+                replies = [dict(m_ref), dict(m_local)]
+            with conv.model_call({"messages": [{"role": "user", "content": "run both"}, *replies]}) as c2:
+                c2.done({"content": "done"})
+
+    run_id = rec.run_id
+    overview = successful(reader.explain(path, run_id))
+    turn_id = overview["turn"]["turn_id"]
+    call1_id, call2_id = [c["model_call_id"] for c in overview["calls"]]
+    followup_req_id = overview["calls"][1]["request_event_ids"][0]
+
+    # Slice on followup request gathers local & refused host.tool_result, host.dispatch, links, and payload_ref artifacts.
+    sliced = reader.slice(path, run_id, followup_req_id, no_content=True, max_output_bytes=1048576)
+    sdata = successful(sliced)
+    assert local_secret not in json.dumps(sliced) and refuse_secret not in json.dumps(sliced)
+    ev_by_id = {ev["event_id"]: ev for ev in sdata["events"]}
+    art_ids = {a["artifact_id"] for a in sdata["artifacts"]}
+    link_rels = {lk["relation"] for lk in sdata["links"]}
+    assert {"dispatch_source", "transformed_from", "inserted_into", "answers"} <= link_rels
+    local_results = [ev for ev in sdata["events"] if ev["kind"] == "host.tool_result"]
+    dispatches = [ev for ev in sdata["events"] if ev["kind"] == "host.dispatch"]
+    assert len(dispatches) == 2 and {d["state"] for d in dispatches} == {"local", "refuse"}
+    assert len(local_results) == 3  # raw local dict, prepared local text, and non-text refuse reply
+    for ev in local_results + dispatches:
+        assert ev["payload_ref"] in art_ids
+
+    # Read back both raw local and non-text refuse payloads via inspect.payload.
+    payload_texts = [
+        successful(reader.payload(path, run_id, ev["payload_ref"]))["text"]
+        for ev in local_results
+    ]
+    assert any(local_secret in text for text in payload_texts)
+    assert any(refuse_secret in text for text in payload_texts)
+
+    # explain(..., model_call_id=...) includes local/refused host.tool_result, host.dispatch, links, and artifacts for both calls.
+    for cid in (call1_id, call2_id):
+        explained = reader.explain(path, run_id, turn_id, cid, no_content=True, max_output_bytes=1048576)
+        detail = successful(explained)["detail"]
+        assert local_secret not in json.dumps(explained) and refuse_secret not in json.dumps(explained)
+        detail_ev_ids = {ev["event_id"] for ev in detail["events"]}
+        detail_art_ids = {a["artifact_id"] for a in detail["artifacts"]}
+        detail_rels = {lk["relation"] for lk in detail["links"]}
+        assert "dispatch_source" in detail_rels and "transformed_from" in detail_rels
+        for ans in detail["input_answers"] + detail["produced_answers"]:
+            assert ans["origin"] == "local" and ans["origin_status"] == "pass"
+            assert ans["result_event_id"] in detail_ev_ids
+            assert ans["dispatch_event_id"] in detail_ev_ids
+            assert ev_by_id[ans["result_event_id"]]["payload_ref"] in detail_art_ids
+            assert ev_by_id[ans["dispatch_event_id"]]["payload_ref"] in detail_art_ids
