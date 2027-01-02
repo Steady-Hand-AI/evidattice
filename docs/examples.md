@@ -31,11 +31,12 @@ Existing verified Evidattice files append a new run by default (and directory pa
 The MCP tool returns `42`; the host submits `Tool result: 42` with a declared preparation.
 
 ```sh
-evidattice gate run.sqlite --expect model,host,mcp --min-turns 1 --min-model-requests 2 \
-    --min-model-responses 2 --min-decisions 1 --min-tool-calls 1 --min-answer-occurrences 1 --text
+evidattice gate run.sqlite --text
 evidattice turns run.sqlite --last --text
 evidattice explain run.sqlite --last --text
 ```
+
+Pass `--expect` or `--min-*` flags (for example `--expect model,host,mcp --min-turns 1 --min-model-requests 2 --min-model-responses 2 --min-decisions 1 --min-tool-calls 1 --min-answer-occurrences 1`) when asserting exact counts beyond the auto-inferred policy.
 
 - `gate` passes because the preparation is declared and validated; the turn still flags `text_mismatch: true` because raw texts differ.
 - `explain --model-call` on call 1 shows the decision, MCP operation, and `transformed_from` link; call 2 shows `input_answers` (`text_equal: false`) and the `inserted_into` link at `/messages/2/content`.

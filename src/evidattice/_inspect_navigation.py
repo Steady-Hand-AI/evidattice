@@ -587,7 +587,7 @@ def schema():
     limits = {"max_output_bytes": {"default": 65536, "min": 1024, "max": 1048576}, "display_string_bytes": 512,
               "runs_items": {"default": 50, "min": 1, "max": 200}, "find_turns_items": {"default": 50, "min": 1, "max": 200},
               "diagnose_events": {"default": 50, "min": 1, "max": 200},
-              "cursor_chars": CURSOR_CHARS, "explain_calls": 50, "explain_detail_records": 200, "check_witnesses": 10,
+              "cursor_chars": CURSOR_CHARS, "explain_calls": 50, "explain_host_events": 200, "explain_detail_records": 200, "check_witnesses": 10,
               "slice_records": {"default": 1000, "min": 1, "max": 1000}, "slice_depth": {"default": 12, "min": 0, "max": 12},
               "payload_bytes": {"default": 4096, "min": 4, "max": 65536}, "query_rows": {"default": 200, "min": 1, "max": 1000},
               "query_sql_bytes": 65536, "query_value_bytes": QUERY_VALUE_BYTES,

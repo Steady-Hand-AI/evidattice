@@ -34,7 +34,7 @@ Request the built-in `evidattice_scenario` fixture in any test to record schema 
 - `evidattice_scenario.measure(name, value=MISSING, *, unit=None, value_type=None, state="present", reason=None)` — record typed `host.measurement` facts (including canonical `Decimal` values).
 - `evidattice_scenario.check(name, state="pass", *, reason=None, payload=MISSING)` — record `host.check` outcomes (`pass`, `fail`, `unknown`, `not_applicable`, `skip`).
 
-Without `--evidattice-recording`, every `evidattice_scenario` method is a safe no-op. See [Recipe 7 in Agent setup](agent-setup.md#recipe-7-pytest-suite-with-evidattice_scenario-lane-4) for a runnable example.
+Without `--evidattice-recording`, every `evidattice_scenario` method is a safe no-op. Inspect recorded `pytest` and `BehaviorRecorder` turns with `evidattice turns FILE --text`, `evidattice explain FILE --last --text`, or MCP `explain_turn` to surface `dataset_item`, `outcome`, and metadata-only `host_events` (`host.operation`, `host.measurement`, `host.check`). See [Recipe 7 in Agent setup](agent-setup.md#recipe-7-pytest-suite-with-evidattice_scenario-lane-4) for a runnable example.
 
 ## Run the CI suites
 

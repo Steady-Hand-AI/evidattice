@@ -52,7 +52,7 @@ Use this separate entry to capture an MCP server's traffic. Set `command` to the
 
 - Keep the trailing `/` to resolve `recordings/evidattice.sqlite` and append a new run on each host launch.
 - Existing verified Evidattice files append; non-Evidattice files and symlinks are refused untouched (`--require-recording` exits `1` before starting the child).
-- Defaults to `--capture content` (add `--capture metadata` to omit bodies). `evidattice gate FILE` infers the MCP-only profile (`tool_calls >= 1`); `evidattice turns FILE --text` lists recorded operations. Details: [Recording proxy](proxy.md).
+- Defaults to `--capture content` (add `--capture metadata` to omit bodies). `evidattice gate FILE` infers the MCP-only profile (`tool_calls >= 1`); `evidattice turns FILE --text` lists recorded operations and `evidattice turns FILE --last --text` shows the latest recorded MCP operation. Details: [Recording proxy](proxy.md).
 
 ## Serve a recording
 
@@ -85,7 +85,7 @@ Omit `run_id` to inspect the latest run, or pass a `run_id` from `list_runs` for
 
 1. `gate` returns the verdict in `data.status`. With no arguments, it infers the decision-aware policy from recorded producers and decisions (`model+host` with 0 answerable decisions -> `model_responses >= 1`; with tool decisions -> `decision_accountability` + `answer_occurrences >= 1`; `mcp`-only proxy -> `tool_calls >= 1`; `host`-only -> `turns >= 1`; open WAL runs with unmet activity return `unknown` / `run_open`). Read the applied policy in `data.expectations`.
 2. `find_turns` returns `flags` and `turn.turn_id`. Use `filters` (for example `{"text_mismatch": true}`) or `last: true`.
-3. `explain_turn` requires `turn_id` and returns `data.calls[].model_call_id` and `request_event_ids`; call again with `model_call_id` for details.
+3. `explain_turn` requires `turn_id` and returns `data.calls[].model_call_id`, `request_event_ids`, and metadata-only `data.host_events` (`host.operation`, `host.measurement`, `host.check` for `BehaviorRecorder` and `pytest` turns); call again with `model_call_id` for call detail.
 4. `trace_back` requires `request_event_id` and returns the linked events, artifacts, and ancestry frontier.
 5. `summarize_problems` lists bounded capture gaps (same view as `doctor`, including `unanswered_decision`). Empty does not prove complete capture.
 6. `list_runs` lists `data.items[].run_id` across multi-run recordings.

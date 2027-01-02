@@ -35,7 +35,7 @@ inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)
 inspect.schema()
 ```
 
-Every function returns a plain dict, including for expected errors. `path` accepts a local schema 6 file or a directory (which selects the newest direct regular `.sqlite` file by DB or WAL modification time; only `evidattice mcp FILE` requires an explicit file). Omitting `run_id` selects the latest recorded run (returning `invalid_request` / `no_runs` on empty recordings). Omitting `turn_id` in `inspect.explain` selects the latest turn in that run. `inspect.payload` and `inspect.slice` require `artifact_id` and `request_event_id` — pass `artifact_id=...` / `request_event_id=...` (and `turn_id=...` on `inspect.explain`) as keyword arguments whenever omitting `run_id`. When `expect` and `min_activity` are omitted in `inspect.gate`, the policy is inferred from the recording's producers and decisions (`model+host` with 0 answerable decisions -> `{"model_responses": 1}`; with non-refused/non-deferred decisions -> `{"answer_occurrences": 1}` + `decision_accountability`; `mcp`-only proxy -> `{"tool_calls": 1}`; `host`-only `BehaviorRecorder`/pytest -> `{"turns": 1}`).
+Every function returns a plain dict, including expected errors. `path` accepts a schema 6 file or a directory (selecting the newest direct regular `.sqlite` file; only `evidattice mcp FILE` requires an explicit file). Omitting `run_id` selects the latest run (returning `invalid_request` / `no_runs` on empty files); omitting `turn_id` in `inspect.explain` selects the latest turn. Pass `artifact_id=...`, `request_event_id=...`, or `turn_id=...` as keywords when omitting `run_id`. When `expect` and `min_activity` are omitted in `inspect.gate`, policy is auto-inferred — see [`gate`](#gate).
 
 ## Limits
 
@@ -66,8 +66,8 @@ Each read gets its own timeout deadline.
  "error": null, "untrusted_content": true}
 ```
 
-- `ok: true` means the read completed (a failing `check` or `gate` still has `ok: true`). On error: `ok: false`, `data: null`, `error: {"code", "reason", "message"}`.
-- Non-empty `unknowns` / `cutoffs`, non-zero `diagnostics_omitted`, or `has_more: true` indicates an incomplete view. IDs and cursors are never clipped; required output exceeding the byte budget returns `limit_exceeded`.
+- `ok: true` means the read completed (failing `check`/`gate` still has `ok: true`). On error: `ok: false`, `data: null`, `error: {"code", "reason", "message"}`.
+- Non-empty `unknowns`/`cutoffs`, non-zero `diagnostics_omitted`, or `has_more: true` marks an incomplete view. IDs and cursors are never clipped; required output over the byte budget returns `limit_exceeded`.
 
 | Error code | Exit | Meaning |
 |---|---:|---|
@@ -98,8 +98,8 @@ Exit `0` is success. `check` and `gate` exit `2` on failure, otherwise `4` on un
 | Member | Columns of `request_members` |
 | Answer | `run_id, request_event_id, turn_id, model_call_id, request_sequence, message_index, message_artifact_id, link_id, source_event_id, binding_witness_event_id, binding_request_event_id, target_pointer, association_state, result_event_id, text_equal, comparison_reason, origin, origin_reason, origin_status, dispatch_event_id` |
 
-- `text_equal` compares the recorded MCP or local `attempt.call`/`attempt.acall` result text against the submitted answer text; `forwarded_changed` compares model-chosen vs host-dispatched arguments. Both rely solely on explicit links and stay `null` when unavailable.
-- Answer `origin` is `mcp`, `local`, or `unavailable`. `no_content=True` nulls `conditions` and refuses `payload` and `query`.
+- `text_equal` compares recorded MCP or local `attempt.call`/`acall` result text against submitted text; `forwarded_changed` compares chosen vs dispatched args. Both use explicit links only and stay `null` when unavailable.
+- Answer `origin` is `mcp`, `local`, or `unavailable`. `no_content=True` nulls `conditions` and refuses `payload`/`query`.
 
 ## `runs` and `find_turns`
 
@@ -108,24 +108,23 @@ Exit `0` is success. `check` and `gate` exit `2` on failure, otherwise `4` on un
 - `counts`: `events, observed_events, model_calls, model_requests, model_responses, decisions, operations, request_members, input_answers, produced_answers`.
 - `flags`: `tool_error` (`tool_error`, `protocol_error`, `transport_error`, `timeout`, or `local_error`), `text_mismatch` (`text_equal: false`), `unattributed_operation` (`tools/call` with `link_basis: none`), `forwarded_change` (dispatched args differ from model decision).
 - `filters`: `condition_key`, `host_outcome`, `capture_state`, and the four flags (AND-combined). `last=True` returns the newest matching turn.
-- **Text views & proxy recordings:** `turns --text` renders non-null `outcome=` and `dataset_item=` on each turn header. On unfiltered MCP-only proxy recordings, `evidattice turns FILE --text` lists bounded recorded MCP operations and `evidattice turns FILE --last --text` shows the single latest recorded MCP operation (while turn filters such as `--host-outcome` / `--cursor` and JSON `find_turns` keep `items: []`).
+- **Text views & proxy recordings:** `turns --text` shows non-null `outcome=` and `dataset_item=` on each turn header. On unfiltered proxy recordings, `evidattice turns FILE --text` lists bounded MCP operations and `evidattice turns FILE --last --text` shows the latest MCP operation (filters, cursors, and JSON `find_turns` keep `items: []`).
 
 ## `explain`
 
-`data = {"turn", "counts", "flags", "calls", "host_events", "unassigned_operations", "detail"}`. Each call summary carries `model_call_id, request_event_ids, response_event_ids, decision_event_ids, operation_ids, complete`.
+`data = {"turn", "counts", "flags", "calls", "host_events", "unassigned_operations", "detail"}`. Call summaries carry `model_call_id, request_event_ids, response_event_ids, decision_event_ids, operation_ids, complete`.
 
-- `host_events` contains up to 200 metadata-only `host.operation`, `host.measurement`, and `host.check` records (`event_id`, `sequence`, `kind`, `name`, `state`, `complete`, `payload_ref`, plus any non-null `duration_ms`, `error_type`, `rerun`, `unit`, `value_type`, `reason` without reading artifact bodies).
-- `explain --text` renders non-null `outcome=` and `dataset_item=` on the turn header, lists `host_events` in overview mode, and suppresses the `--model-call ID` hint when `calls` is empty.
+- `host_events` returns up to 200 metadata-only `host.operation`, `host.measurement`, and `host.check` records (`event_id`, `sequence`, `kind`, `name`, `state`, `complete`, `payload_ref`, plus any non-null `duration_ms`, `error_type`, `rerun`, `unit`, `value_type`, `reason` without reading artifact bodies).
+- `explain --text` shows `outcome=` and `dataset_item=`, lists `host_events` in overview mode, and suppresses the `--model-call ID` hint when `calls` is empty.
 
-With `model_call_id`, `detail` includes `events, operations, links, artifacts, members, input_answers, produced_answers, dispatches, totals` (`totals` gives uncapped sizes before the 200-record limit).
+With `model_call_id`, `detail` adds `events, operations, links, artifacts, members, input_answers, produced_answers, dispatches, totals` (uncapped counts before the 200-record limit).
 
 ## `diagnose` and `doctor`
 
 Returns `format: "mfr.diagnose/1"` with `data = {run, diagnostics, preparations, evaluated_events, event_limit, events_remaining, diagnostics_omitted, preparations_omitted, whole_run_verdict: "not_evaluated"}`.
 
-- Lists bounded capture gaps — including `unanswered_decision` (an authoritative `model.tool_call` with no recorded answer occurrence and no `refuse`/`defer` `host.dispatch`), `unknown_binding`, `unattributed_operation` (whose `location` includes recorded operation `name` and `status` alongside `operation_id` and `event_id`), `observation_incomplete`, `run_not_clean`, and `capture_rejected`.
-- Never gives a verdict: an empty diagnostic list is not a pass.
-- Each preparation entry reports `state` (`matches`, `differs`, `unknown`), `prepared_text_equal`, `raw_text_equal`, `reason`, `source_count`, `unavailable_sources`, and `semantic_equivalence: "not_verified"`. Declared preparation never clears raw `text_mismatch`.
+- Lists bounded capture gaps — including `unanswered_decision`, `unknown_binding`, `unattributed_operation` (with operation `name`, `status`, `operation_id`, and `event_id` in `location`), `observation_incomplete`, `run_not_clean`, and `capture_rejected`. Never gives a verdict: an empty list is not a pass.
+- Each preparation reports `state` (`matches`, `differs`, `unknown`), `prepared_text_equal`, `raw_text_equal`, `reason`, `source_count`, `unavailable_sources`, and `semantic_equivalence: "not_verified"`. Declared preparation never clears raw `text_mismatch`.
 
 ## `check`
 
@@ -159,22 +158,22 @@ result = inspect.gate(
 print(result["data"]["status"] if result["ok"] else result["error"])
 ```
 
-- **Decision-aware auto-profile:** When `expect` and `min_activity` are omitted, CLI `gate`, MCP `gate`, `inspect.gate`, and `assert_evidence` infer the policy from recorded producers and decisions (visible in `data.expectations`):
-  - `model+host[+mcp]` with **0 answerable tool decisions** (direct Q&A or all decisions refused/deferred): requires `{"model_responses": 1}`, and infers `boundaries=["host", "model"]` when `producers.mcp == "easy.mcp"` has zero MCP events/operations.
-  - `model+host[+mcp]` with **non-refused/non-deferred tool decisions**: requires `{"answer_occurrences": 1}` and enforces `decision_accountability` (every authoritative `model.tool_call` must be answered in a later `model.request` or linked to a `refuse`/`defer` `host.dispatch`; dropped decisions fail with `unanswered_decision`).
-  - `mcp`-only proxy: requires `{"tool_calls": 1}`.
-  - `host`-only (`BehaviorRecorder` / pytest): requires `{"turns": 1}` and checks turn outcomes, `host.operation`, and `host.check` events. When every non-rerun completed host turn has `host_outcome == "skipped"`, `gate` still passes (exit `0`), sets `data.all_turns_skipped = true`, and prints an explicit skipped-turns note in `gate --text`.
-- **Live open WAL runs (`close_state == "open"`):** Unmet `minimum_activity` (and unanswered decisions with no subsequent request yet) classify as `UNKNOWN` (`run_open`, exit `4`) instead of `FAIL` (exit `2`). Text headers print `Run "..."  close="open"`.
-- **Custom policy:** `expect` accepts `model+host+mcp`, `model+host`, `mcp`, or `host`. Custom `min_activity` needs at least one positive count (and at least one positive non-turn count when `model` is expected).
-- **Answer verification:** Passing requires expected coverage, clean capture health, complete turns, valid links and matching text (or validated declared preparation) for every submitted answer, and attributed `tools/call` operations when model/host are in scope. A completely recorded tool error is not a failure.
-- **Local tools:** Text results from `attempt.call` / `attempt.acall` compare directly; non-comparable local dispatches stay `UNKNOWN` unless `answers="mcp"` (`--answers mcp`) is set (which excludes validated local answers only, requires at least one MCP answer, and reports `excluded_count`).
-- Evaluated over the whole run in one read transaction. `gate --text` prints `VERDICT:`, scope, `Expected:`, `Actual:`, `Run "..."  close="..."`, and witnesses.
+- **Decision-aware auto-profile:** When `expect` and `min_activity` are omitted, `gate` and `assert_evidence` infer the policy from recorded producers and decisions (`data.expectations`):
+  - `model+host[+mcp]` with **0 answerable decisions** (direct Q&A or all refused/deferred): `{"model_responses": 1}`, inferring `["host", "model"]` when `easy.mcp` has zero MCP activity.
+  - `model+host[+mcp]` with **non-refused/non-deferred decisions**: `{"answer_occurrences": 1}` plus `decision_accountability` (every authoritative `model.tool_call` must be answered in a later `model.request` or linked to a `refuse`/`defer` dispatch; dropped decisions fail with `unanswered_decision`).
+  - `mcp`-only proxy: `{"tool_calls": 1}`.
+  - `host`-only (`BehaviorRecorder` / pytest): `{"turns": 1}`, checking turn outcomes, `host.operation`, and `host.check`. When every non-rerun host turn has `host_outcome == "skipped"`, `gate` passes (`0`), sets `data.all_turns_skipped = true`, and prints a skipped-turns note in `gate --text`.
+- **Live open WAL runs:** Unmet `minimum_activity` on `close_state == "open"` runs returns `UNKNOWN` (`run_open`, exit `4`) with `close="open"` in text headers, not `FAIL`.
+- **Custom policy:** `expect` accepts `model+host+mcp`, `model+host`, `mcp`, or `host`; custom `min_activity` needs at least one positive count (and one positive non-turn count when `model` is expected).
+- **Answer verification:** Passing requires expected coverage, clean capture health, complete turns, valid links, matching text (or validated declared preparation) for every submitted answer, and attributed `tools/call` operations when model/host are in scope. A completely recorded tool error is not a failure.
+- **Local tools:** Text results from `attempt.call` / `attempt.acall` compare directly, and structured non-text results (`dict`, `list`, dataclasses, Pydantic models) pass when serialized and bound with `prepared=True`. Un-prepared non-text local dispatches stay `UNKNOWN` unless `answers="mcp"` (`--answers mcp`) is set alongside at least one MCP answer.
+- Evaluated in one read transaction. `gate --text` prints `VERDICT:`, scope, `Expected:`, `Actual:`, `Run "..."  close="..."`, and witnesses.
 
 ## `slice`, `payload`, and `query`
 
-- **`slice`:** Breadth-first link traversal behind one `request_event_id`. `data = {root_request_event_id, runs, turns, events, operations, links, artifacts, members, answers, complete, frontier}`.
-- **`payload`:** `data = {artifact, offset, returned_bytes, total_bytes, text, next_offset}` over UTF-8 character boundaries of retained artifact text.
-- **`query`:** `data = {columns, rows, returned_rows, has_more}` for one read-only `SELECT` or `WITH` statement (no `PRAGMA`, `EXPLAIN`, `VALUES`, writes, or raw BLOBs; convert with `hex`). Schema tables live in `src/evidattice/schema.sql`; `observed_events` is the authoritative view. Allowed SQL functions: `abs, avg, count, sum, total, min, max, round, coalesce, ifnull, nullif, length, lower, upper, substr, substring, trim, ltrim, rtrim, replace, instr, printf, format, typeof, hex, quote, unicode, char, like, glob, json, json_valid, json_extract, json_type, json_array_length, json_array, json_object, json_group_array, json_group_object, ->, ->>`.
+- **`slice`:** Breadth-first link traversal behind `request_event_id`: `data = {root_request_event_id, runs, turns, events, operations, links, artifacts, members, answers, complete, frontier}`.
+- **`payload`:** `data = {artifact, offset, returned_bytes, total_bytes, text, next_offset}` over UTF-8 boundaries of retained text.
+- **`query`:** `data = {columns, rows, returned_rows, has_more}` for one read-only `SELECT`/`WITH` (no `PRAGMA`, `EXPLAIN`, `VALUES`, writes, or raw BLOBs; use `hex`). Tables live in `src/evidattice/schema.sql`; `observed_events` is authoritative. Allowed functions: `abs, avg, count, sum, total, min, max, round, coalesce, ifnull, nullif, length, lower, upper, substr, substring, trim, ltrim, rtrim, replace, instr, printf, format, typeof, hex, quote, unicode, char, like, glob, json, json_valid, json_extract, json_type, json_array_length, json_array, json_object, json_group_array, json_group_object, ->, ->>`.
 
 ## CLI
 
@@ -193,9 +192,7 @@ Expect `VERDICT: PASS`. `doctor` defaults to text; `runs`, `check`, `turns`, `ex
 
 ### Files and directories
 
-Every `DB` input below accepts a schema 6 file or a directory (including `snapshot` source), ranking direct regular `.sqlite` files by newest database or WAL modification time.
-
-For automation, pass an explicit schema 6 file (or decode the JSON path printed on stderr after `Selected recording: ` when passing a directory). Python `inspect.*` readers and `assert_evidence` also accept directories using the same newest-`.sqlite` selection; only `evidattice mcp FILE` requires an explicit file. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
+Every `DB` input (including `snapshot` source) accepts a schema 6 file or a directory, picking the newest direct regular `.sqlite` file by DB or WAL mtime. For automation, pass an explicit file (or decode the JSON path on stderr after `Selected recording: `). Python `inspect.*` and `assert_evidence` use the same directory selection; only `evidattice mcp FILE` requires an explicit file. Check the [closed pytest recording with SQLite](agent-guide.md#record-a-test-with-pytest).
 
 ### Options by command
 
@@ -214,9 +211,9 @@ All `DB` commands accept `--timeout` (default `10`, range `(0, 30]`). Omitting `
 | `sql DB SQL` | JSON | `--params JSON`, `--limit`, `--max-output-bytes`, `--no-content` |
 | `snapshot DB OUT` | JSON | `--overwrite` (atomically replace an existing closed schema 6 file) |
 
-- `runs --text` prints `demo_case` and bounded environment tags unless `--no-content` is passed. Passing both `--json` and `--text` returns `invalid_cli` with exit `1`.
-- `schema` prints the full JSON contract (all 11 Python readers, limits, exit codes, and auto-profile metadata). `demo` accepts `--output` (file or directory) or `--output-dir`.
-- [MCP inspection](mcp-inspection.md) takes `--allow-content`; [proxy](proxy.md) takes `--record`, `--require-recording`, and `--capture` before `--`. Reader usage errors exit `1`; `proxy` and `demo` usage errors exit `2`. `python -m evidattice` runs the same CLI.
+- `runs --text` prints `demo_case` and environment tags unless `--no-content` is passed. Passing both `--json` and `--text` returns `invalid_cli` (exit `1`).
+- `schema` prints the JSON contract; `demo` accepts `--output` or `--output-dir`.
+- [MCP inspection](mcp-inspection.md) takes `--allow-content`; [proxy](proxy.md) takes `--record`, `--require-recording`, and `--capture` before `--`. Reader usage errors exit `1`; `proxy`/`demo` exit `2`. `python -m evidattice` runs the same CLI.
 
 ## Investigate a demo recording
 
@@ -240,14 +237,14 @@ evidattice doctor "$DEMO" --run "$MUTATED"   # exit 0
 No diagnostic items in this bounded view; this does not establish complete capture.
 ```
 
-In the demo's `mixed` run, the synthetic local answer has no comparable result payload linked, so default `gate` returns `UNKNOWN` while `--answers mcp` passes (local text tools via `AgentRecorder`'s `attempt.call`/`attempt.acall` compare directly and pass the default gate):
+In the `mixed` run, the synthetic local answer lacks a comparable result payload, so default `gate` returns `UNKNOWN` while `--answers mcp` passes:
 
 ```sh
 evidattice gate "$DEMO" --run "$MIXED"   # exit 4
 evidattice gate "$DEMO" --run "$MIXED" --answers mcp   # exit 0
 ```
 
-Pass an explicit file (and `--run` for an earlier run) so every step inspects the exact same recording:
+Pass an explicit file (and `--run` for earlier runs):
 
 ```sh
 evidattice runs "$DEMO"   # exit 0
@@ -262,18 +259,10 @@ evidattice runs "$demo_parent/missing.sqlite"   # exit 3
 3. `turns FILE --run RUN` lists `data.items[].flags` and `turn.turn_id`.
 4. `explain FILE --run RUN --turn TURN` (or `--last`) lists `data.calls[].model_call_id`.
 5. Add `--model-call CALL` to inspect `data.detail.input_answers[]` and event `payload_ref`s.
-6. `payload FILE ARTIFACT --run RUN` reads retained text (compare the later call's `message_artifact_id` against the earlier call's `mcp.response` `payload_ref`).
+6. `payload FILE ARTIFACT --run RUN` reads retained text (compare `message_artifact_id` against `mcp.response` `payload_ref`).
 
-```text
-evidattice explain FILE --run RUN --turn TURN --model-call CALL
-evidattice payload FILE ARTIFACT --run RUN
-```
-
-Report the file, run, gate flags, verdict and exit code, event IDs, and any `unknowns` or `cutoffs`.
+Report the file, run, gate flags, verdict, exit code, event IDs, and any `unknowns` or `cutoffs`.
 
 ## `snapshot`
 
-`evidattice snapshot DB OUT` and `inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)` copy a recording (including an active WAL file) into a portable file: `data = {output_path, journal_mode: "delete", verified: true, source_run_states: [{run_id, close_state}]}`.
-
-- Default (`overwrite=False`) refuses existing `OUT`. With `--overwrite` (`overwrite=True`), an existing closed Evidattice schema 6 file with no sidecars is replaced atomically after verification; symlinks, WAL targets, sidecars, and non-Evidattice files are refused untouched.
-- Open or incomplete runs keep their recorded state. Never delete `-wal` or `-shm` files by hand.
+`evidattice snapshot DB OUT` / `inspect.snapshot(path, output, *, timeout=10.0, overwrite=False)` copy a recording (including live WAL) into a portable file: `data = {output_path, journal_mode: "delete", verified: true, source_run_states: [{run_id, close_state}]}`. Default refuses existing `OUT`; `--overwrite` atomically replaces a closed sidecar-free schema 6 file (symlinks, WAL targets, sidecars, and foreign files are refused untouched). Never delete `-wal` or `-shm` files by hand.

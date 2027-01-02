@@ -2,61 +2,49 @@
 
 **Version and tag `0.6.0` · Python 3.11+ · SQLite schema 6**
 
-The [README](../README.md) pins the package and documentation links to `0.6.0`. For development, follow the [agent guide](agent-guide.md) at the exact source commit and use its checkout instructions.
+The [README](../README.md) pins installation and documentation links to `0.6.0`. For source checkouts, see the [agent guide](agent-guide.md).
 
-The manual [publish workflow](../.github/workflows/publish.yml) prepares one wheel/sdist pair and can promote that pair through TestPyPI, PyPI and GitHub. Hosted validation, tagging and publication require separate authorization. The existence of this workflow or a candidate artifact does not establish that a registry release has occurred.
+The manual [publish workflow](../.github/workflows/publish.yml) builds one wheel/sdist candidate from `main`, verifies it, and promotes that exact pair through TestPyPI, PyPI, and GitHub Releases.
 
-## Modes and identity
+## Workflow inputs and CI gate
 
-`workflow_dispatch` accepts these inputs:
+Run `.github/workflows/publish.yml` via `workflow_dispatch` from `main`:
 
 | Input | Required value |
 |---|---|
-| `mode` | `validate-only` (default), or explicit `staged-release` |
-| `expected_commit` | The full lowercase 40-character reviewed commit SHA currently on `main` |
+| `mode` | `validate-only` (default) or `staged-release` |
+| `expected_commit` | Lowercase 40-character commit SHA on `main` |
 | `release_version` | `0.6.0` |
-| `planned_tag` | `0.6.0`, without a `v` prefix |
+| `planned_tag` | `0.6.0` (no `v` prefix) |
 
-Dispatch either mode from `main` after the required exact-commit main-push CI has succeeded. Both modes bind the checkout, exported source and package metadata to the supplied identity. `validate-only` builds, checks and stores the public candidate artifact; it does not upload to a registry, create or move a tag, create a GitHub Release, or change repository settings.
+- `validate-only` builds, checks, and uploads the 4-file candidate Actions artifact without publishing or tagging.
+- `staged-release` additionally requires an existing annotated `0.6.0` tag pointing to `expected_commit`, and rechecks `main`, tag, and candidate digests before every stage.
+- Both modes require a passing **main push** run of CI workflow ID `403832745` (`.github/workflows/ci.yml`) from GitHub Actions app `15368` on `expected_commit` with all three jobs green: `core / Python 3.11`, `core / Python 3.14`, and `integration / Python 3.14`.
 
-`staged-release` additionally requires an existing annotated `0.6.0` tag that peels to the exact reviewed commit. Create that tag only under the release maintainer's separate authorization. Main, tag, workflow and candidate identity are checked again after approval waits and before consequential stages. If the source identity changes, stop and review the new state.
+## Four-file candidate
 
-Both `validate-only` and `staged-release` require a completed successful **main push** run of CI workflow ID `403832745` at `.github/workflows/ci.yml`, for the exact commit in `Steady-Hand-AI/evidattice`. Its required jobs are:
-
-- `core / Python 3.11`
-- `core / Python 3.14`
-- `integration / Python 3.14`
-
-The check binds the selected CI run ID and attempt in the manifest and verifies GitHub Actions app identity `15368`. A PR merge run, another workflow, a stale commit, a similarly named status, a missing job or unverifiable API response is not a substitute.
-
-## One candidate, four files
-
-The build starts from a clean tracked-source export. It runs the source/archive guard, strict Twine checks, installed core smoke outside the source tree, and a fresh safe sdist extraction/rebuild. The rebuilt wheel must have the same normalized member names and bytes, including relevant metadata, as the original wheel; archive timestamp differences are allowed. The comparison wheel is a validation output, not a replacement for the original pair.
-
-The candidate artifact contains exactly these files in one flat directory:
+The build exports clean tracked source, runs the package guard, strict Twine checks, installed core smoke, and an sdist-to-wheel rebuild parity check (normalized member names and bytes must match; archive timestamps may differ). It uploads one flat Actions artifact containing exactly four files:
 
 | File | Purpose |
 |---|---|
-| `evidattice-0.6.0-py3-none-any.whl` | Original installable wheel |
-| `evidattice-0.6.0.tar.gz` | Original source distribution |
-| `manifest.json` | Repository, commit/tree, workflow, version/tag, CI run/attempt and package filenames, sizes and SHA256 values |
-| `SHA256SUMS` | Checksums for the two distributions |
+| `evidattice-0.6.0-py3-none-any.whl` | Installable wheel |
+| `evidattice-0.6.0.tar.gz` | Source distribution |
+| `manifest.json` | Commit, tree, workflow, version, tag, CI run/attempt, filenames, sizes, and SHA-256 digests |
+| `SHA256SUMS` | Distribution checksums |
 
-Both modes upload this candidate Actions artifact for inspection. Every later job downloads the artifact from the same workflow run and verifies its complete file set, identities, sizes and hashes before use. No stage rebuilds or replaces the candidate. Runner-local reports, environments, recordings and raw test output are not candidate or release assets.
+Downstream jobs download and verify this exact artifact without rebuilding.
 
-The first `testpypi` environment gate occurs before any registry upload. The release reviewer inspects this run's candidate, verifies its manifest/checksums and authorizes those exact bytes before approving the gate. A prior validate-only run cannot authorize a later run's newly built pair. The `pypi` approval preserves the same approved pair after TestPyPI verification.
+## Environments and Trusted Publishers
 
-## Maintainer setup
+Configure GitHub environments with `main`-only deployment rules (the workflow uses OIDC with `id-token: write` only on registry jobs and `contents: write` only on GitHub Release; no tokens or passwords are stored):
 
-Configure these environments with protected-branch deployment restrictions. The workflow itself admits only `main`.
-
-| GitHub environment | Required approval | Capability |
+| GitHub environment | Approval | Role |
 |---|---|---|
-| `testpypi` | Release reviewer | TestPyPI Trusted Publishing |
-| `pypi` | Release reviewer | PyPI Trusted Publishing |
-| `github-release` | No additional review gate | Finalize GitHub Release after PyPI verification |
+| `testpypi` | Required reviewer | TestPyPI Trusted Publishing |
+| `pypi` | Required reviewer | PyPI Trusted Publishing |
+| `github-release` | Automatic after PyPI | Create and publish GitHub Release |
 
-Set up a pending or existing Trusted Publisher in each registry with these exact values:
+Trusted Publisher settings:
 
 | Setting | TestPyPI | PyPI |
 |---|---|---|
@@ -66,11 +54,9 @@ Set up a pending or existing Trusted Publisher in each registry with these exact
 | Workflow filename | `publish.yml` | `publish.yml` |
 | Environment | `testpypi` | `pypi` |
 
-The registry account owner completes account-side setup in their normal browser. No registry password or API token belongs in source, workflow inputs, chat, logs or artifacts. The workflow uses OIDC; only registry jobs receive `id-token: write`. Only GitHub Release finalization receives `contents: write`. Checkout does not persist credentials. Missing account setup or permission prevents that stage from executing; local package and release-helper checks can still proceed.
+## Dispatch commands
 
-## Optional validation and staged publication
-
-Before either dispatch, integrate the approved commit through the normal repository process and verify successful main-push CI for the resulting full SHA. Replace the placeholder with that reviewed commit on `main` and verify the workflow inputs. `validate-only` is optional; it cannot bypass main-push CI for a local or branch candidate:
+Validate a candidate on `main`:
 
 ```sh
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
@@ -79,7 +65,7 @@ gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f release_version=0.6.0 -f planned_tag=0.6.0
 ```
 
-If validate-only was run, inspect its four-file candidate and results in [Actions](https://github.com/Steady-Hand-AI/evidattice/actions). With the reviewed main identity and required CI still valid, registry/environment setup complete, and the annotated tag correct, an authorized maintainer can request staged publication. This run builds its own candidate for approval:
+Run staged publication (inspect the artifact in [Actions](https://github.com/Steady-Hand-AI/evidattice/actions) before approving `testpypi` and `pypi`):
 
 ```sh
 release_commit='<FULL_40_CHARACTER_REVIEWED_COMMIT>'
@@ -88,25 +74,20 @@ gh workflow run publish.yml --repo Steady-Hand-AI/evidattice --ref main \
     -f release_version=0.6.0 -f planned_tag=0.6.0
 ```
 
-Inspect and approve the candidate produced by this staged run at the `testpypi` gate. The ordered stages are:
+Stages run strictly in order:
 
-1. Inspect TestPyPI's exact-version state, upload only missing approved files, then anonymously verify the full filename set, hashes, sizes and downloaded bytes. Install the downloaded wheel in a fresh environment and run the installed core smoke.
-2. After successful TestPyPI verification and `pypi` approval, repeat the same checks and installation against PyPI using the same approved pair.
-3. After successful PyPI verification, verify the GitHub tag, release title, curated [release notes](release-notes.md) and four asset bytes. Verify the complete draft before publishing it, then verify the published state. Release notes come from the reviewed source; they are not a fifth asset.
+1. **TestPyPI:** Upload missing approved files, verify downloaded bytes against `manifest.json`, and run installed core smoke on the downloaded wheel.
+2. **PyPI:** After `pypi` approval, repeat upload, byte verification, and installed smoke on PyPI.
+3. **GitHub Release:** Verify the tag, draft release using [release notes](release-notes.md) plus the four candidate assets, then publish and verify.
 
-TestPyPI is mandatory. Registry propagation checks use bounded retries; exhausted retries leave a failed or partial state rather than a success claim. Per-version concurrency serializes release mutations without cancelling an in-progress release.
+## Partial resume and conflicts
 
-## Resume and conflicts
+- **Safe resume:** A rerun may upload only missing registry files or release assets after confirming every already-present expected item is byte-identical to `manifest.json`.
+- **Hard stop on conflict:** Unexpected filenames, mismatched bytes, a moved tag, or conflicting release metadata halt the run. Never delete or overwrite a registry release, move a tag, or replace published assets.
 
-A partial run may upload only missing expected registry files or GitHub assets after proving every already-present expected item is byte-identical to the approved manifest. An identical completed state is success only after complete verification. Unexpected filenames, different bytes, a moved/wrong tag or conflicting release metadata stop the process.
+## Local release-helper tests
 
-Do not delete or overwrite a registry release, move a tag, replace public assets, or use blind skip-existing behavior to turn a conflict into a pass. Reconcile the observed state with the release maintainer. A failed check prevents downstream mutations; retain the observed partial state and rerun only under the applicable exact-commit and exact-artifact authorization.
-
-## Local verification and limits
-
-The [testing guide](testing.md) covers the installed package, source/archive guard and selected CI suites. Release-specific helper tests use synthetic service responses to exercise identity failures, artifact tampering, partial resume, conflicts, registry installation failure and downstream ordering without publishing anything. Fresh build checks include strict Twine validation, original/rebuilt wheel parity and installed smoke.
-
-Run the release helper tests from the repository in a fresh environment with the declared [release toolchain](../requirements/release.txt):
+See the [testing guide](testing.md) for package and CI suites. Run the offline release-helper unit tests in a clean venv with [requirements/release.txt](../requirements/release.txt):
 
 ```sh
 release_python=$(command -v "${EVIDATTICE_PYTHON:-python3}") || exit 1
@@ -117,6 +98,4 @@ TMPDIR="$release_work" "$release_work/env/bin/python" -I -B \
     -m unittest discover -s tools -p 'test_release*.py' -v
 ```
 
-Tests that inspect a real candidate pair can use `EVIDATTICE_GUARD_SOURCE`, `EVIDATTICE_GUARD_WHEEL` and `EVIDATTICE_GUARD_SDIST` pointing to the pristine export and distributions built in the [testing recipe](testing.md). Keep these paths outside the checkout. The publish workflow owns release helper execution with its run identity and permissions; local tests do not provide a publication bypass.
-
-A local helper test is not evidence of a live registry upload, an OIDC exchange, a hosted release workflow or a published GitHub Release. Report those stages only after observing the authorized run. The release workflow changes no capture, inspection, schema or optional SDK contract.
+Set `EVIDATTICE_GUARD_SOURCE`, `EVIDATTICE_GUARD_WHEEL`, and `EVIDATTICE_GUARD_SDIST` (pointing outside the checkout) to run candidate-pair checks against locally built distributions.

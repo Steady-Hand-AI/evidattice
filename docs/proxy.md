@@ -37,12 +37,13 @@ Without `--require-recording`, an unavailable destination forwards traffic witho
 evidattice gate FILE --text            # infers MCP-only profile (tool_calls >= 1)
 evidattice check FILE --expect mcp     # MCP boundary and integrity check
 evidattice turns FILE --text           # lists operations when there are no turns
-evidattice doctor FILE
+evidattice turns FILE --last --text    # shows the latest recorded MCP operation
+evidattice doctor FILE                 # lists unattributed_operation with name and status
 evidattice sql FILE "SELECT o.operation_id, o.name, o.status, e.payload_ref FROM operations AS o LEFT JOIN events AS e ON e.run_id=o.run_id AND e.event_id=o.end_event_id WHERE o.run_id=? AND o.method='tools/call'" --params '["RUN_ID"]' --limit 20
 evidattice payload FILE ARTIFACT_ID --run RUN_ID --max-bytes 128
 ```
 
-`evidattice gate FILE` infers the MCP-only profile (`expect=["mcp"]`, `min_activity={"tool_calls": 1}`) automatically; pass `--expect model,host,mcp` to require host and model coverage too. `evidattice mcp FILE` reads proxy recordings live (including WAL) or closed. Try `examples/proxy_server.py` (`answer({})` returns `42`).
+`evidattice gate FILE` infers the MCP-only profile (`expect=["mcp"]`, `min_activity={"tool_calls": 1}`) automatically; pass `--expect model,host,mcp` to require host and model coverage too. `evidattice doctor FILE` reports operation `name` and `status` in `location` on `unattributed_operation` items. `evidattice mcp FILE` reads proxy recordings live (including WAL) or closed. Try `examples/proxy_server.py` (`answer({})` returns `42`).
 
 ## Limits
 

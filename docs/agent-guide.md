@@ -1,6 +1,6 @@
 # Agent guide
 
-Compact walkthroughs for installing Evidattice `0.6.0`, recording pytest tests, behavior measurements, and core `Recorder` turns, reading failing verdicts, and verifying exit codes. For autonomous agent operating rules, the 4-lane integration router, client configs (Claude Code, Codex, Cursor, Windsurf, Cline, VS Code, CI), and full `AgentRecorder` recipes, start with [Agent setup](agent-setup.md) or [llms.txt](../llms.txt).
+Compact walkthroughs for installing Evidattice `0.6.0`, recording pytest tests, behavior measurements, and core `Recorder` turns, reading failing verdicts, and verifying exit codes. For agent operating rules, the 4-lane integration router, client configs (Claude Code, Codex, Cursor, Windsurf, Cline, VS Code, CI), and full `AgentRecorder` recipes, start with [Agent setup](agent-setup.md) or [llms.txt](../llms.txt).
 
 ## Install
 
@@ -50,7 +50,7 @@ db.close()
 PY
 ```
 
-Expect two IDs and `ok` (or `error` on failure). This reports only the native test call outcome; it says nothing about teardown or unobserved effects.
+Expect two IDs and `ok` (or `error` on failure). This reports only the native test call outcome; it says nothing about teardown or unobserved effects. Running `evidattice explain run.sqlite --last --text` also displays `dataset_item`, `outcome`, and metadata-only `host_events` (`host.operation`, `host.measurement`, `host.check`) directly.
 
 ## Record typed behavior facts
 
@@ -96,7 +96,7 @@ subtotal present 10
 tax missing None
 ```
 
-SQLite stores decimals as canonical JSON text in `artifacts` linked from `host.measurement` events. Compare with `Decimal`. Measurements accept `int`, `bool`, finite `float` or `Decimal`, `str` and explicit `None`; for missing or redacted data omit the value and supply a reason.
+SQLite stores decimals as canonical JSON text in `artifacts` linked from `host.measurement` events. Compare with `Decimal`. Measurements accept `int`, `bool`, finite `float` or `Decimal`, `str` and explicit `None`; for missing or redacted data omit the value and supply a reason. Running `evidattice explain behavior.sqlite --last --text` displays `dataset_item`, `outcome`, and metadata-only `host_events` (`host.operation`, `host.measurement`, `host.check`) without reading artifact bodies.
 
 ## Record and inspect your code
 
@@ -183,17 +183,12 @@ assert_evidence(path="evidattice.sqlite", run=None, run_id=None, expect=None, mi
 
 - PASS returns the gate result. FAIL or UNKNOWN raises `AssertionError` with the gate text.
 - A read, configuration, timeout, or disabled/unstarted recorder (`reason="recording_disabled"`) error raises `EvidenceReadError`. Supplying conflicting `run=` / `run_id=` values or an explicit `run=` / `run_id=` conflicting with a recorder raises `ValueError`.
-- When `expect` and `min_activity` are `None`, `gate` infers the profile from the recording's producers and decisions:
-  - `model+host[+mcp]` with 0 answerable tool decisions: `{"model_responses": 1}` (inferring `["host", "model"]` when `easy.mcp` has no MCP activity).
-  - `model+host[+mcp]` with non-refused/non-deferred tool decisions: `{"answer_occurrences": 1}` plus `decision_accountability` (every authoritative `model.tool_call` answered in a later request or linked to a `refuse`/`defer` dispatch).
-  - `mcp`-only proxy: `{"tool_calls": 1}`.
-  - `host`-only (`BehaviorRecorder` / pytest): `{"turns": 1}`.
-- Unmet minimum activity on a still-open WAL run returns `UNKNOWN` (`run_open`, exit `4`), not `FAIL`.
+- When `expect` and `min_activity` are `None`, `gate` infers the profile from recorded producers and decisions (`model+host` Q&A -> `model_responses >= 1`; tool-calling runs -> `decision_accountability` + `answer_occurrences >= 1`; `mcp`-only proxy -> `tool_calls >= 1`; `host`-only `BehaviorRecorder`/pytest -> `turns >= 1`; live open WAL runs with unmet activity return `UNKNOWN` / `run_open`). See [gate auto-profile](inspection.md#gate).
 - `allow_local_tools=True` is `--answers mcp`. Keep a separate assertion on your application's result; faithful capture can record a wrong answer. [Regression example](../examples/regression/test_host.py)
 
 ## Go further
 
-- [Agent setup](agent-setup.md) and [llms.txt](../llms.txt) for autonomous coding agent wiring and pre-tested recipes.
+- [Agent setup](agent-setup.md) and [llms.txt](../llms.txt) for coding agent setup and pre-tested recipes.
 - [Complete local host example](easy-integration.md#complete-sdk-free-host-example), [native OpenAI Chat & streaming](easy-integration.md#native-openai-chat), and [diagnostics](easy-integration.md#limits-and-diagnostics).
 - [Configure the inspector](mcp-inspection.md#configure-a-host), [investigate over MCP](mcp-inspection.md#investigate-over-mcp), or [record a server with the proxy](mcp-inspection.md#record-a-server-with-the-proxy).
 - [Inspect demo recordings](inspection.md#investigate-a-demo-recording) and [read JSON results](inspection.md#result-envelope).

@@ -209,6 +209,7 @@ def test_schema_covers_all_public_inspection_operations():
     assert operations["diagnose"]["cli"] == "doctor"
     assert operations["find_turns"]["optional_defaults"]["last"] is False
     assert operations["snapshot"]["optional_defaults"]["overwrite"] is False
+    assert contract["limits"]["explain_host_events"] == 200
     assert contract["limits"]["diagnose_events"] == {"default": 50, "min": 1, "max": 200}
     assert contract["gate_statuses"]["auto_profile"] is True
     assert {"model_and_host", "mcp_only", "host_only"} <= set(contract["gate_statuses"]["default_profiles"])
@@ -262,6 +263,12 @@ def test_release_docs_match_package_version_and_schema_6():
     assert release_notes.startswith(f"# Evidattice {version}\n")
     assert f"python -m pip install evidattice=={version}" in release_notes
     assert f"**Version and tag `{version}` · Python 3.11+ · SQLite schema 6**" in releasing
+    assert len(releasing.split()) <= 850, f"docs/releasing.md should stay concise (got {len(releasing.split())} words)"
+    for boilerplate in (
+        "does not establish that a registry release has occurred",
+        "not evidence of a live registry upload",
+    ):
+        assert boilerplate not in releasing.lower(), f"docs/releasing.md still contains boilerplate: {boilerplate}"
     for text in (release_notes, releasing):
         lowered = text.lower()
         assert "schema 7" not in lowered
@@ -271,6 +278,11 @@ def test_release_docs_match_package_version_and_schema_6():
         assert re.search(r"\b0\.5\.\d+\b", text) is None
     headings = re.findall(r"^## (\d+\.\d+\.\d+)$", changelog, re.MULTILINE)
     assert headings and headings[0] == version and any(h.startswith("0.5.") for h in headings[1:])
+    assert "## Unreleased" not in changelog
+    for token in ("host_events", "structured_content", "--last --text"):
+        assert token in changelog, f"CHANGELOG.md must document {token}"
+    for token in ("host_events", "structured_content", "--last --text"):
+        assert token in release_notes, f"docs/release-notes.md must document {token}"
     tagged = f"https://github.com/Steady-Hand-AI/evidattice/blob/{version}/"
     links = re.findall(r"\[[^\]]+\]\(([^\s)]+)\)", release_notes)
     assert links
@@ -419,7 +431,13 @@ def test_capture_architecture_and_inspection_docs_sync():
     map_page = parse(map_text)
     for kind in ("host.operation", "host.measurement", "host.check"):
         assert f"<code>{kind}</code>" in map_text, f"docs/architecture.html must show {kind}"
+    assert "results stored by a checker" not in map_text, "docs/architecture.html must not misdescribe reserved findings table"
     assert {"evidattice.behavior", "evidattice.pytest_scope"} <= names(map_page, "data-module")
+
+    mcp_doc = (ROOT / "docs" / "mcp-inspection.md").read_text(encoding="utf-8")
+    assert "host_events" in mcp_doc and "--last --text" in mcp_doc
+    proxy_doc = (ROOT / "docs" / "proxy.md").read_text(encoding="utf-8")
+    assert "--last --text" in proxy_doc and "unattributed_operation" in proxy_doc
 
     inspection_text = INSPECTION.read_text(encoding="utf-8")
     assert "The Python readers and `evidattice mcp` require" not in inspection_text

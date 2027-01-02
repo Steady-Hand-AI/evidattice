@@ -139,6 +139,7 @@ def test_schema_exact_discovery_contract():
     check.equal(data["limits"]["query_value_bytes"], 8388608, msg="Arbitrary SQL exposes its fixed native value and encoded-row limit")
     check.equal(data["limits"]["cursor_chars"], 8192, msg="Discovery exposes one shared ceiling for complete incoming and generated cursor tokens")
     check.equal(data["limits"]["explain_calls"], 50, msg="Overview call cap is discoverable")
+    check.equal(data["limits"]["explain_host_events"], 200, msg="Overview host_events cap is discoverable")
     check.equal(data["limits"]["explain_detail_records"], 200, msg="Selected detail cap counts all array records")
     check.equal(data["check_statuses"], {"values": ["pass", "fail", "unknown", "not_applicable"], "reserved": ["warn"], "exits": {"pass": 0, "not_applicable": 0, "unknown": 4, "fail": 2}}, msg="Check discovery reports completion exits and keeps reserved warn distinct from emitted statuses")
     check.equal(data["gate_statuses"]["values"], ["pass", "fail", "unknown"], msg="Gate statuses retain pass/fail/unknown values")

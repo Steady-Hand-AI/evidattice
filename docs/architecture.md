@@ -2,7 +2,7 @@
 
 Evidattice captures explicit observations at the `model`, `host`, and `mcp` boundaries of a host application, stores them in one canonical schema 6 SQLite file, and reads that file back read-only. The host owns its native work; the recorder owns bounded capture and storage. The [one-page diagram](architecture.html) shows the same structure at a glance.
 
-For autonomous coding agent onboarding see [Agent setup](agent-setup.md); for pytest and `BehaviorRecorder` walkthroughs see [Agent guide](agent-guide.md).
+For coding agent setup see [Agent setup](agent-setup.md); for pytest and `BehaviorRecorder` walkthroughs see [Agent guide](agent-guide.md).
 
 ```text
 host ──► AgentRecorder / BehaviorRecorder / pytest / adapters / Recorder / proxy
@@ -57,7 +57,7 @@ Python modules live under `src/evidattice/`. Top-level `evidattice/__init__.py` 
 - **Ownership:** The host owns native SDK work and client lifetimes; capture never gates native delivery after startup. One writer thread owns the write connection until close; readers use separate read-only connections. Recorders belong to their creator process.
 - **Capture:** Values freeze outside the admission lock; admission checks capacity and queues atomically. Accepted means queued, not committed. Operation starts reserve completion capacity. Writer commits FIFO batches with one savepoint per bundle. Links are strictly explicit; comparisons use original values with a per-run HMAC key.
 - **Close:** Close waits a finite timeout; only a joined writer and verified file report `portable`. Portable does not imply complete; a turn is `complete` only when ended with zero loss and no unfinished work.
-- **Reading & gate:** Each reader call runs one bounded, read-only transaction with one deadline. `gate` evaluates the full run in one transaction, inferring decision-aware expectations (`model_responses >= 1` for 0-decision Q&A; `decision_accountability` + `answer_occurrences >= 1` when answerable tool decisions exist; `tool_calls >= 1` for proxy; `turns >= 1` for host-only) and treating unmet activity on open WAL runs as `UNKNOWN` (`run_open`). `snapshot` stages privately and publishes atomically. Recorded content is untrusted data.
+- **Reading & gate:** Each reader call runs one bounded, read-only transaction with one deadline. `gate` evaluates the full run in one transaction, inferring decision-aware expectations from recorded producers and decisions ([Inspection gate](inspection.md#gate)) and treating unmet activity on open WAL runs as `UNKNOWN` (`run_open`). `snapshot` stages privately and publishes atomically. Recorded content is untrusted data.
 - **Proxy:** One forwarding loop passes raw bytes unchanged with blocking parent stdio; a separate observer copies bounded frames and stops correlation without disrupting forwarding when request identity becomes uncertain.
 
 Details: [Capture](capture.md), [Integrations](integrations.md), [Inspection](inspection.md), [Recording proxy](proxy.md).

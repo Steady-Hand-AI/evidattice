@@ -1,6 +1,6 @@
 # Capture API
 
-The core, SDK-free recording API (schema 6). Most hosts should use [`AgentRecorder`](easy-integration.md); SDK adapters live in [Integrations](integrations.md).
+The core, SDK-free recording API (schema 6). Most LLM hosts should use [`AgentRecorder`](easy-integration.md), pure-Python workflows can use [`BehaviorRecorder`](agent-guide.md#record-typed-behavior-facts) for `host.operation`/`host.measurement`/`host.check` recording, and SDK adapters live in [Integrations](integrations.md).
 
 ```text
 from evidattice import Recorder, RecorderError, MISSING
