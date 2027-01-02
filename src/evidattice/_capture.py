@@ -362,11 +362,12 @@ class Preparation:
                      details_json=json_text(details))
         return self._simple(event, payload, facts.get("retention"), partial=not complete)
 
-    def dispatch(self, scope, action, name, arguments, decision_event_ids, complete):
+    def dispatch(self, scope, action, name, arguments, decision_event_ids, complete, retention=None):
         choice(action, ("execute", "refuse", "local", "defer"), "dispatch action")
         validate_control(name, "dispatch name", nullable=True)
         boolean(complete, "complete")
         arguments = freeze(arguments)
+        retention = None if retention is None else freeze(retention)
         event = self._event("host.dispatch", "host", scope, complete=complete, state=action, name=name)
         sources = list(sequence(decision_event_ids, "decision sources"))
         links, losses = [], []
@@ -379,7 +380,7 @@ class Preparation:
         details = json.loads(event["details_json"])
         details.update(args_digest=self._digest_args(payload, complete), decision_event_ids=sources)
         event["details_json"] = json_text(details)
-        return self._simple(event, payload, None, losses=losses,
+        return self._simple(event, payload, retention, losses=losses,
                             partial=not complete, links=links)
 
     def _attribution(self, scope, decision_id, dispatch_event_id, link_basis):

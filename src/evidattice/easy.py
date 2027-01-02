@@ -4,19 +4,25 @@ Only ordinary JSON and the named native SDK adapters are supported. Importing
 this module starts no writer and imports no optional SDK.
 """
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
 import dataclasses
 from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal
+import enum
 import functools
 import inspect
 import json
 import logging
+import math
 import os
 import sys
+import uuid
 import weakref
 
 from . import MISSING, Recorder
+from ._config import timeout_seconds
 from ._logging import emit
 from ._storage import resolve_recording_path
 from .integrations._common import (EvidenceBase, copy_json, policy_retention,
@@ -91,12 +97,12 @@ def _is_anyllm_callable(native):
 
 
 def _extract_tool_call(tool_call):
-    if type(tool_call) is dict:
+    if isinstance(tool_call, Mapping):
         tc_id = tool_call.get("id")
         if tc_id is None:
             tc_id = tool_call.get("provider_ref")
         fn = tool_call.get("function")
-        if type(fn) is dict:
+        if isinstance(fn, Mapping):
             fn_name, raw_args = fn.get("name"), fn.get("arguments")
         elif fn is not None:
             fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
@@ -110,7 +116,7 @@ def _extract_tool_call(tool_call):
         if tc_id is None:
             tc_id = getattr(tool_call, "provider_ref", None)
         fn = getattr(tool_call, "function", None)
-        if type(fn) is dict:
+        if isinstance(fn, Mapping):
             fn_name, raw_args = fn.get("name"), fn.get("arguments")
         elif fn is not None:
             fn_name, raw_args = getattr(fn, "name", None), getattr(fn, "arguments", None)
@@ -151,9 +157,9 @@ def _json_equal(left, right):
 
 
 def _extract_raw_args_text(tool_call, fn_args, args_need_backfill):
-    if type(tool_call) is dict:
+    if isinstance(tool_call, Mapping):
         fn = tool_call.get("function")
-        if type(fn) is dict:
+        if isinstance(fn, Mapping):
             raw_args = fn.get("arguments")
         elif fn is not None:
             raw_args = getattr(fn, "arguments", None)
@@ -163,7 +169,7 @@ def _extract_raw_args_text(tool_call, fn_args, args_need_backfill):
                 raw_args = tool_call.get("arguments", MISSING)
     else:
         fn = getattr(tool_call, "function", None)
-        if type(fn) is dict:
+        if isinstance(fn, Mapping):
             raw_args = fn.get("arguments")
         elif fn is not None:
             raw_args = getattr(fn, "arguments", None)
@@ -188,42 +194,87 @@ def _extract_manual_tool_calls(response, tool_calls):
             raise ValueError("tool_calls must be a list, tuple, or None")
         candidates = [(0, idx, item) for idx, item in enumerate(tool_calls)]
     elif response is not None and not isinstance(response, (str, bytes)):
-        choices = response.get("choices") if type(response) is dict else getattr(response, "choices", None)
+        choices = response.get("choices") if isinstance(response, Mapping) else getattr(response, "choices", None)
         if type(choices) in (list, tuple):
             for pos, item in enumerate(choices):
                 if item is None or isinstance(item, (str, bytes)):
                     continue
-                raw_idx = item.get("index") if type(item) is dict else getattr(item, "index", None)
+                raw_idx = item.get("index") if isinstance(item, Mapping) else getattr(item, "index", None)
                 c_idx = raw_idx if type(raw_idx) is int and raw_idx >= 0 else pos
-                msg = item.get("message") if type(item) is dict else getattr(item, "message", None)
+                msg = item.get("message") if isinstance(item, Mapping) else getattr(item, "message", None)
                 if msg is None or isinstance(msg, (str, bytes)):
                     continue
-                msg_tcs = msg.get("tool_calls") if type(msg) is dict else getattr(msg, "tool_calls", None)
+                msg_tcs = msg.get("tool_calls") if isinstance(msg, Mapping) else getattr(msg, "tool_calls", None)
                 if type(msg_tcs) in (list, tuple) and msg_tcs:
                     for t_idx, tc in enumerate(msg_tcs):
                         candidates.append((c_idx, t_idx, tc))
         if not candidates:
-            top_tcs = response.get("tool_calls") if type(response) is dict else getattr(response, "tool_calls", None)
+            top_tcs = response.get("tool_calls") if isinstance(response, Mapping) else getattr(response, "tool_calls", None)
             if type(top_tcs) in (list, tuple) and top_tcs:
                 candidates = [(0, idx, item) for idx, item in enumerate(top_tcs)]
+        if not candidates:
+            msg = response.get("message") if isinstance(response, Mapping) else getattr(response, "message", None)
+            if msg is not None and not isinstance(msg, (str, bytes)):
+                msg_tcs = msg.get("tool_calls") if isinstance(msg, Mapping) else getattr(msg, "tool_calls", None)
+                if type(msg_tcs) in (list, tuple) and msg_tcs:
+                    candidates = [(0, idx, item) for idx, item in enumerate(msg_tcs)]
     if not candidates:
         return []
     extracted = []
     for c_idx, t_idx, item in candidates:
         if item is None or isinstance(item, (str, bytes)):
-            return []
+            continue
+        tc_type = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+        if tc_type is not None and tc_type != "function":
+            continue
         tc_id, fn_name, fn_args, args_need_backfill = _extract_tool_call(item)
         if type(fn_name) is not str or not fn_name:
-            return []
+            continue
         provider_ref = _usable_ref(tc_id)
         args_raw = _extract_raw_args_text(item, fn_args, args_need_backfill)
-        decision_args = None if (args_need_backfill and type(args_raw) is str) else fn_args
+        if args_need_backfill and type(args_raw) is str:
+            decision_args = None
+        else:
+            fn_args = _normalize_local_payload(fn_args)
+            if fn_args is MISSING:
+                decision_args = None
+                args_raw = None
+            else:
+                decision_args = fn_args
+                if args_raw is None:
+                    args_raw = _extract_raw_args_text(item, fn_args, args_need_backfill)
         extracted.append((c_idx, t_idx, provider_ref, fn_name, fn_args, decision_args, args_raw))
     return extracted
 
 
+def _canonical_decimal(value):
+    if not value.is_finite():
+        raise ValueError("decimal value must be finite")
+    if value.is_zero():
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _takes_zero_required_args(fn):
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ) and param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
 def _normalize_local_payload(value):
-    """Normalize Pydantic-style models and dataclasses for local tool_result capture."""
+    """Normalize standard Python values to JSON, degrading opaque values to MISSING."""
+    if value is MISSING:
+        return MISSING
     try:
         return copy_json(value)
     except (TypeError, ValueError, RecursionError):
@@ -231,15 +282,49 @@ def _normalize_local_payload(value):
     seen = set()
 
     def convert(item):
+        if isinstance(item, enum.Enum):
+            obj_id = id(item)
+            if obj_id in seen:
+                raise ValueError("cyclic value")
+            seen.add(obj_id)
+            try:
+                return convert(item.value)
+            finally:
+                seen.remove(obj_id)
         kind = type(item)
-        if item is None or kind in (bool, int, float, str):
+        if item is None or kind in (bool, int):
             return item
+        if kind is float:
+            if not math.isfinite(item):
+                raise ValueError("non-finite float")
+            return item
+        if kind is str:
+            item.encode("utf-8")
+            return item
+        if isinstance(item, Decimal):
+            return _canonical_decimal(item)
+        if isinstance(item, uuid.UUID):
+            return str(item)
+        if isinstance(item, (datetime, date, time)):
+            return item.isoformat()
+        if isinstance(item, os.PathLike):
+            fspath = os.fspath(item)
+            if type(fspath) is not str:
+                raise ValueError("non-str path")
+            fspath.encode("utf-8")
+            return fspath
         obj_id = id(item)
         if obj_id in seen:
             raise ValueError("cyclic value")
         seen.add(obj_id)
         try:
-            if not isinstance(item, type):
+            if (isinstance(item, tuple)
+                    and type(getattr(item, "_fields", None)) is tuple
+                    and callable(getattr(item, "_asdict", None))):
+                return convert(item._asdict())
+            if not isinstance(item, (type, Mapping)):
+                if dataclasses.is_dataclass(item):
+                    return {f.name: convert(getattr(item, f.name)) for f in dataclasses.fields(item)}
                 model_dump = getattr(item, "model_dump", None)
                 if callable(model_dump):
                     try:
@@ -247,20 +332,46 @@ def _normalize_local_payload(value):
                     except TypeError:
                         dumped = model_dump()
                     return convert(dumped)
-                if dataclasses.is_dataclass(item):
-                    return convert(dataclasses.asdict(item))
-            if kind is dict:
-                return {k: convert(v) for k, v in item.items()}
-            if kind in (list, tuple):
+                to_dict = getattr(item, "to_dict", None)
+                if callable(to_dict):
+                    try:
+                        dumped = to_dict(mode="json", warnings=False)
+                    except TypeError:
+                        try:
+                            dumped = to_dict(mode="json")
+                        except TypeError:
+                            dumped = to_dict()
+                    return convert(dumped)
+                dict_method = getattr(item, "dict", None)
+                if callable(dict_method) and _takes_zero_required_args(dict_method):
+                    return convert(dict_method())
+            if isinstance(item, Mapping):
+                out = {}
+                for k, v in item.items():
+                    if type(k) is not str:
+                        raise ValueError("mapping keys must be ordinary strings")
+                    k.encode("utf-8")
+                    out[k] = convert(v)
+                return out
+            if isinstance(item, (list, tuple)):
                 return [convert(v) for v in item]
-            return item
+            if isinstance(item, (set, frozenset)):
+                converted = [convert(v) for v in item]
+                return sorted(
+                    converted,
+                    key=lambda elem: json.dumps(
+                        elem, sort_keys=True, ensure_ascii=True,
+                        separators=(",", ":"), allow_nan=False,
+                    ),
+                )
+            raise ValueError("unsupported local payload")
         finally:
             seen.remove(obj_id)
 
     try:
         return copy_json(convert(value))
     except Exception:
-        return value
+        return MISSING
 
 
 def _decision_arguments(decision):
@@ -285,7 +396,7 @@ def _format_mcp_answer(result, *, tool_call_id=None, transform=None):
         result_type = result.get("result_type", result.get("resultType", MISSING))
         content_blocks = result.get("content")
     else:
-        result_type = getattr(result, "result_type", MISSING)
+        result_type = getattr(result, "result_type", getattr(result, "resultType", MISSING))
         content_blocks = getattr(result, "content", None)
     if result_type is not MISSING and result_type != "complete":
         raise ValueError(error_message)
@@ -430,6 +541,10 @@ class _ObservedAsyncIterator:
             call, representation=representation,
             tool_terminal_reasons=tool_terminal_reasons,
         )
+
+    @property
+    def response(self):
+        return self._native.response
 
     def __aiter__(self):
         return self
@@ -639,11 +754,22 @@ class AgentRecorder:
         resolved = _detect_mcp_kind(native) if kind is None else kind
         return _MCP(self, native, name, resolved)
 
+    def _retention(self, kind, payload, context, *, request_paths=None):
+        if self._retention_policy is None or payload is MISSING:
+            return None
+        evidence = EvidenceBase()
+        value = policy_retention(
+            evidence, self._retention_policy, kind, payload, context,
+            request_paths=request_paths,
+        )
+        if evidence.losses:
+            self._note("retention_unavailable", "Correct the retention callback; failed policy capture omits content.")
+        return value
+
     def _observe(self, kind, scope, payload=MISSING, **facts):
         if not self._live() or self._recorder is None or scope is None:
             return None
         if self._retention_policy is not None and payload is not MISSING:
-            evidence = EvidenceBase()
             context = {field: facts[field] for field in ("name", "provider_ref", "instance_id")
                        if facts.get(field) is not None}
             request_paths = (
@@ -651,12 +777,7 @@ class AgentRecorder:
                 if kind == "model.request" and facts.get("message_path") is not None
                 else None
             )
-            facts["retention"] = policy_retention(
-                evidence, self._retention_policy, kind, payload, context,
-                request_paths=request_paths,
-            )
-            if evidence.losses:
-                self._note("retention_unavailable", "Correct the retention callback; failed policy capture omits content.")
+            facts["retention"] = self._retention(kind, payload, context, request_paths=request_paths)
         receipt = self._recorder.observe(kind, scope=scope, payload=payload, facts=facts)
         if not _accepted(receipt):
             # A rejected turn intentionally installs a disabled scope. Its
@@ -676,18 +797,20 @@ class AgentRecorder:
         self._started = False
         self._generation += 1
 
-    def close(self, *args, **kwargs):
+    def close(self, timeout=5.0):
         """Release conversation history and close the recorder with an optional ``timeout``.
 
         Return the close receipt, or ``None`` when no recorder was initialized.
         """
+        timeout = timeout_seconds(timeout)
         self._invalidate()
-        return None if self._recorder is None else self._recorder.close(*args, **kwargs)
+        return None if self._recorder is None else self._recorder.close(timeout=timeout)
 
-    async def aclose(self, *args, **kwargs):
+    async def aclose(self, timeout=5.0):
         """Await a close receipt with an optional ``timeout``, or return ``None``."""
+        timeout = timeout_seconds(timeout)
         self._invalidate()
-        return None if self._recorder is None else await self._recorder.aclose(*args, **kwargs)
+        return None if self._recorder is None else await self._recorder.aclose(timeout=timeout)
 
     def health(self):
         """Return recorder health and queue usage, or ``None`` if uninitialized."""
@@ -695,6 +818,7 @@ class AgentRecorder:
 
     def finalize(self, timeout=5.0):
         """Retry finalization after the writer stops, or return ``None`` if uninitialized."""
+        timeout = timeout_seconds(timeout)
         return None if self._recorder is None else self._recorder.finalize(timeout=timeout)
 
 
@@ -989,9 +1113,11 @@ class _Turn:
         conv._turn = self
         rec = conv.owner._recorder
         if rec is not None:
+            retention = conv.owner._retention("turn.start", self.prompt, {"conversation_id": conv.name})
             self.context = rec.turn(self.prompt, conversation_id=conv.name,
                                     conditions=self.conditions,
-                                    dataset_item_id=self.dataset_item_id, repeat_index=self.repeat_index)
+                                    dataset_item_id=self.dataset_item_id, repeat_index=self.repeat_index,
+                                    retention=retention)
             self.context.__enter__()
             self.scope = rec.capture_scope()
         return self
@@ -1099,8 +1225,19 @@ class _Model:
                 facts = {"name": fn_name, "model_call_id": model_call_id}
                 if provider_ref is not None:
                     facts["provider_ref"] = provider_ref
+                if decision_args is None and type(args_raw) is str:
+                    try:
+                        args_raw.encode("utf-8")
+                    except UnicodeError:
+                        payload = MISSING
+                    else:
+                        payload = {"arguments_raw": args_raw}
+                elif fn_args is MISSING:
+                    payload = MISSING
+                else:
+                    payload = {"arguments": fn_args}
                 receipt = self.conv.owner._observe(
-                    "model.tool_call", self.scope, {"arguments": fn_args}, **facts,
+                    "model.tool_call", self.scope, payload, **facts,
                 )
             self._manual_decisions.append(ModelDecision(
                 c_idx, t_idx, provider_ref, receipt,
@@ -1111,10 +1248,6 @@ class _Model:
                              provider_ref=None):
         if not self._manual_decisions:
             return None
-        for idx, item in enumerate(self._manual_decisions):
-            if candidate is item:
-                self._claimed_manual.add(idx)
-                return item
         if choice_index is not None or tool_index is not None:
             if all(type(index) is int and index >= 0 for index in (choice_index, tool_index)):
                 matches = [
@@ -1126,6 +1259,10 @@ class _Model:
                     self._claimed_manual.add(idx)
                     return item
             return None
+        for idx, item in enumerate(self._manual_decisions):
+            if candidate is item:
+                self._claimed_manual.add(idx)
+                return item
         if provider_ref is not None:
             matches = [
                 (idx, item) for idx, item in enumerate(self._manual_decisions)
@@ -1139,7 +1276,8 @@ class _Model:
             if idx in self._claimed_manual:
                 continue
             if (item.name == fn_name
-                    and _json_equal(_decision_arguments(item), fn_args)
+                    and (_json_equal(item.arguments, fn_args)
+                         or _json_equal(_decision_arguments(item), fn_args))
                     and (item.provider_ref is None or provider_ref is None or item.provider_ref == provider_ref)):
                 self._claimed_manual.add(idx)
                 return item
@@ -1153,7 +1291,7 @@ class _Model:
             self.conv.owner._note("model_completion_invalid", "Call done once inside a manual model_call context.", misuse=True)
             return response
         self._record_manual_decisions(response, tool_calls)
-        self._terminal(response, "complete")
+        self._terminal(_normalize_local_payload(response), "complete")
         return response
 
     def _note_model_losses(self, receipt=None):
@@ -1370,20 +1508,28 @@ class _Model:
         receipt = None
         matched = None
         provider_ref = tool_call_id if type(tool_call_id) is str and tool_call_id else None
+        has_indices = choice_index is not None or tool_index is not None
         if arguments is MISSING:
             tc_id, fn_name, fn_args, args_need_backfill = _extract_tool_call(name)
             if provider_ref is None and type(tc_id) is str and tc_id:
                 provider_ref = tc_id
             if self.native is not None:
-                if choice_index is not None or tool_index is not None:
+                if has_indices:
                     matched = self._match_indexed_choice(choice_index, tool_index)
+                elif self.evidence is not None and any(name is item for item in self.evidence.decisions):
+                    if tool_call_id is not None and (type(tool_call_id) is not str or not tool_call_id):
+                        self.conv.owner._note(
+                            "choice_unavailable",
+                            "Supply a nonempty tool_call_id string, or supply choice_index and tool_index.",
+                            misuse=True,
+                        )
+                    else:
+                        matched = name
                 elif tool_call_id is not None:
                     matched = self._match_id_choice(
                         tool_call_id,
                         invalid_hint="Supply a nonempty tool_call_id string, or supply choice_index and tool_index.",
                     )
-                elif self.evidence is not None and any(name is item for item in self.evidence.decisions):
-                    matched = name
                 else:
                     matched = self._match_id_choice(
                         tc_id,
@@ -1391,7 +1537,7 @@ class _Model:
                     )
                 if matched is not None:
                     receipt = matched.receipt
-                    if matched.provider_ref is not None:
+                    if provider_ref is None and matched.provider_ref is not None:
                         provider_ref = matched.provider_ref
                     if matched is name:
                         fn_name = matched.name
@@ -1402,13 +1548,21 @@ class _Model:
                         if args_need_backfill and matched.arguments_raw is not None:
                             fn_args = _decision_arguments(matched)
             else:
+                if has_indices and not all(type(index) is int and index >= 0 for index in (choice_index, tool_index)):
+                    self.conv.owner._note(
+                        "choice_unavailable",
+                        "Supply nonnegative integer choice_index and tool_index from the response.",
+                        misuse=True,
+                    )
+                    return _Choice(self.conv, fn_name, fn_args, None, self.scope,
+                                   turn=self._turn, provider_ref=provider_ref)
                 matched = self._match_manual_choice(
                     name, fn_name, fn_args,
                     choice_index=choice_index, tool_index=tool_index, provider_ref=provider_ref,
                 )
                 if matched is not None:
                     receipt = matched.receipt
-                    if matched.provider_ref is not None:
+                    if provider_ref is None and matched.provider_ref is not None:
                         provider_ref = matched.provider_ref
                     if matched is name:
                         fn_name = matched.name
@@ -1418,6 +1572,14 @@ class _Model:
                             fn_name = matched.name
                         if args_need_backfill and matched.arguments_raw is not None:
                             fn_args = _decision_arguments(matched)
+                elif has_indices and self._done:
+                    self.conv.owner._note(
+                        "choice_unavailable",
+                        "Supply the actual choice_index and tool_index exposed by the response.",
+                        misuse=True,
+                    )
+                    return _Choice(self.conv, fn_name, fn_args, None, self.scope,
+                                   turn=self._turn, provider_ref=provider_ref)
                 elif type(fn_name) is not str or not fn_name:
                     self.conv.owner._note(
                         "choice_unavailable",
@@ -1442,7 +1604,7 @@ class _Model:
             return _Choice(self.conv, fn_name, fn_args, receipt, self.scope,
                            turn=self._turn, provider_ref=provider_ref)
         if self.native is not None:
-            if choice_index is not None or tool_index is not None:
+            if has_indices:
                 matched = self._match_indexed_choice(choice_index, tool_index)
             elif tool_call_id is not None:
                 matched = self._match_id_choice(
@@ -1453,17 +1615,33 @@ class _Model:
                 matched = self._match_indexed_choice(choice_index, tool_index)
             if matched is not None:
                 receipt = matched.receipt
-                if matched.provider_ref is not None:
+                if provider_ref is None and matched.provider_ref is not None:
                     provider_ref = matched.provider_ref
         else:
+            if has_indices and not all(type(index) is int and index >= 0 for index in (choice_index, tool_index)):
+                self.conv.owner._note(
+                    "choice_unavailable",
+                    "Supply nonnegative integer choice_index and tool_index from the response.",
+                    misuse=True,
+                )
+                return _Choice(self.conv, name, arguments, None, self.scope,
+                               turn=self._turn, provider_ref=provider_ref)
             matched = self._match_manual_choice(
                 None, name, arguments,
                 choice_index=choice_index, tool_index=tool_index, provider_ref=provider_ref,
             )
             if matched is not None:
                 receipt = matched.receipt
-                if matched.provider_ref is not None:
+                if provider_ref is None and matched.provider_ref is not None:
                     provider_ref = matched.provider_ref
+            elif has_indices and self._done:
+                self.conv.owner._note(
+                    "choice_unavailable",
+                    "Supply the actual choice_index and tool_index exposed by the response.",
+                    misuse=True,
+                )
+                return _Choice(self.conv, name, arguments, None, self.scope,
+                               turn=self._turn, provider_ref=provider_ref)
             else:
                 payload = {"arguments": arguments}
                 if raw is not None:
@@ -1499,7 +1677,10 @@ class _Choice:
 
     def _disposition(self, action):
         conv, rec = self.conv, self.conv.owner._recorder
-        self._disp_count = min(2, self._disp_count + 1)
+        if rec is None:
+            self._disp_receipt = None
+            self._disp_scope = None
+            return None
         current = _TURN.get() is self.turn and self.turn is not None and not self.turn.closed
         if not current:
             self._disp_receipt = None
@@ -1509,16 +1690,23 @@ class _Choice:
                 "Refuse or defer the choice in its originating live turn; late work remains unattributed.",
             )
             return None
-        if not conv._valid() or rec is None or self.scope is None:
+        if not conv._valid() or self.scope is None:
             self._disp_receipt = None
             self._disp_scope = None
             return None
+        self._disp_count = min(2, self._disp_count + 1)
+        retention = conv.owner._retention(
+            "host.dispatch",
+            MISSING if self.arguments is MISSING else {"arguments": self.arguments},
+            {"name": self.name, "action": action},
+        )
         with rec.dispatch(
             action=action,
             name=self.name,
             arguments=self.arguments,
             decision_event_ids=[self.receipt.event_id] if _accepted(self.receipt) else [],
             complete=True,
+            retention=retention,
         ) as entered:
             receipt = entered.receipt
             disp_scope = entered.scope
@@ -1548,7 +1736,7 @@ class _Choice:
         attempt.scope = self._disp_scope
         attempt._count = 1
         if _accepted(self._disp_receipt) and self._disp_scope is not None:
-            if type(message) is dict and "content" in message:
+            if isinstance(message, Mapping) and "content" in message:
                 content = message["content"]
                 paths = _text_paths(content)
                 facts = {"sources": []}
@@ -1557,13 +1745,15 @@ class _Choice:
                 receipt = self.conv.owner._observe("host.tool_result", self._disp_scope, content, **facts)
                 attempt._comparable = paths is not None
                 attempt._single = receipt
-        return self.conv._bind(attempt, message, prepared, key)
+        bind_prepared = False if attempt._comparable else prepared
+        return self.conv._bind(attempt, message, bind_prepared, key)
 
     def _disposition_with_message(self, action, message, *, tool_call_id=None, prepared=False, key=MISSING):
         if tool_call_id is not None and (type(tool_call_id) is not str or not tool_call_id):
             raise ValueError("tool_call_id must be a nonempty string or None")
         if message is MISSING:
             return self._disposition(action)
+        set_tc_id = False
         if type(message) is str:
             resolved_id = self._provider_ref if tool_call_id is None else tool_call_id
             formatted = {"role": "tool"}
@@ -1571,6 +1761,40 @@ class _Choice:
                 formatted["tool_call_id"] = resolved_id
             formatted["content"] = message
             message = formatted
+        elif isinstance(message, Mapping):
+            if tool_call_id is not None:
+                existing_id = message.get("tool_call_id")
+                if existing_id not in (None, tool_call_id):
+                    raise ValueError("tool_call_id conflicts with message tool_call_id")
+                if existing_id is None:
+                    if not isinstance(message, MutableMapping):
+                        raise ValueError("cannot set tool_call_id on an immutable mapping")
+                    set_tc_id = True
+        else:
+            raise ValueError("message must be a string or mapping")
+        conv, rec = self.conv, self.conv.owner._recorder
+        if rec is None:
+            if set_tc_id:
+                message["tool_call_id"] = tool_call_id
+            return message
+        current = _TURN.get() is self.turn and self.turn is not None and not self.turn.closed
+        if not current:
+            if set_tc_id:
+                message["tool_call_id"] = tool_call_id
+            conv.owner._note(
+                "attempt_context_unavailable",
+                "Refuse or defer the choice in its originating live turn; late work remains unattributed.",
+            )
+            return message
+        if not conv._valid() or self.scope is None:
+            if set_tc_id:
+                message["tool_call_id"] = tool_call_id
+            return message
+        if conv.owner.strict and (self._count > 0 or self._disp_count > 0):
+            unknown = _Attempt(self, False)
+            return conv._bind(unknown, message, prepared, key)
+        if set_tc_id:
+            message["tool_call_id"] = tool_call_id
         self._disposition(action)
         return self._bind_disposition_answer(message, prepared=prepared, key=key)
 
@@ -1624,9 +1848,18 @@ class _Attempt:
             self.scope = None
             conv.owner._note("attempt_context_unavailable", "Execute the choice in its originating live turn; late work remains unattributed.")
         if current and conv._valid() and rec is not None and self.scope is not None:
-            self._context = rec.dispatch(action="local" if self.local else "execute", name=self.choice.name,
+            action = "local" if self.local else "execute"
+            retention = conv.owner._retention(
+                "host.dispatch",
+                MISSING if self.choice.arguments is MISSING else {"arguments": self.choice.arguments},
+                {"name": self.choice.name, "action": action},
+            )
+            self._context = rec.dispatch(
+                action=action, name=self.choice.name,
                 arguments=self.choice.arguments,
-                decision_event_ids=[self.choice.receipt.event_id] if _accepted(self.choice.receipt) else [])
+                decision_event_ids=[self.choice.receipt.event_id] if _accepted(self.choice.receipt) else [],
+                retention=retention,
+            )
             self._context.__enter__()
             self.scope = rec.capture_scope()
         return self

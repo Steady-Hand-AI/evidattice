@@ -735,3 +735,120 @@ def test_writer_transaction_mixed_rejection_and_commit_failure_does_not_double_r
             health.completion.used_slots, health.completion.used_bytes) == (0, 0, 0, 0)
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT count(*) FROM events').fetchone() == (0,)
+
+
+def test_resolve_recording_path_rejects_empty_and_overwrites_idle_persistent_wal(tmp_path):
+    from evidattice._storage import resolve_recording_path
+
+    with pytest.raises(ValueError, match='path must name a new local recording'):
+        resolve_recording_path('')
+    with pytest.raises(ValueError, match='path must name a new local recording'):
+        Recorder('', capture='content', coverage=COVERAGE)
+
+    # Create a canonical schema-6 DB and leave it cleanly closed with persistent WAL header (0x02 0x02) and 0 sidecars.
+    path = tmp_path / 'persistent-wal.sqlite'
+    first = Recorder(path, capture='content', coverage=COVERAGE)
+    with first.turn('before') as turn:
+        assert turn.receipt.status == 'accepted'
+    assert first.close().portable
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        assert conn.execute('PRAGMA journal_mode = WAL').fetchone()[0].lower() == 'wal'
+    assert not any(Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm', '-journal'))
+    with path.open('rb') as handle:
+        header = handle.read(20)
+    assert header[18:20] == b'\x02\x02'
+    original_inode = (path.stat().st_dev, path.stat().st_ino)
+
+    replacement = Recorder(path, capture='content', coverage=COVERAGE, mode='overwrite')
+    replacement_run = replacement.run_id
+    with replacement.turn('after') as turn:
+        assert turn.receipt.status == 'accepted'
+    closed = replacement.close()
+    assert closed.writer_stopped and closed.portable and closed.run_close_state == 'clean'
+    assert (path.stat().st_dev, path.stat().st_ino) == original_inode
+    assert list(tmp_path.iterdir()) == [path]
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+        assert db.execute('SELECT run_id FROM runs').fetchall() == [(replacement_run,)]
+        assert db.execute('SELECT count(*) FROM turns').fetchone() == (1,)
+
+
+def test_turn_and_dispatch_retention_preserves_args_digest(tmp_path):
+    path = tmp_path / 'turn-dispatch-retention.sqlite'
+    rec = Recorder(path, capture='content', coverage=COVERAGE)
+    try:
+        with rec.turn(
+            'SECRET_PROMPT_OMIT',
+            conversation_id='c1',
+            retention={'policy_id': 'omit', 'omitted_reason': 'host_policy'},
+        ) as turn:
+            assert turn.receipt.status == 'accepted'
+            req = rec.observe('model.request', scope=turn.scope, payload={'messages': []})
+            dec = rec.observe(
+                'model.tool_call',
+                scope=turn.scope,
+                payload={'arguments': {'token': 'SECRET_ARG_OMIT'}},
+                facts={'name': 'lookup', 'model_call_id': req.model_call_id},
+            )
+            with rec.dispatch(
+                action='local',
+                name='lookup',
+                arguments={'token': 'SECRET_ARG_OMIT'},
+                decision_event_ids=[dec.event_id],
+                retention={'policy_id': 'omit', 'omitted_reason': 'host_policy'},
+            ) as disp:
+                assert disp.receipt.status == 'accepted'
+            rec.observe(
+                'model.response',
+                scope=turn.scope,
+                payload={'ok': True},
+                facts={'model_call_id': req.model_call_id},
+            )
+
+        with rec.turn(
+            'SECRET_PROMPT_REDACT',
+            conversation_id='c2',
+            retention={'policy_id': 'redact', 'retained': '[REDACTED_PROMPT]', 'redacted': True},
+        ) as turn2:
+            assert turn2.receipt.status == 'accepted'
+            with rec.dispatch(
+                action='refuse',
+                name='rm',
+                arguments={'target': 'SECRET_ARG_REDACT'},
+                retention={'policy_id': 'redact', 'retained': {'arguments': '[REDACTED_ARG]'}, 'redacted': True},
+            ) as disp2:
+                assert disp2.receipt.status == 'accepted'
+
+        # Invalid retention rejects cleanly without poisoning a valid neighbor.
+        with rec.turn('bad', retention={'policy_id': 'broken'}) as bad_turn:
+            assert (bad_turn.receipt.status, bad_turn.receipt.reason) == ('rejected', 'invalid_input')
+        with rec.turn('valid-neighbor') as neighbor:
+            assert neighbor.receipt.status == 'accepted'
+            with rec.dispatch(action='local', name='ok', arguments={}, retention={'policy_id': 'broken'}) as bad_disp:
+                assert (bad_disp.receipt.status, bad_disp.receipt.reason) == ('rejected', 'invalid_input')
+    finally:
+        assert rec.close().portable
+
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        artifacts = {r['artifact_id']: dict(r) for r in db.execute('SELECT * FROM artifacts')}
+        turns = [dict(r) for r in db.execute('SELECT * FROM turns ORDER BY started_at, turn_id')]
+        events = [dict(r) for r in db.execute('SELECT * FROM events ORDER BY sequence')]
+
+    t1_art = artifacts[turns[0]['prompt_ref']]
+    assert t1_art['body_text'] is None and t1_art['omitted_reason'] == 'host_policy'
+    t2_art = artifacts[turns[1]['prompt_ref']]
+    assert json.loads(t2_art['body_text']) == '[REDACTED_PROMPT]' and t2_art['redacted'] == 1
+
+    dec_event = next(e for e in events if e['kind'] == 'model.tool_call')
+    disp_events = [e for e in events if e['kind'] == 'host.dispatch']
+    assert len(disp_events) == 2
+    d1_art = artifacts[disp_events[0]['payload_ref']]
+    assert d1_art['body_text'] is None and d1_art['omitted_reason'] == 'host_policy'
+    assert json.loads(disp_events[0]['details_json'])['args_digest'] == json.loads(dec_event['details_json'])['args_digest']
+    d2_art = artifacts[disp_events[1]['payload_ref']]
+    assert json.loads(d2_art['body_text']) == {'arguments': '[REDACTED_ARG]'} and d2_art['redacted'] == 1
+    assert 'SECRET_PROMPT_OMIT' not in json.dumps(list(artifacts.values()))
+    assert 'SECRET_PROMPT_REDACT' not in json.dumps(list(artifacts.values()))
+    assert 'SECRET_ARG_REDACT' not in json.dumps(list(artifacts.values()))

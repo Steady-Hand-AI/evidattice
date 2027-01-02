@@ -2029,3 +2029,451 @@ def test_structured_local_tools_prepared_gate_tamper_and_refuse_composition(tmp_
     assert disabled_gate['ok'] and disabled_gate['data']['status'] == 'unknown'
     comp_dis = next(item for item in disabled_gate['data']['items'] if item['id'] == 'answer_comparisons')
     assert comp_dis['witnesses'][0]['reason'] == 'disabled'
+
+
+def test_local_payload_normalization_rich_opaque_manual_done_and_camelcase_mcp(tmp_path):
+    from dataclasses import dataclass
+    from datetime import date, datetime, time, timezone
+    from decimal import Decimal
+    import enum
+    from types import MappingProxyType
+    from typing import NamedTuple
+    import uuid
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    class Color(enum.Enum):
+        RED = 'red'
+
+    class Code(enum.IntEnum):
+        OK = 200
+
+    class Mode(enum.StrEnum):
+        FAST = 'fast'
+
+    class Point(NamedTuple):
+        x: int
+        cost: Decimal
+
+    class NoDeepCopyModel:
+        def __deepcopy__(self, memo):
+            raise TypeError('no deepcopy')
+
+        def model_dump(self, *, mode='python'):
+            assert mode == 'json'
+            return {'inner': 'ok'}
+
+    class LegacyModel:
+        def dict(self):
+            return {'legacy': Decimal('3.50')}
+
+    class SdkModel:
+        def to_dict(self, *, mode='python', warnings=True):
+            assert mode == 'json' and warnings is False
+            return {'sdk': uuid.UUID('12345678-1234-5678-1234-567812345678')}
+
+    @dataclass
+    class RichPayload:
+        color: Color
+        code: Code
+        mode: Mode
+        amount: Decimal
+        zero: Decimal
+        uid: uuid.UUID
+        stamp: datetime
+        day: date
+        clock: time
+        location: Path
+        point: Point
+        inner: NoDeepCopyModel
+        legacy: LegacyModel
+        sdk: SdkModel
+        extra: MappingProxyType
+        tags: set
+        frozen: frozenset
+
+    rich_value = RichPayload(
+        color=Color.RED,
+        code=Code.OK,
+        mode=Mode.FAST,
+        amount=Decimal('12.50'),
+        zero=Decimal('-0.00'),
+        uid=uuid.UUID('12345678-1234-5678-1234-567812345678'),
+        stamp=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        day=date(2026, 1, 2),
+        clock=time(3, 4, 5),
+        location=Path('/tmp/report.txt'),
+        point=Point(x=7, cost=Decimal('1.20')),
+        inner=NoDeepCopyModel(),
+        legacy=LegacyModel(),
+        sdk=SdkModel(),
+        extra=MappingProxyType({'k': Decimal('9.00')}),
+        tags={'b', 'a'},
+        frozen=frozenset({2, 1}),
+    )
+
+    class FakeCompletion:
+        def __init__(self, choices):
+            self.choices = choices
+
+        def to_dict(self, *, mode='python', warnings=True):
+            return {'id': 'fake-completion', 'choices': [{'index': 0}]}
+
+    # 1. Rich + opaque local tools + SDK/Ollama/mixed/malformed manual done() with prepared=True PASS gate.
+    ok_path = tmp_path / 'rich-opaque-ok.sqlite'
+    opaque_obj = object()
+    cyclic = []
+    cyclic.append(cyclic)
+    sdk_resp = FakeCompletion([
+        SimpleNamespace(
+            index=0,
+            message=SimpleNamespace(
+                tool_calls=[
+                    SimpleNamespace(id='tc_custom', type='custom', custom=SimpleNamespace(name='ignored')),
+                    SimpleNamespace(
+                        id='tc_rich', type='function',
+                        function=SimpleNamespace(name='get_rich', arguments={'tags': ('x', 'y')}),
+                    ),
+                    SimpleNamespace(
+                        id='tc_opaque', type='function',
+                        function=SimpleNamespace(name='get_opaque', arguments='{}'),
+                    ),
+                    SimpleNamespace(
+                        id='tc_nan', type='function',
+                        function=SimpleNamespace(name='get_nan', arguments='{}'),
+                    ),
+                    SimpleNamespace(
+                        id='tc_bad', type='function',
+                        function=SimpleNamespace(name='get_bad', arguments='{bad'),
+                    ),
+                ],
+            ),
+        ),
+    ])
+    ollama_resp = {
+        'model': 'qwen3',
+        'message': {
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [{'function': {'name': 'ping', 'arguments': {'n': Decimal('4.0')}}}],
+        },
+    }
+    opaque_resp = SimpleNamespace(message=SimpleNamespace(tool_calls=[
+        SimpleNamespace(function=SimpleNamespace(name='pong', arguments={'v': 1})),
+    ]))
+
+    with AgentRecorder(ok_path, strict=True) as rec:
+        conv = rec.conversation('rich')
+        with conv.turn('exercise all'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'go'}]}) as c1:
+                assert c1.done(sdk_resp) is sdk_resp
+            assert [tc.name for tc in c1.tool_calls] == ['get_rich', 'get_opaque', 'get_nan', 'get_bad']
+            assert c1.tool_calls[0].arguments == {'tags': ['x', 'y']}
+            assert c1.tool_calls[3].arguments is None and c1.tool_calls[3].arguments_raw == '{bad'
+
+            ch_rich = c1.choice(c1.tool_calls[0])
+            with ch_rich.run(local=True) as a_rich:
+                assert a_rich.call(lambda: rich_value) is rich_value
+            m_rich = a_rich.answer({'role': 'tool', 'tool_call_id': 'tc_rich', 'content': 'rich-ok'}, prepared=True)
+
+            ch_opaque = c1.choice(c1.tool_calls[1])
+            with ch_opaque.run(local=True) as a_opaque:
+                assert a_opaque.call(lambda: opaque_obj) is opaque_obj
+            m_opaque = a_opaque.answer({'role': 'tool', 'tool_call_id': 'tc_opaque', 'content': 'opaque-ok'}, prepared=True)
+
+            ch_nan = c1.choice(c1.tool_calls[2])
+            with ch_nan.run(local=True) as a_nan:
+                out_nan = a_nan.call(lambda: (float('nan'), Decimal('NaN'), b'raw', cyclic))
+                assert out_nan[2] == b'raw'
+            m_nan = a_nan.answer({'role': 'tool', 'tool_call_id': 'tc_nan', 'content': 'nan-ok'}, prepared=True)
+
+            # Matching malformed JSON args via call.choice(tc.name, tc.arguments) does not duplicate model.tool_call.
+            tc_bad = c1.tool_calls[3]
+            ch_bad = c1.choice(tc_bad.name, tc_bad.arguments)
+            assert ch_bad.receipt.event_id == tc_bad.receipt.event_id
+            m_bad = ch_bad.refuse('Malformed arguments refused', tool_call_id='tc_bad')
+
+            # Native Ollama dict and object message.tool_calls extraction.
+            with conv.model_call({'messages': [dict(m_rich), dict(m_opaque), dict(m_nan), dict(m_bad)]}) as c2:
+                assert c2.done(ollama_resp) is ollama_resp
+            assert [(tc.name, tc.arguments) for tc in c2.tool_calls] == [('ping', {'n': '4'})]
+            m_ping = c2.choice(c2.tool_calls[0]).refuse('Done ping', tool_call_id='tc_ping')
+
+            with conv.model_call({'messages': [dict(m_ping)]}) as c3:
+                assert c3.done(opaque_resp) is opaque_resp
+            assert [(tc.name, tc.arguments) for tc in c3.tool_calls] == [('pong', {'v': 1})]
+            m_pong = c3.choice(c3.tool_calls[0]).refuse('Done pong', tool_call_id='tc_pong')
+
+            # Preserved bare-string control + camelCase resultType on MCP objects.
+            with conv.model_call({'messages': [dict(m_pong)]}) as c4:
+                c4.done({'tool_calls': ['alpha', 'beta']})
+            assert c4.tool_calls == ()
+
+            # camelCase resultType check on non-dict objects.
+            with conv.model_call({'messages': [dict(m_pong)]}) as c5:
+                c5.done({'tool_calls': [{'id': 'tc_camel', 'name': 'mcp_tool', 'arguments': {}}]})
+            ch_mcp = c5.choice(c5.tool_calls[0])
+            with ch_mcp.run(local=True) as att_mcp:
+                att_mcp.call(lambda: 'ok')
+            with pytest.raises(ValueError, match='complete nonempty text-only MCP result'):
+                att_mcp.answer_mcp(SimpleNamespace(
+                    resultType='input_required',
+                    content=[SimpleNamespace(type='text', text='need input')],
+                ))
+            ok_camel = att_mcp.answer_mcp(
+                SimpleNamespace(resultType='complete', content=[SimpleNamespace(type='text', text='ok')]),
+                tool_call_id='tc_camel',
+            )
+            assert ok_camel == {'role': 'tool', 'tool_call_id': 'tc_camel', 'content': 'ok'}
+            with conv.model_call({'messages': [dict(ok_camel)]}) as c6:
+                c6.done({'content': 'done'})
+        assert rec.diagnostics == ()
+
+    assert assert_evidence(ok_path)['data']['status'] == 'pass'
+    evts = rows(ok_path)
+    arts = {a['artifact_id']: a for a in rows(ok_path, 'artifacts')}
+    assert len([e for e in evts if e['kind'] == 'model.tool_call']) == 7
+    bad_tc_evt = [e for e in evts if e['kind'] == 'model.tool_call'][3]
+    assert json.loads(bad_tc_evt['details_json'])['args_digest']['reason'] == 'invalid_raw_arguments'
+    assert json.loads(arts[bad_tc_evt['payload_ref']]['body_text']) == {'arguments_raw': '{bad'}
+    local_results = [e for e in evts if e['kind'] == 'host.tool_result']
+    rich_body = json.loads(arts[local_results[0]['payload_ref']]['body_text'])
+    assert rich_body['color'] == 'red' and rich_body['code'] == 200 and rich_body['mode'] == 'fast'
+    assert rich_body['amount'] == '12.5' and rich_body['zero'] == '0'
+    assert rich_body['tags'] == ['a', 'b'] and rich_body['frozen'] == [1, 2]
+    assert rich_body['point'] == {'x': 7, 'cost': '1.2'}
+    assert rich_body['inner'] == {'inner': 'ok'} and rich_body['legacy'] == {'legacy': '3.5'}
+    # Opaque local tool results degrade to MISSING (omitted_reason='unexposed', complete=True, dropped_events=0).
+    opaque_art = arts[local_results[2]['payload_ref']]
+    assert opaque_art['body_text'] is None and opaque_art['omitted_reason'] == 'unexposed'
+    assert rows(ok_path, 'runs')[0]['dropped_events'] == 0
+
+    # 2. Opaque local tool with prepared=False stays UNKNOWN cleanly (0 diagnostics, 0 dropped events).
+    unprep_path = tmp_path / 'opaque-unprep.sqlite'
+    with AgentRecorder(unprep_path, strict=True) as rec:
+        conv = rec.conversation('opaque-unprep')
+        with conv.turn('opaque'):
+            ch = choice(conv)
+            with ch.run(local=True) as att:
+                assert att.call(lambda: opaque_obj) is opaque_obj
+            msg = att.answer({'role': 'tool', 'tool_call_id': 'tc_op', 'content': 'summary'})
+            replay(conv, [dict(msg)])
+        assert rec.diagnostics == ()
+    gate_unprep = ev_inspect.gate(unprep_path)
+    assert gate_unprep['ok'] and gate_unprep['data']['status'] == 'unknown'
+    assert gate_unprep['data']['answer_witnesses'][0]['ids']['result_event_id'] is None
+
+
+def test_retention_policy_turn_and_dispatch_completeness_and_failure_degradation(tmp_path):
+    from dataclasses import dataclass
+    from evidattice import assert_evidence, inspect as ev_inspect
+
+    @dataclass
+    class Item:
+        label: str
+
+    # 1. Omit-all retention policy leaves zero cleartext prompts/arguments while passing gate.
+    seen = []
+
+    def omit_all(kind, payload, context):
+        seen.append((kind, dict(context)))
+        return {'policy_id': 'omit-all', 'omitted_reason': 'host_policy'}
+
+    omit_path = tmp_path / 'omit-all.sqlite'
+    with AgentRecorder(omit_path, retention_policy=omit_all, strict=True) as rec:
+        conv = rec.conversation('secret-conv')
+        with conv.turn('TOP_SECRET_PROMPT'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'TOP_SECRET_MSG'}]}) as call:
+                call.done(SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        index=0,
+                        message=SimpleNamespace(tool_calls=[
+                            {'id': 'tc_1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{"q": "TOP_SECRET_ARG"}'}},
+                            {'id': 'tc_2', 'type': 'function', 'function': {'name': 'delete', 'arguments': '{"target": "TOP_SECRET_DEL"}'}},
+                        ]),
+                    )]
+                ))
+            ch1, ch2 = call.choice(call.tool_calls[0]), call.choice(call.tool_calls[1])
+            with ch1.run(local=True) as att:
+                att.call(lambda: Item(label='TOP_SECRET_LOCAL'))
+            m1 = att.answer({'role': 'tool', 'tool_call_id': 'tc_1', 'content': 'TOP_SECRET_PREPARED'}, prepared=True)
+            m2 = ch2.refuse('TOP_SECRET_REFUSE', prepared=True)
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'TOP_SECRET_MSG'}, dict(m1), dict(m2)]}) as f:
+                f.done({'content': 'TOP_SECRET_FINAL'})
+        assert rec.diagnostics == ()
+
+    assert ('turn.start', {'conversation_id': 'secret-conv'}) in seen
+    assert ('host.dispatch', {'name': 'lookup', 'action': 'local'}) in seen
+    assert ('host.dispatch', {'name': 'delete', 'action': 'refuse'}) in seen
+    arts = rows(omit_path, 'artifacts')
+    body_blob = '\n'.join(row['body_text'] for row in arts if row['body_text'] is not None)
+    assert 'TOP_SECRET_' not in body_blob
+    assert all(row['body_text'] is None or row['representation'] == 'request_refs/2' for row in arts)
+    assert assert_evidence(omit_path)['data']['status'] == 'pass'
+    assert ev_inspect.explain(omit_path)['data']['flags']['forwarded_change'] is False
+
+    # 2. Failing retention policy on turn.start and host.dispatch degrades safely without leaking cleartext.
+    def broken_policy(kind, payload, context):
+        if kind in ('turn.start', 'host.dispatch'):
+            raise RuntimeError('policy crash')
+        return {'policy_id': 'keep', 'retained': payload}
+
+    fail_path = tmp_path / 'broken-policy.sqlite'
+    with AgentRecorder(fail_path, retention_policy=broken_policy, strict=True) as rec:
+        conv = rec.conversation('broken')
+        with conv.turn('LEAK_GUARD_PROMPT'):
+            ch = choice(conv)
+            with ch.run(local=True) as att:
+                att.call(lambda: 'ok')
+            m = att.answer({'role': 'tool', 'tool_call_id': 'tc_b', 'content': 'ok'})
+            replay(conv, [dict(m)])
+        assert any(note['reason'] == 'retention_unavailable' for note in rec.diagnostics)
+    fail_arts = {a['artifact_id']: a for a in rows(fail_path, 'artifacts')}
+    turn_art = fail_arts[rows(fail_path, 'turns')[0]['prompt_ref']]
+    disp_art = fail_arts[next(e for e in rows(fail_path) if e['kind'] == 'host.dispatch')['payload_ref']]
+    assert turn_art['body_text'] is None and turn_art['omitted_reason'] == 'retention_policy_failed'
+    assert disp_art['body_text'] is None and disp_art['omitted_reason'] == 'retention_policy_failed'
+    assert 'LEAK_GUARD_PROMPT' not in json.dumps(list(fail_arts.values()))
+
+
+def test_choice_refuse_defer_hardening_manual_indices_stream_response_and_close_timeout(tmp_path):
+    from evidattice import assert_evidence
+    from evidattice.easy import _ObservedAsyncIterator, _ObservedSyncStream
+
+    # 1. refuse/defer with prepared=True emits single host.tool_result and zero self-transformed_from links;
+    #    strict mixed run()+refuse('Blocked') and duplicate refuse('A')+defer('B') emit zero extra dispatches.
+    seen_disp = []
+
+    def policy(kind, payload, context):
+        if kind == 'host.dispatch':
+            seen_disp.append((context['name'], context['action']))
+        return {'policy_id': 'omit', 'omitted_reason': 'host_policy'}
+
+    path = tmp_path / 'choice-hardening.sqlite'
+    with AgentRecorder(path, retention_policy=policy, strict=True) as rec:
+        conv = rec.conversation('chat')
+        with conv.turn('hardening'):
+            with conv.model_call({'messages': [{'role': 'user', 'content': 'hi'}]}) as call:
+                call.done({'tool_calls': [
+                    {'id': 'tc_r', 'name': 'rm', 'arguments': {'x': 1}},
+                    {'id': 'tc_d', 'name': 'drop', 'arguments': {'x': 2}},
+                    {'id': 'tc_dict', 'name': 'edit', 'arguments': {'x': 3}},
+                    {'id': 'tc_mix', 'name': 'run_then_ref', 'arguments': {'x': 4}},
+                ]})
+            # Out-of-range and invalid manual indices raise choice_unavailable without fabricating model.tool_call.
+            for bad_idx in ((-1, 0), (True, 0), (9, 0)):
+                with pytest.raises(IntegrationError, match='choice_unavailable'):
+                    call.choice('rm', {'x': 1}, choice_index=bad_idx[0], tool_index=bad_idx[1])
+                with pytest.raises(IntegrationError, match='choice_unavailable'):
+                    call.choice({'name': 'rm', 'arguments': {'x': 1}}, choice_index=bad_idx[0], tool_index=bad_idx[1])
+
+            ch_r = call.choice(call.tool_calls[0])
+            m_r = ch_r.refuse('Blocked', prepared=True)
+
+            # Duplicate message-bearing defer after refuse must NOT write an extra host.dispatch.
+            with pytest.raises(IntegrationError, match='attempt_ambiguous'):
+                ch_r.defer('Second')
+
+            ch_d = call.choice(call.tool_calls[1])
+            m_d = ch_d.defer('Later', prepared=True)
+
+            # Dict refuse/defer validates/applies explicit tool_call_id in place; non-str/Mapping raises ValueError.
+            ch_dict = call.choice(call.tool_calls[2])
+            for invalid_msg in (None, 123, ['not', 'mapping']):
+                with pytest.raises(ValueError, match='string or mapping'):
+                    ch_dict.refuse(invalid_msg)
+            with pytest.raises(ValueError, match='conflicts'):
+                ch_dict.refuse({'role': 'tool', 'tool_call_id': 'wrong', 'content': 'No'}, tool_call_id='tc_dict')
+            raw_dict = {'role': 'tool', 'content': 'Denied'}
+            m_dict = ch_dict.refuse(raw_dict, tool_call_id='tc_dict')
+            assert m_dict is raw_dict and m_dict['tool_call_id'] == 'tc_dict'
+
+            # Mixed run() + message-bearing refuse() must NOT write a conflicting refuse dispatch pre-raise.
+            ch_mix = call.choice(call.tool_calls[3])
+            with ch_mix.run(local=True) as att_mix:
+                att_mix.call(lambda: 'ran')
+            m_mix = att_mix.answer({'role': 'tool', 'tool_call_id': 'tc_mix', 'content': 'ran'})
+            with pytest.raises(IntegrationError, match='attempt_ambiguous'):
+                ch_mix.refuse('Blocked after run')
+
+            with conv.model_call({'messages': [
+                {'role': 'user', 'content': 'hi'},
+                dict(m_r), dict(m_d), dict(m_dict), dict(m_mix),
+            ]}) as followup:
+                followup.done({'content': 'ok'})
+
+    evts = rows(path)
+    links = rows(path, 'links')
+    assert len([e for e in evts if e['kind'] == 'model.tool_call']) == 4
+    assert len([e for e in evts if e['kind'] == 'host.tool_result']) == 4
+    assert not [lnk for lnk in links if lnk['relation'] == 'transformed_from']
+    dispatches = [e for e in evts if e['kind'] == 'host.dispatch']
+    assert [(d['name'], d['state']) for d in dispatches] == [
+        ('rm', 'refuse'), ('drop', 'defer'), ('edit', 'refuse'), ('run_then_ref', 'local'),
+    ]
+    assert seen_disp == [('rm', 'refuse'), ('drop', 'defer'), ('edit', 'refuse'), ('run_then_ref', 'local')]
+    assert assert_evidence(path)['data']['status'] == 'pass'
+
+    # 2. Late-turn and post-conversation refuse/defer note attempt_context_unavailable without
+    #    spurious conversation_unavailable or binding poisoning; disabled recorders stay silent everywhere.
+    late_path = tmp_path / 'late-clean.sqlite'
+    with AgentRecorder(late_path, strict=True) as rec:
+        conv = rec.conversation('late')
+        with conv.turn('one'):
+            ch_late = choice(conv)
+        msg_late = ch_late.refuse('Too late', tool_call_id='tc_late')
+        assert msg_late == {'role': 'tool', 'tool_call_id': 'tc_late', 'content': 'Too late'}
+        assert conv.binding_count == 0
+        assert [(n['reason'], n['count']) for n in rec.diagnostics] == [('attempt_context_unavailable', 1)]
+
+    post_conv_path = tmp_path / 'post-conv-late.sqlite'
+    with AgentRecorder(post_conv_path, strict=True) as rec:
+        with rec.conversation('c') as conv_closed:
+            with conv_closed.turn('t'):
+                ch_post = conv_closed.host_call('tool_x', {'a': 1})
+        assert ch_post.refuse() is None
+        msg_post = ch_post.refuse('Too late', tool_call_id='tc_post')
+        assert msg_post == {'role': 'tool', 'tool_call_id': 'tc_post', 'content': 'Too late'}
+        assert [(n['reason'], n['count']) for n in rec.diagnostics] == [('attempt_context_unavailable', 2)]
+        assert not any(n['reason'] == 'conversation_unavailable' for n in rec.diagnostics)
+    assert not [e for e in rows(post_conv_path) if e['kind'] in ('host.dispatch', 'host.tool_result')]
+
+    for disabled_rec in (
+        AgentRecorder(None, strict=True),
+        AgentRecorder(tmp_path / 'disabled-late.sqlite', enabled=False, strict=True),
+    ):
+        with disabled_rec as disabled:
+            with disabled.conversation('disabled') as conv_d:
+                with conv_d.turn('one'):
+                    ch_in = conv_d.host_call('rm_in', {})
+                    assert ch_in.refuse() is None
+                    assert ch_in.defer('Inside', tool_call_id='tc_in') == {
+                        'role': 'tool', 'tool_call_id': 'tc_in', 'content': 'Inside',
+                    }
+                    ch_d = conv_d.host_call('rm', {})
+                # After turn exit (conversation still open)
+                assert ch_d.refuse() is None
+                assert ch_d.defer('Later', tool_call_id='tc_dis') == {
+                    'role': 'tool', 'tool_call_id': 'tc_dis', 'content': 'Later',
+                }
+            # After conversation exit
+            assert ch_d.refuse() is None
+            assert ch_d.refuse('Post conv', tool_call_id='tc_dis2') == {
+                'role': 'tool', 'tool_call_id': 'tc_dis2', 'content': 'Post conv',
+            }
+            assert disabled.diagnostics == ()
+    assert not (tmp_path / 'disabled-late.sqlite').exists()
+
+    # 3. close()/aclose() validate timeout even when disabled or unstarted.
+    for rec in (AgentRecorder(None), AgentRecorder(tmp_path / 'never-started.sqlite')):
+        for bad_timeout in ('bad', 0, -1, True, float('nan')):
+            with pytest.raises(ValueError, match='timeout'):
+                rec.close(timeout=bad_timeout)
+            with pytest.raises(ValueError, match='timeout'):
+                asyncio.run(rec.aclose(timeout=bad_timeout))
+
+    # 4. _ObservedSyncStream.response and _ObservedAsyncIterator.response forward native.response.
+    sentinel_resp = object()
+    dummy_call = SimpleNamespace(finished=True)
+    sync_wrapper = _ObservedSyncStream(SimpleNamespace(response=sentinel_resp), dummy_call)
+    async_wrapper = _ObservedAsyncIterator(SimpleNamespace(response=sentinel_resp), dummy_call)
+    assert sync_wrapper.response is sentinel_resp and async_wrapper.response is sentinel_resp

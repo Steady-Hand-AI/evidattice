@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from os import PathLike
 from types import TracebackType
 from typing import Any, Generic, Literal, Never, ParamSpec, Protocol, Required, Self, TypedDict, TypeVar, overload
@@ -55,25 +55,49 @@ class _NativeMCP(Protocol[_ListParameters, _ListResult, _CallParameters, _CallRe
 class _ChatPayload(TypedDict, total=False):
     model: Required[str]
     messages: Required[object]
+    api_base: object
+    api_key: object
+    base_url: object
+    client_args: object
     extra_body: object
     extra_headers: object
     extra_query: object
     frequency_penalty: object
+    headers: object
+    logit_bias: object
+    logprobs: object
     max_completion_tokens: object
     max_tokens: object
     metadata: object
+    min_p: object
     n: object
+    num_batch: object
+    num_ctx: object
+    num_keep: object
+    num_predict: object
     parallel_tool_calls: object
     presence_penalty: object
+    prompt_cache_key: object
+    provider: object
+    reasoning_effort: object
+    repeat_last_n: object
+    repeat_penalty: object
     response_format: object
     seed: object
+    service_tier: object
+    session_label: object
     stop: object
+    store: object
     stream_options: object
     temperature: object
     timeout: object
     tools: object
     tool_choice: object
+    top_k: object
+    top_logprobs: object
     top_p: object
+    typical_p: object
+    user: object
 
 class _StreamingPayload(_ChatPayload):
     stream: Literal[True]
@@ -82,6 +106,8 @@ class _NonStreamingPayload(_ChatPayload, total=False):
     stream: Literal[False] | None
 
 class _ChatStream(Protocol[_Chunk]):
+    @property
+    def response(self) -> Any: ...
     def __aiter__(self) -> AsyncIterator[_Chunk]: ...
     async def __anext__(self) -> _Chunk: ...
     async def close(self) -> None: ...
@@ -93,6 +119,8 @@ class _ChatStream(Protocol[_Chunk]):
     ) -> None: ...
 
 class _SyncChatStream(Protocol[_Chunk]):
+    @property
+    def response(self) -> Any: ...
     def __iter__(self) -> Iterator[_Chunk]: ...
     def __next__(self) -> _Chunk: ...
     def close(self) -> None: ...
@@ -105,7 +133,7 @@ class _SyncChatStream(Protocol[_Chunk]):
 class _SyncStreamingCreate(Protocol[_Chunk]):
     def __call__(
         self, *, model: str, messages: Any, stream: Literal[True],
-    ) -> _SyncChatStream[_Chunk]: ...
+    ) -> Iterator[_Chunk]: ...
 
 class _SyncChatCreate(Protocol[_ModelResult, _Chunk]):
     @overload
@@ -115,12 +143,12 @@ class _SyncChatCreate(Protocol[_ModelResult, _Chunk]):
     @overload
     def __call__(
         self, *, model: str, messages: Any, stream: Literal[True],
-    ) -> _SyncChatStream[_Chunk]: ...
+    ) -> Iterator[_Chunk]: ...
 
 class _StreamingCreate(Protocol[_Chunk]):
     def __call__(
         self, *, model: str, messages: Any, stream: Literal[True],
-    ) -> Awaitable[_ChatStream[_Chunk]]: ...
+    ) -> Awaitable[AsyncIterator[_Chunk]]: ...
 
 class _ChatCreate(Protocol[_ModelResult, _Chunk]):
     @overload
@@ -130,7 +158,7 @@ class _ChatCreate(Protocol[_ModelResult, _Chunk]):
     @overload
     def __call__(
         self, *, model: str, messages: Any, stream: Literal[True],
-    ) -> Awaitable[_ChatStream[_Chunk]]: ...
+    ) -> Awaitable[AsyncIterator[_Chunk]]: ...
 
 class IntegrationError(ValueError):
     reason: str
@@ -310,7 +338,7 @@ class _Model(Generic[_ModelResult]):
         self, exc_type: type[BaseException] | None, exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> Literal[False]: ...
-    def done(self, response: _Value, *, tool_calls: Sequence[object] | None = None) -> _Value: ...
+    def done(self, response: _Value, *, tool_calls: list[Any] | tuple[Any, ...] | None = None) -> _Value: ...
     def create(self) -> _ModelResult: ...
     @overload
     def choice(

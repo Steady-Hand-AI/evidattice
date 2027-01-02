@@ -335,20 +335,24 @@ class Recorder:
 
     def turn(self, prompt: _JSONValue | _Missing, *, conversation_id: str | None = None,
              conditions: _JSONValue = None, dataset_item_id: str | None = None,
-             repeat_index: int | None = None) -> _ScopeContext:
+             repeat_index: int | None = None,
+             retention: _OperationRetentionInput | None = None) -> _ScopeContext:
         """Scope a host turn with its prompt, conditions, dataset item and repeat index."""
         return _ScopeContext(self, "turn", {
             "prompt": prompt, "conversation_id": conversation_id, "conditions": conditions,
             "dataset_item_id": dataset_item_id, "repeat_index": repeat_index,
+            "retention": retention,
         })
 
     def dispatch(self, *, action: Literal["execute", "refuse", "local", "defer"],
                  name: str | None, arguments: _JSONValue | _Missing,
                  decision_event_ids: list[str] | tuple[str, ...] = (),
-                 complete: bool = True) -> _ScopeContext:
+                 complete: bool = True,
+                 retention: _OperationRetentionInput | None = None) -> _ScopeContext:
         """Scope a host dispatch and link it to the supplied decision event IDs."""
         return _ScopeContext(self, "dispatch", {"action": action, "name": name, "arguments": arguments,
-                                                "decision_event_ids": decision_event_ids, "complete": complete})
+                                                "decision_event_ids": decision_event_ids, "complete": complete,
+                                                "retention": retention})
 
     @overload
     def observe(self, kind: _ObservationKind, *, scope: CaptureScope,
@@ -436,7 +440,8 @@ class Recorder:
             turn_id = json.loads(ticket.encoded)["turn_id"]
         return self._capture(prepare, turn_id=turn_id)
 
-    def _turn_preparation(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
+    def _turn_preparation(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index,
+                          retention=None):
         self._require_boundary("host")
         validate_control(conversation_id, "conversation_id", nullable=True)
         validate_control(dataset_item_id, "dataset_item_id", nullable=True)
@@ -445,11 +450,12 @@ class Recorder:
         prompt, conditions = freeze(prompt), freeze({} if conditions is None else conditions)
         if conditions is MISSING:
             raise InvalidInput("conditions must be declared JSON")
+        retention = None if retention is None else freeze(retention)
         condition_text = json.dumps(conditions, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":"), allow_nan=False)
         condition_key = hashlib.sha256(condition_text.encode("utf-8")).hexdigest()
         turn_id = self._new_id("t")
-        artifact = self._artifacts.artifact(prompt)
+        artifact = self._artifacts.artifact(prompt, retention)
         row = {"run_id": self._run_id, "turn_id": turn_id, "conversation_id": conversation_id,
                "started_at": self._utc_now(), "prompt_ref": artifact["artifact_id"],
                "conditions_json": json_text(conditions), "condition_key": condition_key,
@@ -461,9 +467,11 @@ class Recorder:
         return Prepared(self, "turn.start", {"run_id": self._run_id, "turn": row, "artifacts": [artifact]},
                         CaptureResult("accepted", turn_id=turn_id))
 
-    def _enter_turn(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index):
+    def _enter_turn(self, prompt, conversation_id, conditions, dataset_item_id, repeat_index,
+                    retention=None):
         return self._capture(lambda preparation: self._turn_preparation(
-            prompt, conversation_id, conditions, dataset_item_id, repeat_index), is_event=False)
+            prompt, conversation_id, conditions, dataset_item_id, repeat_index,
+            retention=retention), is_event=False)
 
     def _exit_turn(self, scope, outcome):
         def prepare(preparation):

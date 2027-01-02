@@ -32,11 +32,13 @@ def resolve_recording_path(destination, default_name="evidattice.sqlite"):
         raw = os.fspath(destination)
         if type(raw) is not str:
             raise TypeError("path must be a string path")
+        if not raw:
+            raise ValueError("path must name a new local recording")
         path = Path(raw).absolute()
     except (TypeError, ValueError) as error:
         raise ValueError("path must name a new local recording") from error
     separators = (os.sep,) if os.altsep is None else (os.sep, os.altsep)
-    if raw and ((not path.is_symlink() and path.is_dir()) or raw.endswith(separators)):
+    if (not path.is_symlink() and path.is_dir()) or raw.endswith(separators):
         if path.is_symlink():
             raise FileExistsError("The recording destination cannot be a symbolic link")
         path.mkdir(mode=0o700, exist_ok=True)
@@ -348,18 +350,33 @@ class Writer:
         with path.open("rb") as handle:
             if handle.read(16) != _SQLITE_HEADER:
                 raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
-        self.connection = connect(path, timeout=timeout)
-        self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-        try:
-            canonical = _is_canonical_v6(self.connection)
-        except sqlite3.DatabaseError as error:
-            if _sqlite_reason(error) == "busy":
-                raise
-            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database") from error
-        if not canonical:
-            raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
-        if mode == "overwrite" and any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
-            raise FileExistsError("Cannot overwrite a recording while SQLite sidecar files exist")
+        if mode == "overwrite":
+            probe_uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+            try:
+                with closing(sqlite3.connect(probe_uri, uri=True, timeout=timeout, isolation_level=None)) as probe:
+                    probe.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+                    canonical = _is_canonical_v6(probe)
+            except sqlite3.DatabaseError as error:
+                if _sqlite_reason(error) == "busy":
+                    raise
+                raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database") from error
+            if not canonical:
+                raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
+            if any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+                raise FileExistsError("Cannot overwrite a recording while SQLite sidecar files exist")
+            self.connection = connect(path, timeout=timeout)
+            self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        else:
+            self.connection = connect(path, timeout=timeout)
+            self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            try:
+                canonical = _is_canonical_v6(self.connection)
+            except sqlite3.DatabaseError as error:
+                if _sqlite_reason(error) == "busy":
+                    raise
+                raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database") from error
+            if not canonical:
+                raise FileExistsError("The recording destination is not a valid Evidattice schema 6 database")
         self._enable_wal(busy_timeout_ms)
         self.connection.execute("BEGIN IMMEDIATE")
         if not _is_canonical_v6(self.connection):

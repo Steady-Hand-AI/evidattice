@@ -2213,3 +2213,209 @@ def test_mcp_structured_content_answer_mcp_and_competing_refusal_fail(tmp_path, 
 def test_agent_setup_recipe2_streaming_executes_live(tmp_path, monkeypatch):
     from .test_agent_guide import test_agent_setup_recipe2_streaming_executes_live as run_recipe2
     run_recipe2(tmp_path, monkeypatch)
+
+
+def test_choice_idless_native_identity_explicit_tool_call_id_and_anyllm_strict_stubs(tmp_path, run_sdk_async):
+    import importlib.util
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+    from evidattice import assert_evidence
+
+    idless_chunk_1 = ChatCompletionChunk.model_validate({
+        "id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "ollama-model",
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0, "type": "function",
+                "function": {"name": "echo", "arguments": '{"text": "idless"}'},
+            }]},
+            "finish_reason": None,
+        }],
+    })
+    idless_chunk_2_stop = ChatCompletionChunk.model_validate({
+        "id": "c2", "object": "chat.completion.chunk", "created": 0, "model": "ollama-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })
+    idless_chunk_2_tools = ChatCompletionChunk.model_validate({
+        "id": "c2t", "object": "chat.completion.chunk", "created": 0, "model": "fixture-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+    })
+    final_completion = ChatCompletion.model_validate({
+        "id": "done", "object": "chat.completion", "created": 0, "model": "ollama-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+    })
+
+    sentinel_response = object()
+
+    class _SyncIterWithResponse:
+        response = sentinel_response
+
+        def __init__(self, items):
+            self._items = list(items)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self._items:
+                raise StopIteration
+            return self._items.pop(0)
+
+    class _AsyncIterWithResponse:
+        response = sentinel_response
+
+        def __init__(self, items):
+            self._items = list(items)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._items:
+                raise StopAsyncIteration
+            return self._items.pop(0)
+
+        async def aclose(self):
+            return None
+
+    def sync_anyllm(model, messages, *, stream=False, **kwargs):
+        return _SyncIterWithResponse([idless_chunk_1, idless_chunk_2_stop]) if stream else final_completion
+
+    sync_anyllm.__module__ = "any_llm.api"
+
+    async def make_async_iter(**kwargs):
+        return _AsyncIterWithResponse([idless_chunk_1, idless_chunk_2_tools])
+
+    async def exercise():
+        path = tmp_path / "idless-native.sqlite"
+        with AgentRecorder(path, strict=True) as rec:
+            conv = rec.conversation("idless")
+            with conv.turn("match idless and preserve explicit tool_call_id"):
+                # 1. Sync AnyLLM stream emitting an id-less ModelDecision -> identity match + adopt synth_1.
+                with conv.model_call(
+                    {"model": "ollama-model", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    create=sync_anyllm,
+                ) as c1:
+                    stream = c1.create()
+                    assert stream.response is sentinel_response
+                    for _ in stream:
+                        pass
+                tc1, = c1.tool_calls
+                assert tc1.provider_ref is None
+                ch1 = c1.choice(tc1, tool_call_id="synth_1")
+                assert ch1.receipt is tc1.receipt
+                m1 = ch1.refuse("Refused idless")
+                assert m1 == {"role": "tool", "tool_call_id": "synth_1", "content": "Refused idless"}
+
+                # 2. Awaitable factory returning closeable async iterator exposes .response.
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "hi2"}, dict(m1)], "stream": True},
+                    create=lambda **kw: make_async_iter(**kw),
+                ) as c2:
+                    astream = await c2.create()
+                    assert astream.response is sentinel_response
+                    async for _ in astream:
+                        pass
+                c2_tc, = c2.tool_calls
+                m2 = c2.choice(c2_tc, tool_call_id="synth_2").refuse("Refused async idless")
+                assert m2["tool_call_id"] == "synth_2"
+
+                # 3. Explicit tool_call_id is preserved even when matching a decision that has provider_ref.
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "hi3"}, dict(m2)]},
+                    create=lambda **kw: ChatCompletion.model_validate(SINGLE_COMPLETION),
+                ) as c3:
+                    c3.create()
+                tc3, = c3.tool_calls
+                assert tc3.provider_ref == "call_alpha"
+                m3 = c3.choice(tc3, tool_call_id="override_1").refuse("No 1")
+                assert m3["tool_call_id"] == "override_1"
+
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "hi4"}, dict(m3)]},
+                    create=lambda **kw: ChatCompletion.model_validate(SINGLE_COMPLETION),
+                ) as c4:
+                    c4.create()
+                m4 = c4.choice("echo", {"text": "alpha"}, choice_index=0, tool_index=0, tool_call_id="override_2").refuse("No 2")
+                assert m4["tool_call_id"] == "override_2"
+
+                with conv.model_call(
+                    {"model": "fixture-model", "messages": [{"role": "user", "content": "hi5"}, dict(m4)]},
+                    create=lambda **kw: final_completion,
+                ) as c5:
+                    c5.create()
+
+        assert assert_evidence(path)["data"]["status"] == "pass"
+
+    run_sdk_async(exercise())
+
+    if importlib.util.find_spec("mypy") is not None:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "MYPYPATH": src_dir, "PYTHONDONTWRITEBYTECODE": "1"}
+        good_file = tmp_path / "anyllm_strict_ok.py"
+        good_file.write_text(
+            "from collections.abc import AsyncIterator, Awaitable, Iterator\n"
+            "from typing import Any, Literal, overload\n"
+            "from evidattice.easy import AgentRecorder\n"
+            "class Chunk: pass\n"
+            "class Reply: pass\n"
+            "@overload\n"
+            "def acompletion(*, model: str, messages: Any, stream: Literal[False] = False, **kw: Any) -> Awaitable[Reply]: ...\n"
+            "@overload\n"
+            "def acompletion(*, model: str, messages: Any, stream: Literal[True], **kw: Any) -> Awaitable[AsyncIterator[Chunk]]: ...\n"
+            "def acompletion(*, model: str, messages: Any, stream: bool = False, **kw: Any) -> Any:\n"
+            "    raise NotImplementedError\n"
+            "@overload\n"
+            "def completion(*, model: str, messages: Any, stream: Literal[False] = False, **kw: Any) -> Reply: ...\n"
+            "@overload\n"
+            "def completion(*, model: str, messages: Any, stream: Literal[True], **kw: Any) -> Iterator[Chunk]: ...\n"
+            "def completion(*, model: str, messages: Any, stream: bool = False, **kw: Any) -> Any:\n"
+            "    raise NotImplementedError\n"
+            "async def check() -> None:\n"
+            "    with AgentRecorder(None) as rec:\n"
+            "        conv = rec.conversation('typed')\n"
+            "        with conv.turn('t'):\n"
+            "            with conv.model_call({'model': 'ollama:qwen', 'messages': [], 'stream': True, 'api_key': 'k', 'num_ctx': 2048, 'session_label': 's', 'reasoning_effort': 'low', 'store': False}, create=acompletion) as ca:\n"
+            "                sa = await ca.create()\n"
+            "                _ra = sa.response\n"
+            "                async for ch_a in sa:\n"
+            "                    _ca: Chunk = ch_a\n"
+            "            with conv.model_call({'model': 'ollama:qwen', 'messages': [], 'stream': True, 'top_k': 40, 'min_p': 0.1}, create=completion) as cs:\n"
+            "                ss = cs.create()\n"
+            "                _rs = ss.response\n"
+            "                for ch_s in ss:\n"
+            "                    _cs: Chunk = ch_s\n"
+            "            with conv.model_call({'messages': []}) as cm:\n"
+            "                cm.done({'ok': True}, tool_calls=[{'name': 'x'}])\n"
+            "                cm.done({'ok': True}, tool_calls=({'name': 'x'},))\n"
+            "                cm.done({'ok': True}, tool_calls=None)\n"
+            "            _ = (_ra, _rs)\n",
+            encoding="utf-8",
+        )
+        bad_file = tmp_path / "anyllm_strict_bad.py"
+        bad_file.write_text(
+            "from evidattice.easy import AgentRecorder\n"
+            "def check() -> None:\n"
+            "    with AgentRecorder(None) as rec:\n"
+            "        conv = rec.conversation('typed')\n"
+            "        with conv.turn('t'):\n"
+            "            with conv.model_call({'messages': []}) as cm:\n"
+            "                cm.done({'ok': True}, tool_calls='invalid-str')\n",
+            encoding="utf-8",
+        )
+        res_ok = subprocess.run(
+            [sys.executable, "-B", "-m", "mypy", "--strict", "--follow-imports=silent",
+             "--no-incremental", "--cache-dir", str(tmp_path / "mypy-ok"), str(good_file)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+        res_bad = subprocess.run(
+            [sys.executable, "-B", "-m", "mypy", "--strict", "--follow-imports=silent",
+             "--no-incremental", "--cache-dir", str(tmp_path / "mypy-bad"), str(bad_file)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res_bad.returncode != 0 and "tool_calls" in (res_bad.stdout + res_bad.stderr)
