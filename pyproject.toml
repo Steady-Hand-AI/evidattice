@@ -44,6 +44,8 @@ asyncio_default_fixture_loop_scope = "function"
 
 [[tool.mypy.overrides]]
 module = [
+    "_pytest",
+    "_pytest.*",
     "any_llm",
     "any_llm.*",
     "anyio",
@@ -58,6 +60,8 @@ module = [
     "mcp_types.*",
     "openai",
     "openai.*",
+    "pytest",
+    "pytest.*",
 ]
 ignore_missing_imports = true
 

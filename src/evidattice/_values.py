@@ -1,10 +1,18 @@
 """Small, provider-independent rules for frozen JSON and original comparisons."""
 
 
+from collections.abc import Mapping
+import dataclasses
+from datetime import date, datetime, time
+from decimal import Decimal
+import enum
 import hashlib
 import hmac
+import inspect
 import json
 import math
+import os
+import uuid
 
 
 class _Missing:
@@ -288,3 +296,162 @@ def text_digest(value, text_paths, *, key, run_id, complete, enabled):
         return unavailable_digest(run_id, TEXT_PROJECTION, "text_extraction_unavailable")
     return original_digest(blocks, key=key, run_id=run_id, projection=TEXT_PROJECTION,
                            complete=complete, enabled=enabled)
+
+
+def canonical_decimal(value):
+    """Format a finite Decimal as a normalized decimal string."""
+    if not value.is_finite():
+        raise ValueError("decimal value must be finite")
+    if value.is_zero():
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _copy_utf8_json(value, active):
+    kind = type(value)
+    if value is None or kind in (bool, int):
+        return value
+    if kind is str:
+        value.encode("utf-8")
+        return value
+    if kind is float:
+        if not math.isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        return value
+    if kind in (list, dict):
+        obj_id = id(value)
+        if obj_id in active:
+            raise ValueError("JSON containers cannot contain cycles")
+        active.add(obj_id)
+        try:
+            if kind is list:
+                return [_copy_utf8_json(item, active) for item in value]
+            out = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise ValueError("JSON object keys must be ordinary strings")
+                key.encode("utf-8")
+                out[key] = _copy_utf8_json(item, active)
+            return out
+        finally:
+            active.remove(obj_id)
+    raise ValueError("Capture requires ordinary JSON values")
+
+
+def _takes_zero_required_args(fn):
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ) and param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def normalize_local_payload(value):
+    """Normalize standard Python values to JSON, degrading opaque values to MISSING."""
+    if value is MISSING:
+        return MISSING
+    try:
+        return _copy_utf8_json(value, set())
+    except (TypeError, ValueError, RecursionError):
+        pass
+    seen = set()
+
+    def convert(item):
+        if isinstance(item, enum.Enum):
+            obj_id = id(item)
+            if obj_id in seen:
+                raise ValueError("cyclic value")
+            seen.add(obj_id)
+            try:
+                return convert(item.value)
+            finally:
+                seen.remove(obj_id)
+        kind = type(item)
+        if item is None or kind in (bool, int):
+            return item
+        if kind is float:
+            if not math.isfinite(item):
+                raise ValueError("non-finite float")
+            return item
+        if kind is str:
+            item.encode("utf-8")
+            return item
+        if isinstance(item, Decimal):
+            return canonical_decimal(item)
+        if isinstance(item, uuid.UUID):
+            return str(item)
+        if isinstance(item, (datetime, date, time)):
+            return item.isoformat()
+        if isinstance(item, os.PathLike):
+            fspath = os.fspath(item)
+            if type(fspath) is not str:
+                raise ValueError("non-str path")
+            fspath.encode("utf-8")
+            return fspath
+        obj_id = id(item)
+        if obj_id in seen:
+            raise ValueError("cyclic value")
+        seen.add(obj_id)
+        try:
+            if (isinstance(item, tuple)
+                    and type(getattr(item, "_fields", None)) is tuple
+                    and callable(getattr(item, "_asdict", None))):
+                return convert(item._asdict())
+            if not isinstance(item, (type, Mapping)):
+                if dataclasses.is_dataclass(item):
+                    return {f.name: convert(getattr(item, f.name)) for f in dataclasses.fields(item)}
+                model_dump = getattr(item, "model_dump", None)
+                if callable(model_dump):
+                    try:
+                        dumped = model_dump(mode="json")
+                    except TypeError:
+                        dumped = model_dump()
+                    return convert(dumped)
+                to_dict = getattr(item, "to_dict", None)
+                if callable(to_dict):
+                    try:
+                        dumped = to_dict(mode="json", warnings=False)
+                    except TypeError:
+                        try:
+                            dumped = to_dict(mode="json")
+                        except TypeError:
+                            dumped = to_dict()
+                    return convert(dumped)
+                dict_method = getattr(item, "dict", None)
+                if callable(dict_method) and _takes_zero_required_args(dict_method):
+                    return convert(dict_method())
+            if isinstance(item, Mapping):
+                out = {}
+                for k, v in item.items():
+                    if type(k) is not str:
+                        raise ValueError("mapping keys must be ordinary strings")
+                    k.encode("utf-8")
+                    out[k] = convert(v)
+                return out
+            if isinstance(item, (list, tuple)):
+                return [convert(v) for v in item]
+            if isinstance(item, (set, frozenset)):
+                converted = [convert(v) for v in item]
+                return sorted(
+                    converted,
+                    key=lambda elem: json.dumps(
+                        elem, sort_keys=True, ensure_ascii=True,
+                        separators=(",", ":"), allow_nan=False,
+                    ),
+                )
+            raise ValueError("unsupported local payload")
+        finally:
+            seen.remove(obj_id)
+
+    try:
+        return _copy_utf8_json(convert(value), set())
+    except Exception:
+        return MISSING

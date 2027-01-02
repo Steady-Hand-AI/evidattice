@@ -6,25 +6,23 @@ this module starts no writer and imports no optional SDK.
 import asyncio
 from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
-import dataclasses
 from dataclasses import dataclass
-from datetime import date, datetime, time
-from decimal import Decimal
-import enum
 import functools
 import inspect
 import json
 import logging
-import math
 import os
 import sys
-import uuid
 import weakref
 
 from . import MISSING, Recorder
 from ._config import timeout_seconds
 from ._logging import emit
 from ._storage import resolve_recording_path
+from ._values import (
+    canonical_decimal as _canonical_decimal,
+    normalize_local_payload as _normalize_local_payload,
+)
 from .integrations._common import (EvidenceBase, copy_json, policy_retention,
                                    validate_label, validate_retention_policy)
 
@@ -245,133 +243,6 @@ def _extract_manual_tool_calls(response, tool_calls):
                     args_raw = _extract_raw_args_text(item, fn_args, args_need_backfill)
         extracted.append((c_idx, t_idx, provider_ref, fn_name, fn_args, decision_args, args_raw))
     return extracted
-
-
-def _canonical_decimal(value):
-    if not value.is_finite():
-        raise ValueError("decimal value must be finite")
-    if value.is_zero():
-        return "0"
-    text = format(value, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
-def _takes_zero_required_args(fn):
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in signature.parameters.values():
-        if param.kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ) and param.default is inspect.Parameter.empty:
-            return False
-    return True
-
-
-def _normalize_local_payload(value):
-    """Normalize standard Python values to JSON, degrading opaque values to MISSING."""
-    if value is MISSING:
-        return MISSING
-    try:
-        return copy_json(value)
-    except (TypeError, ValueError, RecursionError):
-        pass
-    seen = set()
-
-    def convert(item):
-        if isinstance(item, enum.Enum):
-            obj_id = id(item)
-            if obj_id in seen:
-                raise ValueError("cyclic value")
-            seen.add(obj_id)
-            try:
-                return convert(item.value)
-            finally:
-                seen.remove(obj_id)
-        kind = type(item)
-        if item is None or kind in (bool, int):
-            return item
-        if kind is float:
-            if not math.isfinite(item):
-                raise ValueError("non-finite float")
-            return item
-        if kind is str:
-            item.encode("utf-8")
-            return item
-        if isinstance(item, Decimal):
-            return _canonical_decimal(item)
-        if isinstance(item, uuid.UUID):
-            return str(item)
-        if isinstance(item, (datetime, date, time)):
-            return item.isoformat()
-        if isinstance(item, os.PathLike):
-            fspath = os.fspath(item)
-            if type(fspath) is not str:
-                raise ValueError("non-str path")
-            fspath.encode("utf-8")
-            return fspath
-        obj_id = id(item)
-        if obj_id in seen:
-            raise ValueError("cyclic value")
-        seen.add(obj_id)
-        try:
-            if (isinstance(item, tuple)
-                    and type(getattr(item, "_fields", None)) is tuple
-                    and callable(getattr(item, "_asdict", None))):
-                return convert(item._asdict())
-            if not isinstance(item, (type, Mapping)):
-                if dataclasses.is_dataclass(item):
-                    return {f.name: convert(getattr(item, f.name)) for f in dataclasses.fields(item)}
-                model_dump = getattr(item, "model_dump", None)
-                if callable(model_dump):
-                    try:
-                        dumped = model_dump(mode="json")
-                    except TypeError:
-                        dumped = model_dump()
-                    return convert(dumped)
-                to_dict = getattr(item, "to_dict", None)
-                if callable(to_dict):
-                    try:
-                        dumped = to_dict(mode="json", warnings=False)
-                    except TypeError:
-                        try:
-                            dumped = to_dict(mode="json")
-                        except TypeError:
-                            dumped = to_dict()
-                    return convert(dumped)
-                dict_method = getattr(item, "dict", None)
-                if callable(dict_method) and _takes_zero_required_args(dict_method):
-                    return convert(dict_method())
-            if isinstance(item, Mapping):
-                out = {}
-                for k, v in item.items():
-                    if type(k) is not str:
-                        raise ValueError("mapping keys must be ordinary strings")
-                    k.encode("utf-8")
-                    out[k] = convert(v)
-                return out
-            if isinstance(item, (list, tuple)):
-                return [convert(v) for v in item]
-            if isinstance(item, (set, frozenset)):
-                converted = [convert(v) for v in item]
-                return sorted(
-                    converted,
-                    key=lambda elem: json.dumps(
-                        elem, sort_keys=True, ensure_ascii=True,
-                        separators=(",", ":"), allow_nan=False,
-                    ),
-                )
-            raise ValueError("unsupported local payload")
-        finally:
-            seen.remove(obj_id)
-
-    try:
-        return copy_json(convert(value))
-    except Exception:
-        return MISSING
 
 
 def _decision_arguments(decision):

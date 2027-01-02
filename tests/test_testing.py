@@ -375,6 +375,14 @@ def test_recorder_bound_assert_evidence_multi_run_and_disabled(tmp_path, monkeyp
     with pytest.raises(ValueError):
         assert_evidence(beh_ok, run=beh_fail.run_id)
 
+    for disabled_beh in (BehaviorRecorder(None), BehaviorRecorder(beh_path, enabled=False)):
+        with disabled_beh:
+            with disabled_beh.scenario("disabled") as sc:
+                sc.check("ignored", "pass")
+        with pytest.raises(EvidenceReadError) as caught_beh:
+            assert_evidence(disabled_beh)
+        assert caught_beh.value.reason == "recording_disabled"
+
     core_path = tmp_path / "core.sqlite"
     core_rec = Recorder(core_path, capture="content",
                         coverage={"producers": {"model": None, "host": "h", "mcp": None}})

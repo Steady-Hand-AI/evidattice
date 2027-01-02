@@ -252,3 +252,203 @@ def test_invalid_constructor_options_leave_trailing_slash_directory_uncreated(tm
     with BehaviorRecorder(str(valid_dir) + os.sep) as recorder:
         assert recorder.path == (valid_dir / "evidattice.sqlite").resolve()
     assert valid_dir.is_dir() and (valid_dir / "evidattice.sqlite").is_file() and _no_sidecars(valid_dir / "evidattice.sqlite")
+
+
+def test_default_path_and_disabled_lifecycle(tmp_path, monkeypatch):
+    from evidattice import MISSING, EvidenceReadError, assert_evidence
+
+    monkeypatch.chdir(tmp_path)
+    with BehaviorRecorder() as default_rec:
+        assert default_rec.path == (tmp_path / "evidattice.sqlite").resolve()
+        assert isinstance(default_rec.run_id, str) and default_rec.run_id
+        with default_rec.scenario("default") as sc:
+            sc.check("ok", "pass")
+    assert (tmp_path / "evidattice.sqlite").is_file()
+    assert assert_evidence()["scope"]["run_id"] == default_rec.run_id
+    assert assert_evidence(default_rec)["scope"]["run_id"] == default_rec.run_id
+
+    missing_dir = tmp_path / "never_created"
+    for label, factory in (
+        ("none", lambda: BehaviorRecorder(None)),
+        ("enabled_false", lambda: BehaviorRecorder(str(missing_dir) + os.sep, enabled=False)),
+    ):
+        rec = factory()
+        assert rec.path is None, label
+        assert rec.run_id is None, label
+        assert rec.health() is None, label
+        assert rec.finalize() is None, label
+        for bad_timeout in (0, -1.0, float("nan"), float("inf"), True, "5"):
+            with pytest.raises(ValueError):
+                rec.close(timeout=bad_timeout)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                asyncio.run(rec.aclose(timeout=bad_timeout))  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                rec.finalize(timeout=bad_timeout)  # type: ignore[arg-type]
+
+        with rec:
+            with rec.scenario("disabled-sc") as sc:
+                assert sc.turn_id is None
+                with pytest.raises(ValueError):
+                    sc.check("bad", state="failed")  # type: ignore[arg-type]
+                with pytest.raises(ValueError):
+                    sc.measure("bad", float("nan"))
+                with pytest.raises(ValueError):
+                    sc.measure("bad", Decimal("NaN"))
+                with sc.operation("noop", payload=object()):
+                    ran = True
+                assert ran
+                assert sc.observe_call("fn", lambda a, b: a + b, 3, 4) == 7
+                m_res = sc.measure("m", 1)
+                c_res = sc.check("c", "pass")
+                assert (m_res.status, m_res.reason, m_res.turn_id) == ("rejected", "recorder_closed", None)
+                assert (c_res.status, c_res.reason, c_res.turn_id) == ("rejected", "recorder_closed", None)
+        assert rec.close() is None
+        assert asyncio.run(rec.aclose()) is None
+        assert rec.finalize() is None
+        with pytest.raises(EvidenceReadError) as caught:
+            assert_evidence(rec)
+        assert caught.value.reason == "recording_disabled"
+    assert not missing_dir.exists()
+
+    # Invalid constructor options raise eagerly even when path=None or enabled=False.
+    for kwargs in (
+        {"enabled": "false"},
+        {"enabled": 0},
+        {"capture": "bad", "enabled": False},
+        {"mode": "bad", "enabled": False},
+        {"environment": object(), "enabled": False},
+        {"environment": MISSING, "enabled": False},
+    ):
+        with pytest.raises(ValueError):
+            BehaviorRecorder(str(missing_dir) + os.sep, **kwargs)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            BehaviorRecorder(None, **kwargs)  # type: ignore[arg-type]
+    assert not missing_dir.exists()
+
+
+def test_aclose_finalize_and_exit_exc_type_semantics(tmp_path, monkeypatch):
+    path = tmp_path / "async_close.sqlite"
+    rec = BehaviorRecorder(path)
+    with rec.scenario("async-sc") as sc:
+        sc.check("ok", "pass")
+        with pytest.raises(RuntimeError):
+            asyncio.run(rec.aclose())
+    running = rec.finalize()
+    assert running is not None and not running.writer_stopped and running.reason == "writer_running"
+    for bad_timeout in (0, -1, float("nan"), True):
+        with pytest.raises(ValueError):
+            asyncio.run(rec.aclose(timeout=bad_timeout))
+        with pytest.raises(ValueError):
+            rec.finalize(timeout=bad_timeout)
+    closed = asyncio.run(rec.aclose())
+    assert closed is not None and closed.writer_stopped and closed.portable and closed.run_close_state == "clean"
+    retried = rec.finalize()
+    assert retried is not None and retried.writer_stopped and retried.portable and retried.run_close_state == "clean"
+    assert _no_sidecars(path)
+
+    # __exit__ checks exc_type is None (matching AgentRecorder.__exit__).
+    path2 = tmp_path / "exit_sem.sqlite"
+    rec2 = BehaviorRecorder(path2)
+    monkeypatch.setattr(rec2, "close", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("close-failed")))
+    # Non-None exc_type with exc=None suppresses close() error.
+    rec2.__exit__(ValueError, None, None)
+    # None exc_type propagates close() error.
+    with pytest.raises(RuntimeError, match="close-failed"):
+        rec2.__exit__(None, None, None)
+    monkeypatch.undo()
+    final = rec2.close()
+    assert final is not None and final.portable
+
+
+def test_eager_control_validation_rich_payloads_and_opaque_containment(tmp_path):
+    from dataclasses import dataclass
+    from datetime import date, datetime, time, timezone
+    import enum
+    from typing import NamedTuple
+    import uuid
+
+    class Status(enum.Enum):
+        READY = "ready"
+
+    class Pair(NamedTuple):
+        left: str
+        right: Decimal
+
+    @dataclass
+    class Metric:
+        cost: Decimal
+        path: Path
+
+    class Dumpable:
+        def model_dump(self, mode=None):
+            return {"mode": mode, "items": (1, Decimal("2.50"))}
+
+    rich_path = tmp_path / "rich.sqlite"
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    with BehaviorRecorder(rich_path) as rec:
+        with rec.scenario("rich-sc") as sc:
+            for bad in (
+                lambda: sc.check("c", state="failed"),  # type: ignore[arg-type]
+                lambda: sc.check("c", state="ok"),  # type: ignore[arg-type]
+                lambda: sc.check("c", "pass", reason=5),  # type: ignore[arg-type]
+                lambda: sc.measure("m", float("nan")),
+                lambda: sc.measure("m", float("inf")),
+                lambda: sc.measure("m", float("-inf")),
+                lambda: sc.measure("m", Decimal("NaN")),
+                lambda: sc.measure("m", 1, state="bad"),  # type: ignore[arg-type]
+                lambda: sc.measure("m", 1, unit=5),  # type: ignore[arg-type]
+                lambda: sc.measure("m", 1, value_type=5),  # type: ignore[arg-type]
+                lambda: sc.measure("m", 1, reason=5),  # type: ignore[arg-type]
+            ):
+                with pytest.raises(ValueError):
+                    bad()
+
+            with sc.operation("rich-op", payload={
+                "pair": Pair("k", Decimal("4.50")),
+                "metric": Metric(Decimal("1.00"), Path("x/y")),
+                "status": Status.READY,
+                "uid": uid,
+                "dt": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+                "d": date(2026, 1, 2),
+                "t": time(3, 4, 5),
+                "tags": {"b", "a"},
+                "dump": Dumpable(),
+            }):
+                pass
+            assert sc.measure("tuple-val", (Decimal("3.25"), 2)).status == "accepted"
+            assert sc.check("rich-check", "pass", payload=("ok", Decimal("9.00"))).status == "accepted"
+
+    with _open_ro(rich_path) as db:
+        assert db.execute("SELECT close_state, dropped_events FROM runs").fetchall() == [("clean", 0)]
+        rows = db.execute(
+            "SELECT e.kind, e.name, a.body_text FROM events e "
+            "LEFT JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_id=e.payload_ref ORDER BY e.sequence"
+        ).fetchall()
+        assert [(r[0], r[1]) for r in rows] == [
+            ("host.operation", "rich-op"),
+            ("host.measurement", "tuple-val"),
+            ("host.check", "rich-check"),
+        ]
+        op_body = json.loads(rows[0][2])
+        assert op_body["pair"] == {"left": "k", "right": "4.5"}
+        assert op_body["metric"] == {"cost": "1", "path": "x/y"}
+        assert op_body["status"] == "ready"
+        assert op_body["uid"] == "12345678-1234-5678-1234-567812345678"
+        assert op_body["tags"] == ["a", "b"]
+        assert op_body["dump"] == {"mode": "json", "items": [1, "2.5"]}
+        assert json.loads(rows[1][2]) == ["3.25", 2]
+        assert json.loads(rows[2][2]) == ["ok", "9"]
+
+    # Opaque object() payloads never crash user code (containment inside self._observe).
+    opaque_path = tmp_path / "opaque.sqlite"
+    body_ran = False
+    with BehaviorRecorder(opaque_path) as rec:
+        with rec.scenario("opaque-sc") as sc:
+            with sc.operation("unserializable", payload=object()):
+                body_ran = True
+            m_res = sc.measure("opaque-m", object())
+            c_res = sc.check("opaque-c", "pass", payload=object())
+            assert m_res.status == "rejected" and m_res.reason == "invalid_input"
+            assert c_res.status == "rejected" and c_res.reason == "invalid_input"
+    assert body_ran
+    assert _no_sidecars(opaque_path)
